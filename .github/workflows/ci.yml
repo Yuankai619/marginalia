@@ -72,3 +72,47 @@ jobs:
       - name: Build
         if: steps.web.outputs.exists == 'true'
         run: pnpm build
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
+            libasound2-dev libzstd-dev ffmpeg poppler-utils
+      - name: Install FFmpeg
+        if: runner.os != 'Linux'
+        shell: bash
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg; else choco install ffmpeg --yes --no-progress; fi
+      # The version is in rust-toolchain.toml.
+      - run: rustup toolchain install
+        shell: bash
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the backend
+        working-directory: server
+        run: uv sync --frozen
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Backend on this system
+        if: runner.os != 'Linux'
+        working-directory: server
+        run: uv run pytest -q tests/test_desktop.py tests/test_api.py

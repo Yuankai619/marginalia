@@ -15,12 +15,19 @@ with the whole course as context.
 | Agent chat / generation | yes | hidden |
 | Video | served from `courses/<c>/materials` with Range support | `course.json` `videoUrls[<video>]` if set, else timestamps show as text |
 
+A third way to run it is the desktop app (`apps/desktop`, Rust + GPUI): the local mode's features and the same data on
+disk, over a backend it starts itself with `python -m marginalia desktop`. That backend takes a random port on
+127.0.0.1 and requires `Authorization: Bearer <token>` on every request; the HTTP API below is otherwise the same.
+See [desktop.md](desktop.md), and [desktop-parity.md](desktop-parity.md) when changing a feature of either app.
+
 The frontend picks its data adapter from `import.meta.env.VITE_MARGINALIA_MODE` (`local` | `static`).
 
 ## Repo layout
 
 ```
 apps/web/                 Vite + React 19 + TS + Tailwind 4 + shadcn (same stack as open-slide)
+apps/desktop/             desktop app, Rust + GPUI (desktop.md)
+crates/                   its parts without a UI: backend process, API client, media, updates
 apps/site/                Static bilingual product site for GitHub Pages. Never exports courses.
 server/                   Python 3.12, uv
   marginalia/
@@ -39,6 +46,7 @@ server/                   Python 3.12, uv
     agents/               chat: Q&A, interview, on-demand review (streaming)
     jobs.py               background job runner + progress events
     api.py                FastAPI app
+    desktop.py            the same app for the desktop: token over stdin, random port, ends with its parent
     export.py             static export used by `pnpm build`
     cli.py                `uv run marginalia <cmd>`
 courses/                  user data, git-ignored (see store.py for the layout)
