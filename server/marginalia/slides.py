@@ -25,7 +25,7 @@ def _to_pdf(src: Path, out_dir: Path) -> Path:
         # private profile so this never collides with a LibreOffice the user has open
         profile = Path(tmp) / "profile"
         subprocess.run(
-            [soffice, f"-env:UserInstallation=file://{profile}", "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src)],
+            [soffice, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src)],
             check=True, capture_output=True, timeout=600,
         )
         pdfs = list(Path(tmp).glob("*.pdf"))

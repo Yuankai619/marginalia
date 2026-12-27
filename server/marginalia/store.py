@@ -137,6 +137,26 @@ def unlink_output(path: Path) -> None:
         pass
 
 
+def read_pinned(path: Path) -> bytes | None:
+    """The file's bytes, None when absent; refuses a symlink anywhere on the way."""
+    try:
+        with _directory_fd(path.parent, create=False) as directory:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(fd, "rb") as source:
+                return source.read()
+    except FileNotFoundError:
+        return None
+
+
+if os.name != "posix":  # Windows has no directory descriptors
+    from . import store_portable
+
+    atomic_output = store_portable.atomic_output
+    exclusive_output = store_portable.exclusive_output
+    read_pinned = store_portable.read_pinned
+    unlink_output = store_portable.unlink_output
+
+
 def slide_name(index: int) -> str:
     if not isinstance(index, int) or index < 1:
         raise ValueError(f"bad slide index: {index!r}")

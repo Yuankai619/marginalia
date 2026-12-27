@@ -23,6 +23,7 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--deck", dest="decks", action="append")
         if name in {"align", "transcribe"}:
             command.add_argument("--video", dest="videos", action="append")
+    commands.add_parser("desktop", help="serve the desktop app that started this process (see desktop.py)")
     export = commands.add_parser("export")
     export.add_argument("courses", nargs="*")
     export.add_argument("--out", type=Path, required=True)
@@ -32,6 +33,11 @@ def _parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = _parser().parse_args()
+    if args.command == "desktop":
+        from . import desktop
+
+        desktop.main()
+        return
     if args.command == "export":
         from .export import export_courses
 

@@ -79,7 +79,9 @@ def scan(course: Course) -> dict:
     files = []
     for path in course.materials.rglob("*"):
         course.source_path(str(path.relative_to(course.dir)))
-        if path.is_file() and not any(part.startswith(".") for part in path.parts):
+        # Only below the course: the courses folder itself may be in ~/.local/share.
+        inside = path.relative_to(course.materials).parts
+        if path.is_file() and not any(part.startswith(".") for part in inside):
             files.append(path)
     for p in sorted(files, key=lambda p: natural_key(p.name)):
         ext = p.suffix.lower()

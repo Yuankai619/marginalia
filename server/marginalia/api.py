@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -194,7 +195,23 @@ class ChatResponse(StreamingResponse):
                 await self.body_iterator.aclose()
 
 
-def create_app(job_runner: JobRunner = runner) -> FastAPI:
+class RequireToken:
+    """Refuse every HTTP request that lacks `Authorization: Bearer <token>` before anything reads its body."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "lifespan":
+            given = dict(scope["headers"]).get(b"authorization", b"")
+            if scope["type"] != "http" or not secrets.compare_digest(given, self.expected):
+                response = JSONResponse({"detail": "未授權"}, status_code=401)
+                return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
+def create_app(job_runner: JobRunner = runner, token: str | None = None) -> FastAPI:
     app = FastAPI(title="Marginalia local API", lifespan=_lifespan)
     allowed_origins = {
         value.strip()
@@ -254,6 +271,8 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
                 return JSONResponse({"detail": limit[2]}, status_code=413)
         return await call_next(request)
 
+    if token is not None:  # added last, so it runs before every other middleware
+        app.add_middleware(RequireToken, token=token)
     app.state.jobs = job_runner
     app.include_router(exam_routes.router(_course))
 
@@ -507,15 +526,11 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
             if file.suffix.lower() in {".mp4", ".mkv", ".mov", ".webm", ".m4v"}
             else FileResponse(
                 file,
-                headers={
-                    **headers,
-                    **(
-                        {"Content-Disposition": f'attachment; filename="{file.name}"'}
-                        if file.suffix.lower()
-                        in {".htm", ".html", ".mjs", ".js", ".svg", ".xhtml", ".xml"}
-                        else {}
-                    ),
-                },
+                headers=headers,
+                # Browsers download these instead of opening them. Starlette encodes names outside Latin-1.
+                filename=file.name
+                if file.suffix.lower() in {".htm", ".html", ".mjs", ".js", ".svg", ".xhtml", ".xml"}
+                else None,
             )
         )
 

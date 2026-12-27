@@ -49,6 +49,16 @@ def test_html_file_is_downloaded(tmp_path, monkeypatch):
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
+def test_svg_with_a_chinese_name_is_served(tmp_path, monkeypatch):
+    course = make_course(tmp_path, monkeypatch)
+    (course.materials / "狀態圖.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+    client = TestClient(create_app(JobRunner()))
+    response = client.get(f"/files/{course.id}/materials/狀態圖.svg")
+    assert response.status_code == 200
+    assert response.headers["content-disposition"].startswith("attachment;")
+    assert "default-src 'none'" in response.headers["content-security-policy"]
+
+
 def test_video_suffix_range(tmp_path, monkeypatch):
     course = make_course(tmp_path, monkeypatch)
     (course.materials / "clip.mp4").write_bytes(b"0123456789")

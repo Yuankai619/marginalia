@@ -1,0 +1,84 @@
+"""The file functions of store.py for systems without directory descriptors (Windows).
+
+Every parent directory is checked for links before use. Unlike the POSIX version this leaves a window between
+the check and the use, which needs another process of the same user to exploit.
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import BinaryIO
+
+_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _check_parents(directory: Path, *, create: bool = True) -> None:
+    """Create `directory` as needed and refuse a link in any component."""
+    for part in [*reversed(directory.parents), directory]:
+        if create:
+            part.mkdir(exist_ok=True)
+        elif not part.is_dir():
+            raise FileNotFoundError(part)
+        if _is_link(part):
+            raise OSError(f"路徑不能經過符號連結：{part}")
+
+
+def _destination(path: Path, root: Path | None) -> Path:
+    destination = Path(os.path.abspath(path))
+    if root is not None and not destination.is_relative_to(Path(os.path.abspath(root))):
+        raise ValueError(f"路徑超出允許範圍：{path}")
+    return destination
+
+
+@contextmanager
+def atomic_output(path: Path, *, root: Path | None = None) -> Iterator[BinaryIO]:
+    if _is_link(path):
+        raise ValueError(f"輸出檔案不能是符號連結：{path}")
+    destination = _destination(path, root)
+    _check_parents(destination.parent)
+    temporary = destination.with_name(f".tmp-{secrets.token_hex(16)}")
+    try:
+        with os.fdopen(os.open(temporary, _CREATE, 0o600), "wb") as output:
+            yield output
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def exclusive_output(path: Path, *, root: Path) -> Iterator[BinaryIO]:
+    destination = _destination(path, root)
+    _check_parents(destination.parent)
+    fd = os.open(destination, _CREATE, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            yield output
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+
+
+def read_pinned(path: Path) -> bytes | None:
+    try:
+        _check_parents(path.parent.absolute(), create=False)
+        if _is_link(path):
+            raise OSError(f"路徑不能經過符號連結：{path}")
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def unlink_output(path: Path) -> None:
+    try:
+        _check_parents(path.parent.absolute(), create=False)
+        path.unlink()
+    except FileNotFoundError:
+        pass
