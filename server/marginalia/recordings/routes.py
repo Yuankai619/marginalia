@@ -95,7 +95,8 @@ def router(jobs) -> APIRouter:
                 try:
                     record = store.describe(current(path.parent.name))
                 except (HTTPException, OSError):
-                    damaged += 1
+                    if path.exists():
+                        damaged += 1
                     continue
                 if course is None or course == record["course"]:
                     records.append(record)

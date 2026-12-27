@@ -629,6 +629,7 @@ def test_one_corrupt_session_does_not_hide_others(root, invalid):
         assert result.status_code == 200
         assert result.json() == [c.get(path).json()]
         assert result.headers["X-Damaged-Recordings"] == "1"
+        assert c.get(f"/api/recordings/{bad}").json()["detail"] == "錄製紀錄損壞"
 
 
 def test_move_back_to_original_course(completed):
@@ -758,3 +759,65 @@ library.enroll("Interrupted", np.array([0., 1.]))
         assert list(library.read()) == [pid]
         assert c.delete(f"/api/voiceprints/{pid}").is_success
         assert library.read() == {}
+
+
+@pytest.mark.parametrize("chunks", [0, 1, 2])
+def test_startup_lease_only_before_second_chunk(root, chunks):
+    import os
+
+    with client() as c:
+        path = start(c)
+        for i in range(chunks):
+            assert c.put(f"{path}/chunks/{i}", content=b"hello").is_success
+        session = store.private(path.split("/")[-1], "session.json")
+        writer = {"X-Recording-Writer": "f" * 32}
+        assert c.delete(path, headers=writer, params={"force": True}).status_code == 409
+        then = time.time() - 16
+        os.utime(session, (then, then))
+        assert c.get(path).json()["active"] == (chunks >= 2)
+        assert c.delete(path, headers=writer).status_code == 409
+        assert c.delete(path, headers=writer, params={"force": True}).status_code == (
+            409 if chunks >= 2 else 204
+        )
+
+
+def test_deleted_recording_is_missing_not_damaged(root):
+    with client() as c:
+        path = start(c)
+        assert c.delete(path).is_success
+        for route in [path, path + "/result"]:
+            res = c.get(route)
+            assert res.status_code == 404
+            assert res.json()["detail"] == "找不到錄製紀錄"
+
+
+def test_deleted_before_activity_check_is_still_missing(root, monkeypatch):
+    with client() as c:
+        path = start(c)
+        original = store.load
+
+        def disappear(rid):
+            record = original(rid)
+            store.private(rid, "session.json").unlink()
+            return record
+
+        monkeypatch.setattr(store, "load", disappear)
+        res = c.get(path)
+        assert res.status_code == 404
+        assert res.json()["detail"] == "找不到錄製紀錄"
+
+
+def test_disappearing_recording_is_not_counted_as_damaged(root, monkeypatch):
+    with client() as c:
+        path = start(c)
+        session = store.private(path.split("/")[-1], "session.json")
+        original = store.load
+
+        def disappear(rid):
+            session.unlink()
+            return original(rid)
+
+        monkeypatch.setattr(store, "load", disappear)
+        res = c.get("/api/recordings")
+        assert res.json() == []
+        assert res.headers["X-Damaged-Recordings"] == "0"
