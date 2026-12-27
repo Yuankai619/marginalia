@@ -8,7 +8,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/marginalia-smoke.XXXXXX")"
 cp "$(dirname "$0")"/{marginalia.sh,compose.yaml,compose.gpu.yaml} "$work"
 cd "$work"
 tag="smoke-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
-next='' broken=''
+declare -A made
 container() { # the one with the ID in .install
   docker ps --all --quiet --filter "label=io.marginalia.install=$(head -n 1 .install)"
 }
@@ -19,8 +19,8 @@ cleanup() {
     echo "Could not remove the test installation; it is still in $work" >&2
     exit 1
   fi
-  for name in next broken; do
-    id="${!name}"
+  for name in "${!made[@]}"; do
+    id="${made[$name]}"
     [[ -z "$id" || "$(docker image inspect --format '{{.Id}}' "marginalia:$tag-$name")" != "$id" ]] ||
       docker image rm "marginalia:$tag-$name" >/dev/null
   done
@@ -33,9 +33,9 @@ port=18979
 printf '%s\n' "MARGINALIA_PORT=$port" MARGINALIA_GPU=0 MARGINALIA_FETCH_MODEL=0 \
   MARGINALIA_CPUS=2 MARGINALIA_MEMORY=2g MARGINALIA_MIN_FREE_GB=1 >.env
 printf 'FROM %s\nLABEL marginalia.smoke=next\n' "$image" | docker build --quiet --tag "marginalia:$tag-next" - >/dev/null
-next="$(docker image inspect --format '{{.Id}}' "marginalia:$tag-next")"
+made[next]="$(docker image inspect --format '{{.Id}}' "marginalia:$tag-next")"
 printf 'FROM %s\nCMD ["false"]\n' "$image" | docker build --quiet --tag "marginalia:$tag-broken" - >/dev/null
-broken="$(docker image inspect --format '{{.Id}}' "marginalia:$tag-broken")"
+made[broken]="$(docker image inspect --format '{{.Id}}' "marginalia:$tag-broken")"
 docker save --output image.tar "$image"
 ./marginalia.sh setup image.tar # its tag exists already, so this also checks how the archive's image ID is read
 project="$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env)"
@@ -112,7 +112,7 @@ expect 200 --cookie cookies "$base/api/courses/smoke"
 [[ "$(find backups/*/media/courses/.recordings -name 1 -perm 600 | wc -l)" == 2 ]]
 
 # The script in a copy of the installation must not reach the original.
-cp -r . "$work.copy"
+cp -a . "$work.copy"
 if "$work.copy/marginalia.sh" stop || "$work.copy/marginalia.sh" remove; then echo "Not refused" >&2; exit 1; fi
 rm -rf "$work.copy"
 running "$first"

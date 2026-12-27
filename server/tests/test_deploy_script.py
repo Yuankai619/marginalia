@@ -322,10 +322,10 @@ def test_setup_gives_each_directory_its_own_project(tmp_path):
         assert (install.dir / "auth" / "password").stat().st_mode & 0o777 == 0o600
 
 
-def archive(install, tag="marginalia:from-tar", number="1" * 64, manifest="2" * 64):
+def archive(install, tag="marginalia:from-tar", number="1" * 64, manifest="2" * 64, more=()):
     """An archive the way `docker save` writes it: the ID is the first digest, or the second with containerd."""
     files = {
-        "manifest.json": [{"Config": f"blobs/sha256/{number}", "RepoTags": [tag], "Layers": ["blobs/sha256/" + "3" * 64]}],
+        "manifest.json": [{"Config": f"blobs/sha256/{number}", "RepoTags": [tag], "Layers": ["blobs/sha256/" + "3" * 64]}, *more],
         "index.json": {"schemaVersion": 2, "manifests": [{"digest": f"sha256:{manifest}", "size": 1}]},
     }
     with tarfile.open(install.dir / "marginalia.tar", "w") as tar:
@@ -352,6 +352,15 @@ def test_an_archive_that_is_loaded_already_is_used_as_it_is(install, number):
     install.add_image("marginalia:from-tar", f"sha256:{number}")
     assert install.run("update", "marginalia.tar").returncode == 0
     assert install.state()["images"]["marginalia:from-tar"] == f"sha256:{number}"
+
+
+@pytest.mark.parametrize("tag", ["marginalia:second", "somebody/else:1"])
+def test_an_archive_with_a_second_image_is_refused(install, tag):
+    archive(install, more=[{"Config": f"blobs/sha256/{'4' * 64}", "RepoTags": [tag], "Layers": []}])
+    before = install.state()
+    assert install.run("update", "marginalia.tar").returncode != 0
+    assert install.state() == before
+    assert "load" not in (install.docker / "log").read_text()
 
 
 def test_an_archive_never_stands_for_another_image_of_the_same_name(install):
@@ -526,6 +535,24 @@ def test_backup_restores_recordings_and_voiceprints_with_private_modes(install):
     assert install.container["status"] == "running"
     log = (install.docker / "log").read_text().splitlines()
     assert [line.split()[0] for line in log if "pause" in line] == ["pause", "unpause"]
+
+
+def test_backup_restores_in_place_over_files_that_still_exist(install):
+    _, recording = fill_courses(install)
+    assert install.run("backup").returncode == 0
+    [backup] = install.backups()
+    courses = install.dir / "courses"
+    kept, lost = courses / ".recordings" / recording / "chunks" / "0", courses / "demo" / "materials" / f"rec-{recording}.webm"
+    before = kept.stat()
+    modified = lost.stat().st_mtime_ns
+    lost.unlink()
+    (courses / "demo" / "notes" / "deck" / "001.md").write_text("changed since")
+    subprocess.run(["tar", "-xpzf", backup / "data.tar.gz", "courses"], check=True, cwd=install.dir)
+    media = f"{backup}/media/"
+    subprocess.run(["rsync", "-a", "--ignore-existing", "--exclude=.marginalia", media, "./"], check=True, cwd=install.dir)
+    assert (kept.stat().st_ino, kept.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert lost.stat().st_mtime_ns == modified
+    assert (courses / "demo" / "notes" / "deck" / "001.md").read_text() == "demo/notes/deck/001.md"
 
 
 def test_only_backups_made_here_are_rotated(install, tmp_path):

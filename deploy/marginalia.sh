@@ -145,13 +145,18 @@ label_image() { # label_image TAG SOURCE-ID: a copy of the image that carries ou
 }
 
 load_archive() { # sets $source; never replaces a tag, and accepts one that exists only if it is the archive's image
-  local file="$1" manifest ids id
+  local file="$1" manifest index names ids id
   manifest="$(tar --extract --to-stdout --file "$file" manifest.json 2>/dev/null)" || die "$file is not an image made by build.sh."
-  source="$(grep -o '"marginalia:[A-Za-z0-9._-]*"' <<<"$manifest" | tr -d '"')" || true
-  [[ "$source" =~ ^marginalia:[A-Za-z0-9._-]+$ ]] || die "$file does not hold exactly one image made by build.sh."
+  index="$(tar --extract --to-stdout --file "$file" index.json 2>/dev/null)" || index=''
+  # Every name in it, because loading would move each of them. A second image would add a second line.
+  names="$(grep -oE '"RepoTags": ?(\[[^]]*\]|null)' <<<"$manifest" | sed -E 's/^"RepoTags": ?//; s/[]"[]//g')"
+  [[ "$names" =~ ^(marginalia:[A-Za-z0-9._-]+)$ ]] || die "$file does not hold exactly one image made by build.sh."
+  source="${BASH_REMATCH[1]}"
+  names="$(grep -oE '"io\.containerd\.image\.name": ?"[^"]*"' <<<"$index" | sed -E 's/^"[^"]*": ?//; s/"//g' | sort --unique)" || true
+  [[ -z "$names" || "$names" == "docker.io/library/$source" ]] || die "$file names more than one image."
   # An image ID is the digest of its configuration, or with the containerd image store that of its manifest.
   ids="$(sed -nE 's/.*"Config":"(blobs\/sha256\/)?([0-9a-f]{64})(\.json)?".*/sha256:\2/p' <<<"$manifest")
-$(tar --extract --to-stdout --file "$file" index.json 2>/dev/null | grep -oE 'sha256:[0-9a-f]{64}' || true)"
+$(grep -oE 'sha256:[0-9a-f]{64}' <<<"$index" || true)"
   if ! id="$(image_id "$source")"; then
     docker load --input "$file" >/dev/null
     id="$(image_id "$source")" || die "Docker did not load $source."
@@ -314,7 +319,7 @@ fetch_gpu_libraries() { # again only when the list changed; the running containe
   keep="$(setting MARGINALIA_MIN_FREE_GB)"
   free="$(df --output=avail --block-size=1G . | tail -n 1)"
   [[ $((free - 2)) -ge "${keep:-20}" ]] || die "The CUDA libraries need 2 GB for a moment, more than MARGINALIA_MIN_FREE_GB allows."
-  echo "Downloading CUDA libraries (about 0.5 GB, 0.8 GB unpacked)"
+  echo "Downloading CUDA libraries (about 0.4 GB, 0.6 GB unpacked)"
   mkdir -p .work
   next="$(mktemp --directory .work/gpu.XXXXXX)"
   mark "$next" gpu
@@ -471,8 +476,10 @@ repair() {
 }
 
 claim() { # give an installation made before .install existed an ID; can be repeated after an interruption
-  local image previous id old
-  if read_install && [[ -z "$(started_here | while read -r id; do label_of container "$id" "$LABEL"; done | grep -vxF "$install")" ]]; then
+  local image previous id old='' unlabelled=''
+  read_install || true
+  for id in $(started_here); do [[ "$(label_of container "$id" "$LABEL")" == "$install" ]] || unlabelled=1; done
+  if [[ -n "$install" && -z "$unlabelled" ]]; then
     check_project
     up # everything else was done
     return
@@ -502,7 +509,7 @@ claim() { # give an installation made before .install existed an ID; can be repe
   project="$(setting COMPOSE_PROJECT_NAME)"
   up || die "The container did not become healthy. See: ./marginalia.sh logs"
   echo "This installation now has an ID. Its files, port and password are unchanged."
-  [[ -z "${old:-}" ]] || echo "Image tags without an ID stay until you remove them yourself: $old"
+  [[ -z "$old" ]] || echo "Image tags without an ID stay until you remove them yourself: $old"
 }
 
 remove() {
