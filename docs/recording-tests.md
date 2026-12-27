@@ -15,6 +15,7 @@ The generated WAVs, ground truth, credentials-free model weights and screenshots
 ```sh
 export RECORDING_FIXTURES="$(mktemp -d "$HOME/.cache/marginalia-recording-XXXXXXXX")"
 export TMPDIR="$RECORDING_FIXTURES"
+export MARGINALIA_WHISPER_THREADS=2
 mkdir -p "$RECORDING_FIXTURES/voices"
 for voice in en/en_US/libritts_r/medium/en_US-libritts_r-medium en/en_US/lessac/medium/en_US-lessac-medium en/en_US/ryan/medium/en_US-ryan-medium zh/zh_CN/huayan/medium/zh_CN-huayan-medium
 do
@@ -27,21 +28,42 @@ done
   cd server
   uv pip install --target "$RECORDING_FIXTURES/tts" --no-deps piper-tts==1.9.2
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_fixture.py
+  PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_asr.py large-v3-turbo
+  PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_asr.py small
   uv run python tools/recording_benchmark.py "$RECORDING_FIXTURES/clean.wav" "$RECORDING_FIXTURES/mixed.wav"
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_calibration.py calibrate
+  PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_calibration.py stress
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_calibration.py validate
+  PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_calibration.py speakerphone
   uv run python tools/recording_duration.py
 )
 ```
 
+The ASR commands run one Whisper model at a time. Two short replies without slides
+include "Mentioned that the answer was yes." A further 13 clips include Mandarin,
+English and switches to English technical terms, with both a course title and slide
+vocabulary available. Each clip has its own decoder call. Check normalized opening
+phrases in segment text, word labels and text assigned to the expected speaker.
+Flag any appearance of the prompt markers. These checks use known boundaries and
+do not measure word error rate or guarantee verbatim transcription.
+
+The 15 opening phrases passed with both `large-v3-turbo` and `small` on CPU and
+on a GeForce RTX 3060 Ti, with no prompt markers. In a separate replay with the
+old prompt, the default model once replaced the short reply with prompt text.
+This was intermittent. In faster synthetic speech, inflections and initial words
+could still be misheard. Both models also confused some technical abbreviations.
+A code switch can be translated or truncated within a single decoder window.
+
 The DER benchmark measures both online and full-session methods at both span caps.
-The calibration command compares the original rule, a lower cutoff, shared cutoffs
-with channel simulation and the production rule on four disjoint groups of 24 voices.
-The validation command uses the next two groups in the same fixed permutation. For
-each channel, test identification against the group, remove the true speaker and
-repeat, then run single-entry comparisons. Output contains counts only. The guard
-checks for improved aggregate recall, successful laptop and remote recognition, and
-no automatic false names on these fixtures. Calibration never writes a library.
+The verification benchmark skips the original 144 voices in a fixed permutation.
+Calibrate on the next 192 voices, stress-test on 160 others and freeze the rule
+before validation on another 192. A further 160 unseen voices in the speakerphone
+test exercise both decision thresholds. Each split changes all four sentences and the
+simulator. For each channel, identify against the full gallery, remove the true speaker
+and repeat, then count single-entry impostor accepts. The script prints aggregate
+counts and peak impostor scores. It checks for correct automatic matches and rejects
+any false automatic name under the production rule. It never saves audio, embeddings
+or a library.
 
 The duration test generates three hours of low-bitrate blank video with a silent track,
 submits the bytes in 5,400 parts through the actual storage code, reloads the cursor, retries
@@ -61,6 +83,7 @@ directory below the fixture root.
 MARGINALIA_API=http://127.0.0.1:18778 pnpm --filter @marginalia/web dev --host 127.0.0.1 --port 15178 --strictPort
 export NODE_PATH="$PWD/apps/site/node_modules" RECORDING_URL=http://127.0.0.1:15178
 node scripts/recording-interruptions.cjs
+node scripts/recording-recovery.cjs
 node scripts/recording-regression.cjs
 ```
 
@@ -69,12 +92,67 @@ Use an existing Playwright installation with Chromium, or specify its binary via
 The interruptions test ends microphone, shared audio and display tracks separately.
 It decodes the remaining audio after the interruption and exercises 404, 409 and
 transient PUT failures in real IndexedDB, including export without a server record.
+The recovery test migrates the v1 IndexedDB queue and localStorage writer, checks
+a strict commit before encoder start, crashes **its own disposable Chromium** after
+three seconds and reopens the profile. It also loses a writer with one acknowledged
+chunk and a local tail. After the shorter timeout, recovery must finalize the prefix
+without another PUT, allow export of the tail and distinguish deleted links from
+damaged recordings. It removes both recordings before the next test.
 The full test tries to finish and discard from another browser profile, drops
 connectivity, closes the tab, exports the remaining bytes, restores from IndexedDB
 and finishes the first capture. It verifies timestamp playback, enrollment,
 recognition during a different script, a course move, video recording with captions,
 deletion of the published video and the missing-shared-audio fallback.
 The script does not use real meetings or a note writer subscription.
+
+## One-hour browser recording
+
+On Linux, use the same loopback Vite server and fixtures, with a fresh isolated
+backend. Run these commands from the repository root after stopping the short-test
+backend. The backend PID is used only for process-tree memory measurements.
+
+```sh
+export MARGINALIA_COURSES="$RECORDING_FIXTURES/soak-courses"
+export MARGINALIA_WHISPER_THREADS=2 MARGINALIA_WHISPER_MODEL=small
+export MARGINALIA_ALLOWED_ORIGINS=http://127.0.0.1:15178
+(cd server && exec .venv/bin/python -m uvicorn marginalia.api:app --host 127.0.0.1 --port 18778 --no-access-log) &
+export RECORDING_SERVER_PID=$!
+# Wait for Uvicorn to report startup complete.
+node scripts/recording-longrun.cjs
+```
+
+The test records the fake display and the looping synthetic `clean.wav` microphone
+for at least 3,660 seconds of wall time. It waits for full speaker analysis and
+transcription, checks the published video and last transcript timestamp reach one
+hour, and reports elapsed time and peak sampled MiB. It samples RSS and proportional
+set size (PSS) every five seconds during capture and every two seconds after stop.
+The totals cover the Chromium and backend process trees, including child FFmpeg
+processes. Shared memory can appear multiple times in summed RSS. Samples exclude
+Vite, the test runner and GPU memory. Short-lived peaks between samples can be missed.
+
+### Measured run
+
+On Linux with an Intel Core i7-13700, a GeForce RTX 3060 Ti (driver 595.112.07)
+and Chromium 156.0.8078.4, the fake display and microphone recorded continuously
+for 3,665 s. FFprobe reported 3,664.783 s of VP8 and Opus in WebM, from 1,795
+uploaded chunks totaling 274,037,567 bytes. The microphone looped three synthetic
+Mandarin and English voices. No shared audio track was requested.
+
+The result was available 162 s after stop. The backend job took 161 s, with about
+43 s in CPU speaker analysis and 116 s in the transcription and final attribution
+stages, using `small` on CUDA. The result had three speakers and 1,007 segments,
+including 110 marked uncertain. Every full minute contained text. The last segment
+ended at 3,664.491 s, and the longest gap between lines was 1.34 s. This checks
+end-to-end processing and time coverage. It does not measure text or speaker accuracy.
+
+| Peak sampled MiB | Chromium RSS | Chromium PSS | Backend RSS | Backend PSS |
+| --- | ---: | ---: | ---: | ---: |
+| Capture | 1,461 | 722 | 137 | 131 |
+| Processing | 929 | 567 | 1,218 | 1,147 |
+
+A separate one-second sample of the backend PID with `nvidia-smi` peaked at
+566 MiB of GPU memory. Memory use, file size and speed depend on the screen,
+speaking rate, hardware and model. No three-hour live run was attempted.
 
 ## GPU verification
 

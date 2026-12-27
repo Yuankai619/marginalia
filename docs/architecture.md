@@ -580,7 +580,8 @@ a filesystem path, a speaker embedding or a model URL. The default course is cre
 ### Capture, recovery and processing
 
 Generate a fresh random 128-bit writer value (32 lowercase hex digits) per recording.
-Persist it with the client's recovery queue. **Send `X-Recording-Writer` on create,
+Persist it with the client's recovery queue before starting the encoder. **Send
+`X-Recording-Writer` on create,
 every chunk PUT, the first finish and discard of a pending recording.** Omission on
 create is a 422. A different or missing writer on an open protected session is a 409.
 Never put the value in a URL, an error or a log. This coordinates local writers.
@@ -597,12 +598,20 @@ It does not authenticate a user or secure the local server against untrusted pee
 | DELETE | `/api/recordings/{r}` | Optional `?pending=true` and `force=true` | 204. Discard an open capture or delete a ready/failed recording. Pass `pending=true` when discarding so a stale screen cannot delete a finished result. Processing jobs return 409. |
 | GET | `/api/recordings/{r}/result` | | Result, when ready |
 
+Missing and deleted sessions return 404 with `找不到錄製紀錄` and do not count
+towards `X-Damaged-Recordings`. A malformed session still on disk counts as damaged.
+
 While `state=recording`, GET and create also return `protected:boolean` (the session has
-a writer digest) and `active:boolean` (created or received a new chunk in the last 90 s).
+a writer digest) and `active:boolean`. The server measures inactivity since creation
+or the last newly accepted chunk. The timeout is 15 s while `nextChunk` is 0 or 1,
+then 90 s from the second chunk onward. Poll `active` instead of using a client clock.
 Show active captures on other devices as in progress without recovery/discard controls.
 A writer with the matching value can recover immediately, even after restarting the
 server. A client that lost the value may explicitly force finish or discard **only**
 once inactive. Warn first that offline parts on the original device will be excluded.
+For a protected session without its writer, skip the upload queue and use the server's
+`nextChunk` for forced finish. Keep any local tail for separate export or explicit
+discard. An empty server prefix cannot be finalized.
 An interrupted capture predating writer support can still upload its remaining parts
 and needs this explicit recovery for finish/discard. Force never authorizes new bytes.
 
@@ -719,8 +728,13 @@ Never expose vectors, samples of speech or similarity matrices through the libra
 The server mixes no tracks. The recorder uses one media clock and a Web Audio compressor
 feeding one output track. If a microphone, shared audio or video ends, keep the remaining
 live inputs on the same recorder, warn in the UI and tab title, and finish when all inputs end.
-The client requests two-second data events, writes each blob to
-IndexedDB before upload, removes it on acknowledgement and retries while capturing.
+The web client opens IndexedDB `marginalia-recordings` v2. It waits for the strict
+read-write transaction adding the writer under the recording id in `writers` to commit
+before calling `MediaRecorder.start`. When upgrading it preserves the existing `parts`
+store and retires each v1 localStorage writer only after committing the copy. Finishing
+or discarding removes the writer. The client requests two-second data events, commits
+each blob in `parts` under [recording id, index] before upload, removes it on
+acknowledgement and retries while capturing.
 It asks the browser for an exclusive lock per recording when Web Locks are available.
 Browser storage is finite. On quota exhaustion capture stops so the contiguous saved prefix
 can be recovered. On an abrupt close, the encoder's final unflushed portion can be lost.
@@ -757,8 +771,10 @@ Whisper keeps its existing model setting and cache.
   (up to 64) and abstain for weak scores or a close runner-up. This bounds storage and
   avoids an all-pairs matrix over an entire lecture.
 - Decode with faster-whisper at speaker changes, in blocks of at most 120 seconds.
-  Each clip uses the course transcription prompt and slide vocabulary. Convert the resulting
-  Chinese text and word labels to Traditional Chinese with OpenCC s2tw. Word times are
+  Short turns can echo a supplied prompt and replace opening words. The recording
+  decoder never supplies a title, language hint, slide vocabulary or previous text.
+  Convert the resulting Chinese text and word labels to Traditional Chinese with
+  OpenCC s2tw after decoding. Word times are
   offset to the media clock. A zero-length word uses the speaker at that instant under
   half-open interval semantics. Keep single-speaker lines intact. For a
   hand-off, assign by word overlap and join consecutive words with the same attribution.
@@ -768,12 +784,15 @@ Whisper keeps its existing model setting and cache.
 - Match only from at least three seconds of consistent single-speaker evidence, using up
   to six intervals of at least 1.5 s each. For each person take the largest of three
   cosines. Compare the original voices directly, or apply one simulated microphone to
-  either the enrollment or the query and subtract 0.02. Never compare two simulated
-  variants. The simulated response attenuates low and high frequencies, convolves a
-  decaying room tail and adds reproducible noise at 20 dB SNR.
-- Require a score of 0.80 (0.82 for a simulated channel alone), a lead of at least
-  0.12 over the runner-up and no other session candidate for the same person. A clear
-  leader from 0.70 up to the acceptance threshold can be suggested for confirmation.
+  either the enrollment or the query. Never compare two simulated variants. The simulated
+  response attenuates low and high frequencies, convolves a decaying room tail and adds
+  reproducible noise at 20 dB SNR.
+- Require a score of at least 0.85. Use 0.90 when both original-to-simulated
+  cosines are at least 0.90, or when a simulated view is unavailable. Compare each
+  enrollment center to its own simulated center and the query to its own variant.
+  This extra check only affects automatic naming. Require a lead of at least 0.12
+  over the runner-up and no other session candidate for the same person. A clear
+  leader from 0.72 up to the acceptance threshold can be suggested for confirmation.
   A suggestion remains uncertain. Automatic matches never update the library.
   A manual save recomputes both vectors from verified media. The library uses model id
   `campplus-zh-en-advanced-v1` and separate normalized means of original and simulated
@@ -822,53 +841,111 @@ The latter is retained for its explicit weak-score and runner-up abstention rule
 
 #### Cross-channel voiceprint calibration
 
-The verification benchmark uses Piper LibriTTS-R, a seeded permutation of voice ids,
-two enrollment lines and two different query lines per speaker. It evaluates clean
-enrollment against six channels. These include a headset EQ with increased gain, Opus
-at 20 kbit/s, room reflections, a laptop response with reflections and 18 dB noise,
-and the same laptop simulation through Opus. Laptop and remote gain changes are
-−12 dB and −9 dB. The query simulator uses a different filter, impulse response,
-noise and gain from the app's channel compensation. It uses clean reference boundaries
-to isolate verification from diarization and ASR errors.
+Use a fixed permutation of Piper LibriTTS-R speaker ids. Skip the 144 voices in the
+previous experiments. Use the next 192 for development, the following 160 for a
+stress test, then a fresh 192 for final validation. Each split is a single gallery
+with two enrollment sentences per person.
+Use two different sentences per query, with known speech boundaries to isolate the
+matcher. Simulate eight enrollment/query pairs per person, including laptop enrollment.
+Repeat each query with its owner removed. Finally compare to each wrong person in
+isolation to test small libraries where there is no runner-up. Trials share voices and
+utterances and are correlated.
 
-Four development groups of 24 distinct speakers (96 total) were used to choose the rule.
-Each group was a separate gallery. There were 576 known-speaker queries, 576 more with
-the correct entry removed, and 13,248 one-to-one comparisons against a wrong person.
-These trials share voices and utterances. They are correlated.
+Development uses headset and laptop frequency responses, early reflections and a
+decaying room tail, 18 dB white noise, level changes and 20 kbit/s Opus in voice mode.
+The stress test changes all four sentences and uses windowed-sinc band-pass filters,
+four sparse jittered reflections, 15 dB colored noise, different gains and 24 kbit/s
+Opus in audio mode. Final validation changes all four sentences again. It varies
+microphone roll-off across utterances, adds a presence peak, decaying comb echoes,
+fan noise and 60 Hz hum at 14–21 dB SNR, and uses 16 kbit/s low-delay Opus.
+Enrollment and query use separate noise and room draws. These simulators do not
+call the app's channel compensation. Clean audio is a control in all three splits.
 
-| Rule | Correct / 576 | Wrong auto-name with target removed / 576 | Wrong one-to-one acceptance / 13,248 |
+| Development rule | Correct / 1,536 | Wrong automatic name with owner removed / 1,536 | False one-to-one accepts / 293,376 |
 | --- | ---: | ---: | ---: |
-| Original only, 0.80 | 332 | 0 | 0 |
-| Original only, 0.60 | 408 | 44 | 293 |
-| Include simulated channels, 0.78 for both | 512 | 2 | 4 |
-| Include simulated channels, 0.80 for both | 470 | 2 | 4 |
-| Include simulated channels, 0.82 for both | 389 | 0 | 0 |
-| Original 0.80, simulated 0.82 | 437 | 0 | 0 |
+| Previous, 0.80 direct or 0.82 simulated | 888 | 2 | 36 |
+| Shared 0.83 | 725 | 0 | 2 |
+| Shared 0.84 | 635 | 0 | 0 |
+| Shared 0.85 | 522 | 0 | 0 |
+| Shared 0.86 | 421 | 0 | 0 |
+| Shared 0.90 | 90 | 0 | 0 |
+| Selected 0.85 or 0.90 | 454 | 0 | 0 |
 
-The last rule retained the best recall among the tested rules with zero false accepts
-on development data. Of 576 known-speaker queries, 437 (75.87%) were correct and
-139 (24.13%) uncertain. Lowering the direct threshold alone caused false names.
-The 0.70 suggestion cutoff only offers a name for human confirmation. It never
-overrides a near tie or an ambiguous speaker.
+The highest different-speaker cosine in development was 0.83721. The first cutoff
+with zero false accepts, 0.84, left only 0.00279 of headroom. We chose the lowest
+tested hundredth at least 0.01 above that maximum, 0.85. Removing the old 0.02
+channel penalty retained more cross-channel matches. Raising the suggestion floor
+to 0.72 maintained the previous minimum for simulated audio.
 
-Two additional disjoint groups of 24 previously unused speakers (48 total) were evaluated
-after the decision. Counts below are correct automatic matches out of 48 per channel.
+**The first validation failed.** The 160-person group had 429/1,280 correct automatic
+names at 0.85 and no automatic misidentifications in the full gallery or with the
+target removed. But 9/203,520 single-entry impostor comparisons passed (previous
+rule 100/203,520). All nine were laptop-to-laptop, with scores up to 0.88076. For
+both recordings in each pair, the original and its simulated variant were more
+than 0.95 similar. Treat this group as development data from this point onward.
 
-| Query channel | Original only | Selected rule | Uncertain with selected rule |
-| --- | ---: | ---: | ---: |
-| Clean | 48 | 48 | 0 |
-| Headset | 34 | 34 | 14 |
-| Opus | 48 | 48 | 0 |
-| Room | 41 | 41 | 7 |
-| Laptop | 0 | 30 | 18 |
-| Laptop through Opus | 0 | 20 | 28 |
+When both views change little under simulation, the score offers less protection
+against a common recording condition. Use a conservative 0.90 similarity boundary
+for this check and raise the automatic cutoff to 0.90 in that case, 0.01924 above
+the observed maximum. Apply the stricter cutoff when a variant is missing too.
+The new rule leaves the 0.12 lead requirement and the option to confirm a suggestion
+in place. These buffers are empirical choices with no statistical coverage guarantee.
 
-Across the 288 held-out queries, 221 (76.74%) auto-matched correctly, 67 (23.26%)
-were uncertain and none received a wrong automatic name. The original rule recognized
-171 (59.38%). Removing the true person yielded 0/288 false automatic matches and
-288/288 uncertain. In single-entry mode 222/288 genuine attempts succeeded, 66 were
-uncertain and 0/6,624 impostor comparisons auto-matched (2,515 uncertain, 4,109 unknown).
-The hardest condition still required confirmation for 28/48 speakers. All verification
-voices use the same English synthesis model. No claim of real-world error rate,
-biometric proof of identity, cross-language stability or robustness to other microphones
-follows from this experiment. Confirm names before saving.
+In the stress group this removed all nine single-entry errors and retained 404 correct
+automatic matches (134 with a uniform 0.90). There were 293 correct suggestions and 583
+other abstentions. Removing the target gave nine wrong suggestions and zero automatic
+names. Laptop-to-laptop automatic matches fell from 48 to 23 of 160 compared with the
+uniform 0.85. Clean-to-laptop and clean-to-remote produced only 38 and 25 correct
+suggestions respectively, with no automatic matches. Changing capture conditions can
+still prevent recognition. The final rule was fixed before running the last group.
+
+| Final validation, 192 new voices | Previous automatic | Selected automatic | Correct confirmation suggestion | No suggestion |
+| --- | ---: | ---: | ---: | ---: |
+| Clean to clean | 161 | 126 | 38 | 28 |
+| Clean to headset | 159 | 112 | 52 | 28 |
+| Clean to 16 kbit/s Opus | 7 | 0 | 82 | 110 |
+| Clean to room | 128 | 36 | 114 | 42 |
+| Clean to laptop | 2 | 0 | 89 | 103 |
+| Clean to laptop over Opus | 0 | 0 | 9 | 183 |
+| Laptop to clean | 0 | 0 | 68 | 124 |
+| Laptop to laptop | 104 | 42 | 74 | 76 |
+
+The selected rule correctly named 316/1,536 (20.57%) and left 1,220 (79.43%)
+uncertain, including 526 correct suggestions. The previous rule automatically
+identified 561. No registered person was automatically given someone else's name.
+With the target removed, automatic errors fell from 2/1,536 to 0/1,536. Six incorrect
+suggestions required confirmation. One-to-one impostor accepts fell from 5/293,376
+to 0/293,376. The highest impostor score was 0.82699. No pair in this split triggered
+the 0.90 cutoff.
+
+To exercise both cutoffs on unseen speakers, we kept the rule fixed and used a further
+160 speakers (positions 688–847 in the zero-based permutation), four new sentences
+and a speakerphone in place of the laptop. FFmpeg applied a 410–3,400 Hz passband,
+two echoes and separate headset EQ. The speakerphone also had colored noise at
+16.5 dB SNR. Calls used 32 kbit/s Opus in voice mode. Of 203,520 impostor comparisons,
+1,314 used the 0.90 cutoff (peak 0.73161) and 202,206 used 0.85 (peak 0.83548).
+
+| Speakerphone validation, 160 new voices | Previous automatic | Selected automatic | Correct confirmation suggestion | No suggestion |
+| --- | ---: | ---: | ---: | ---: |
+| Clean to clean | 154 | 153 | 1 | 6 |
+| Clean to headset | 149 | 132 | 18 | 10 |
+| Clean to 32 kbit/s Opus | 148 | 139 | 10 | 11 |
+| Clean to room | 148 | 123 | 27 | 10 |
+| Clean to speakerphone | 28 | 6 | 99 | 55 |
+| Clean to speakerphone over Opus | 19 | 5 | 94 | 61 |
+| Speakerphone to clean | 49 | 8 | 101 | 51 |
+| Speakerphone to speakerphone | 114 | 71 | 44 | 45 |
+
+The selected rule named 637/1,280 correctly (49.77%). The remaining 643 needed
+confirmation or had no suggestion. No registered speaker received a wrong name.
+With the target absent, automatic errors fell from 3/1,280 to 0/1,280, with ten
+incorrect suggestions. One-to-one impostor accepts fell from 10/203,520 to 0/203,520.
+
+Across the two independent groups, automatic recall fell from 1,370/2,816 (48.65%)
+to 953/2,816 (33.84%). Of 1,863 uncertain results (66.16%), 920 suggested the correct
+person. This tradeoff reduced observed wrong automatic names with the owner removed
+from five to zero. All voices came from the same English synthesis model. Multiple
+conditions change between groups. The results do not isolate a codec effect or
+establish real-world, cross-language or large-library error rates. A suggestion
+can name someone else, especially when the speaker is absent. Confirm names before
+saving samples. Voice matching provides no proof of identity.
