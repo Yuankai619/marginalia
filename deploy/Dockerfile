@@ -10,12 +10,10 @@ COPY apps/web apps/web
 RUN cd apps/web && pnpm exec tsc -b && VITE_MARGINALIA_MODE=local pnpm exec vite build
 
 FROM ghcr.io/astral-sh/uv:0.13.3-python3.12-trixie-slim AS server
-ENV UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=0
+ENV UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1
 WORKDIR /app/server
 COPY server/pyproject.toml server/uv.lock server/.python-version ./
 RUN uv sync --frozen --no-dev --no-install-project
-COPY server/marginalia marginalia
-RUN uv sync --frozen --no-dev --no-editable
 
 FROM python:3.12-slim-trixie
 RUN apt-get update \
@@ -23,12 +21,15 @@ RUN apt-get update \
         fonts-noto-cjk libreoffice-impress-nogui poppler-utils tini \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=server /app/server/.venv /app/server/.venv
-COPY --from=web /src/apps/web/dist /app/web
-COPY deploy/healthcheck.py /app/healthcheck.py
 # The Claude Code CLI ships inside claude-agent-sdk; the login check and the owner's login use the same binary.
 RUN ln -s /app/server/.venv/lib/python3.12/site-packages/claude_agent_sdk/_bundled/claude /usr/local/bin/claude \
     && mkdir /data && chmod 0777 /data
+# Our own code comes last, so keeping the previous version for a rollback costs a few MB, not a second image.
+COPY --from=web /src/apps/web/dist /app/web
+COPY deploy/healthcheck.py /app/healthcheck.py
+COPY server/marginalia /app/server/marginalia
 ENV PATH=/app/server/.venv/bin:$PATH \
+    PYTHONPATH=/app/server \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DISABLE_AUTOUPDATER=1 \

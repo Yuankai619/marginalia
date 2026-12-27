@@ -17,6 +17,9 @@ with the whole course as context.
 
 The frontend picks its data adapter from `import.meta.env.VITE_MARGINALIA_MODE` (`local` | `static`).
 
+A private server (`deploy/`) runs the local mode as one container: FastAPI also serves a `VITE_MARGINALIA_MODE=local`
+build, behind the login described in [Private server](#private-server).
+
 ## Repo layout
 
 ```
@@ -39,10 +42,13 @@ server/                   Python 3.12, uv
     agents/               chat: Q&A, interview, on-demand review (streaming)
     jobs.py               background job runner + progress events
     api.py                FastAPI app
+    auth.py webapp.py     private server only: login, serving the built web app
+    disk.py gpu.py        private server only: disk reserve for uploads, speech models on a shared GPU
     export.py             static export used by `pnpm build`
     cli.py                `uv run marginalia <cmd>`
 courses/                  user data, git-ignored (see store.py for the layout)
 scripts/dev.mjs           runs uvicorn + vite together
+deploy/                   container image and scripts for a private server (deploy/README.md)
 ```
 
 ## Course data on disk
@@ -203,12 +209,12 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
-| GET | `/api/health` | | `{mode:"local", version}` |
+| GET | `/api/health` | | `{mode:"local", version, login:bool}`; `login` says whether this backend requires signing in |
 | GET | `/api/courses` | | `[{id,title,subtitle,deckCount,videoCount,updatedAt}]` |
 | POST | `/api/courses` | `{id?, title}` | course |
 | GET | `/api/courses/{c}` | | `{info, decks:[deck], videos:[video], status}` |
 | PUT | `/api/courses/{c}` | partial `course.json` | `info` |
-| POST | `/api/courses/{c}/upload` | multipart `files[]`, optional `folder` | `{saved:[path], manifest}` (runs a scan) |
+| POST | `/api/courses/{c}/upload` | multipart `files[]` or `files`, optional `folder` | `{saved:[path], manifest}` (runs a scan) |
 | POST | `/api/courses/{c}/scan` | | manifest |
 | GET | `/api/courses/{c}/decks/{d}` | | `{deck, slides:[{index,title,text,speakerNotes,image,thumb,ranges:[{video,start,end}],note:{status,updatedAt}|null}]}` |
 | GET | `/api/courses/{c}/decks/{d}/notes/{i}` | | `{markdown, meta, review|null}` |
@@ -558,6 +564,43 @@ dist/files/<c>/exams/<e>/handout/assets/*   referenced handout images, revalidat
   Model output is parsed as JSON and validated: scores are clamped to `[0, maxScore]`, unknown fields dropped,
   markdown rendered by the same sanitizer as notes (no raw HTML beyond `<details>`).
 - Grading and generation are local-mode only and use only subscription logins (LLM usage rule).
+
+## Private server
+
+`deploy/README.md` covers operation. Every feature here is off unless its variable is set, so `pnpm dev` and the
+desktop app behave as before.
+
+| Variable | Effect |
+| --- | --- |
+| `MARGINALIA_AUTH_PASSWORD_FILE` | Require a login. The server refuses to start if the file is missing or holds fewer than 16 characters. |
+| `MARGINALIA_WEB_DIST` | Serve this web build; unknown paths outside `/api`, `/files` and `/assets` return `index.html`. |
+| `MARGINALIA_MIN_FREE_GB` | Refuse request bodies (507) that would leave less free space on the courses disk. Bodies need a `Content-Length` (411). |
+| `MARGINALIA_GPU=1` | Run speech models through `gpu.py`. |
+
+### Login
+
+- `AuthMiddleware` wraps every route, including ones added later. Without a session: 401 `{detail}`, or 303 to
+  `/login?next=<path>` for page visits. Only `/login` answers; there is no public health endpoint.
+- `GET /login` is a plain HTML form. `POST /login` (`password`, `next`) sets an HttpOnly, SameSite=Strict cookie.
+  `POST /logout` returns 204 and ends the session. Sessions end after 24 idle hours or 7 days.
+- Every request other than GET, HEAD and OPTIONS needs an `Origin` equal to the page's own origin. A missing `Origin`
+  is refused too, unlike local mode. GET routes must stay free of side effects.
+- Ten failed logins within five minutes block new logins until the oldest failure is five minutes old. The count covers
+  the whole service, because everyone arrives through the same tunnel address. Existing sessions are not affected.
+- Sessions are kept beside the password file as HMACs keyed by the password: they survive a restart, and a new password
+  ends them all. An open event stream is cut when its session ends.
+
+### Speech models on a shared GPU
+
+`gpu.run(work, *args, on_item, on_start, on_wait)` runs a module-level generator function `work(device, *args)` in a
+child process and passes on what it yields. The model is loaded inside the child, so all GPU memory is returned when
+the work ends, crashes or is cancelled. A lock file allows one GPU run at a time across processes. Out of memory waits
+30 seconds and retries, four attempts in all; then, or at once when CUDA is unusable, the work restarts on the CPU.
+`on_start(device)` must drop results of an earlier attempt. New speech models (speaker recognition) should use the
+same function and keep their weights under `HF_HOME`.
+
+When note generation fails and Claude is not signed in, the job's `error` says so; slides and transcripts made by the
+same job are kept.
 
 ## LLM usage rule
 
