@@ -59,6 +59,10 @@ impl Runtime {
     /// `python -m marginalia`, for arguments to be added: only the given packages, never the user's site folder or
     /// PYTHON* settings.
     pub fn command(&self, courses: &Path, path: &OsString) -> Command {
+        // The export refuses to read through links, and the courses folder may be behind one. Windows would answer
+        // with a `\\?\` path, which not every program takes.
+        let resolved = if cfg!(unix) { courses.canonicalize().ok() } else { None };
+        let courses = resolved.as_deref().unwrap_or(courses);
         let mut command = Command::new(&self.python);
         command.args(["-s", "-u", "-m", "marginalia"]);
         for (name, _) in std::env::vars_os() {
