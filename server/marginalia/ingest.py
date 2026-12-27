@@ -88,7 +88,7 @@ def _scan_files(course: Course) -> dict:
             files.append(path)
     for p in sorted(files, key=lambda p: natural_key(p.name)):
         ext = p.suffix.lower()
-        rel = str(p.relative_to(course.dir))
+        rel = p.relative_to(course.dir).as_posix()
         p = course.source_path(rel)
         prev = old_by_src.get(rel, {})
         if ext in config.DECK_EXTS:
