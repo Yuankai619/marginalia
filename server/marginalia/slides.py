@@ -88,6 +88,19 @@ def _pptx_slides(src: Path) -> list[dict] | None:
     return out
 
 
+def rendered(course: Course, deck_id: str) -> bool:
+    """Whether every file render_deck makes is there. Images are missing after restoring a backup, for example."""
+    deck = course.deck(deck_id) or {}
+    if not deck.get("rendered") or not course.deck_path(deck_id, "slides.json").exists():
+        return False
+    count = max(deck.get("slideCount") or 0, len(course.slides(deck_id)))
+    return all(
+        course.deck_path(deck_id, folder, f"{slide_name(i)}.webp").is_file()
+        for folder in ("slides", "thumbs")
+        for i in range(1, count + 1)
+    )
+
+
 def render_deck(course: Course, deck_id: str, progress=lambda f, m: None) -> list[dict]:
     deck = course.deck(deck_id)
     if not deck:

@@ -112,3 +112,23 @@ def test_signed_out_claude_is_explained_after_the_local_steps(monkeypatch, cours
     with pytest.raises(RuntimeError, match="model call failed" if signed_in else "尚未登入 Claude"):
         pipeline.process(course)
     assert transcribed == ["video"]
+
+
+@pytest.mark.parametrize("missing", [("slides", "002.webp"), ("thumbs", "001.webp"), None])
+def test_restored_deck_without_its_images_is_rendered_again(monkeypatch, course, missing):
+    register(course, [{"id": "deck-one", "rendered": True, "slideCount": 2}], [])
+    write_json(course.deck_path("deck-one", "slides.json"), [{"index": 1}, {"index": 2}])
+    for folder in ("slides", "thumbs"):
+        for name in ("001.webp", "002.webp"):
+            image = course.deck_path("deck-one", folder, name)
+            image.parent.mkdir(parents=True, exist_ok=True)
+            image.write_bytes(b"image")
+    if missing:
+        course.deck_path("deck-one", *missing).unlink()
+    rendered = []
+    monkeypatch.setattr(pipeline.ingest, "scan", lambda _: course.manifest())
+    monkeypatch.setattr(pipeline.slides, "render_deck", lambda _, deck, __: rendered.append(deck))
+    monkeypatch.setattr(pipeline.align, "align_course", lambda *_: {"segments": []})
+    monkeypatch.setattr("marginalia.notes.generate.generate_deck", lambda *_: None)
+    pipeline.process(course)
+    assert rendered == (["deck-one"] if missing else [])

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from marginalia import auth, config
@@ -193,6 +195,82 @@ def test_login_still_works_when_sessions_cannot_be_saved(site, monkeypatch):
     client = browser()
     assert sign_in(client).status_code == 303
     assert client.get("/api/courses").status_code == 200
+
+
+def full_disk(*_, **__):
+    raise OSError(28, "No space left on device")
+
+
+def test_logout_survives_a_restart_when_the_disk_is_full(site, monkeypatch):
+    client = browser()
+    sign_in(client)
+    cookies = dict(client.cookies)
+    with monkeypatch.context() as patch:
+        patch.setattr(auth.tempfile, "mkstemp", full_disk)
+        assert client.post("/logout", headers=ORIGIN).status_code == 204
+    assert browser(cookies=cookies).get("/api/courses").status_code == 401
+
+
+def test_logout_reports_a_revocation_it_could_not_store(site, monkeypatch):
+    client = browser()
+    sign_in(client)
+    cookies = dict(client.cookies)
+    again = TestClient(client.app, base_url="http://localhost:18000", cookies=cookies)
+    with monkeypatch.context() as patch:
+        patch.setattr(auth.tempfile, "mkstemp", full_disk)
+        patch.setattr(auth.Path, "unlink", full_disk)
+        response = again.post("/logout", headers=ORIGIN)
+        assert response.status_code == 500
+        assert "重新啟動" in response.json()["detail"]
+        assert again.get("/api/courses").status_code == 401  # revoked in this process all the same
+    assert again.post("/logout", headers=ORIGIN).status_code == 204  # a retry stores it
+    assert browser(cookies=cookies).get("/api/courses").status_code == 401
+
+
+def test_owner_can_sign_in_during_a_block_after_unlocking_locally(site, monkeypatch):
+    async def no_delay(_):
+        return None
+
+    monkeypatch.setattr(auth.asyncio, "sleep", no_delay)
+    client = browser()
+    for _ in range(auth.MAX_FAILURES):
+        sign_in(client, "wrong")
+    assert sign_in(client).status_code == 429
+    unlock = site / "secret" / "unlock"
+    unlock.touch()
+    assert sign_in(client, "wrong").status_code == 429  # a guess learns nothing new
+    assert sign_in(client).status_code == 303
+    assert not unlock.exists()
+    assert sign_in(browser()).status_code == 303
+    for _ in range(auth.MAX_FAILURES):
+        sign_in(client, "wrong")
+    unlock.touch()
+    os.utime(unlock, (time.time() - auth.UNLOCK_SECONDS - 1,) * 2)
+    assert sign_in(client).status_code == 429
+
+
+def test_binary_upload_resumes_after_signing_in_again(site):
+    """What a recording client relies on: a refused part is not stored, and the same request works after login."""
+    stored = []
+    client = browser()
+
+    @client.app.put("/api/parts/{index}")
+    async def put(index: int, request: Request):
+        stored.append((index, await request.body()))
+        return {"nextChunk": index + 1}
+
+    def send(index):
+        headers = {**ORIGIN, "Content-Type": "application/octet-stream"}
+        return client.put(f"/api/parts/{index}", content=b"part%d" % index, headers=headers).status_code
+
+    sign_in(client)
+    assert send(0) == 200
+    client.app.middleware_stack = None  # restart with every session gone
+    (site / "secret" / "sessions.json").unlink()
+    assert send(1) == 401
+    sign_in(client)
+    assert send(1) == 200
+    assert stored == [(0, b"part0"), (1, b"part1")]
 
 
 def test_open_event_stream_ends_after_logout(tmp_path):

@@ -253,12 +253,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
                 return JSONResponse({"detail": limit[2]}, status_code=413)
         return await call_next(request)
 
-    if keep_free := disk.reserve():
-
-        @app.middleware("http")
-        async def keep_disk_space(request: Request, call_next):
-            return disk.refusal(request, keep_free) or await call_next(request)
-
+    disk.install(app)
     # Later middleware wraps earlier ones: Host check first, then the login (when enabled), then everything else.
     auth.install(app)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(allowed_hosts))

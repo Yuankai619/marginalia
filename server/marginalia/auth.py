@@ -38,6 +38,7 @@ MAX_FAILURES = 10
 FAILURE_WINDOW = 5 * 60
 MAX_LOGIN_BODY = 4096
 MIN_PASSWORD = 16
+UNLOCK_SECONDS = 10 * 60  # how long a local unlock lasts (deploy/marginalia.sh unlock)
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 # Every login arrives through the same tunnel or proxy address, so failures are counted for the whole service.
@@ -104,6 +105,7 @@ class Sessions:
         self._key = password.encode()
         self._path = path
         self._items: dict[str, dict[str, float]] = {}
+        self._stale = False  # the file still lists a session that was revoked
         try:
             saved = json.loads(path.read_text("utf-8"))
             self._items = {
@@ -115,7 +117,7 @@ class Sessions:
     def _id(self, token: str) -> str:
         return hmac.new(self._key, token.encode(), hashlib.sha256).hexdigest()
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
         now = time.time()
         live = {key: item for key, item in self._items.items() if self._live(item, now)}
         newest = sorted(live, key=lambda key: live[key]["seen"], reverse=True)[:MAX_SESSIONS]
@@ -130,6 +132,9 @@ class Sessions:
             log.warning("Cannot save sessions: %s", exc)
             if name:
                 Path(name).unlink(missing_ok=True)
+            return False
+        self._stale = False
+        return True
 
     @staticmethod
     def _live(item: dict[str, float], now: float) -> bool:
@@ -152,16 +157,39 @@ class Sessions:
             self._save()
         return True
 
-    def revoke(self, token: str | None) -> None:
+    def revoke(self, token: str | None) -> bool:
+        """End a session. False means it has ended here but would come back after a restart."""
         if token and self._items.pop(self._id(token), None) is not None:
-            self._save()
+            self._stale = True
+        if self._stale and not self._save():
+            try:  # deleting needs no space; at worst the other sessions sign in again after a restart
+                self._path.unlink(missing_ok=True)
+                self._stale = False
+            except OSError as exc:
+                log.warning("Cannot delete the saved sessions: %s", exc)
+        return not self._stale
 
 
 class Throttle:
-    """Refuse every attempt, right or wrong, once the recent failures reach the limit."""
+    """Refuse every attempt, right or wrong, once the recent failures reach the limit.
 
-    def __init__(self) -> None:
+    Anyone who can reach the port can cause that, so somebody with access to the server's files can create `unlock`:
+    for a few minutes the right password is accepted anyway, and using it ends the block.
+    """
+
+    def __init__(self, unlock: Path) -> None:
         self._failures: deque[float] = deque()
+        self._unlock = unlock
+
+    def unlocked(self) -> bool:
+        try:
+            return time.time() - self._unlock.stat().st_mtime < UNLOCK_SECONDS
+        except OSError:
+            return False
+
+    def reset(self) -> None:
+        self._failures.clear()
+        self._unlock.unlink(missing_ok=True)
 
     def retry_after(self) -> int:
         now = time.monotonic()
@@ -182,7 +210,7 @@ class AuthMiddleware:
         self.app = app
         self._password = password.encode()
         self.sessions = Sessions(password, sessions_path)
-        self.throttle = Throttle()
+        self.throttle = Throttle(sessions_path.with_name("unlock"))
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
@@ -221,11 +249,14 @@ class AuthMiddleware:
             return Response(status_code=400)
         form = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
         target = _next_path(form.get("next", [""])[0])
-        if wait := self.throttle.retry_after():
-            minutes = -(-wait // 60)
-            return _login_page(target, f"嘗試次數過多，請 {minutes} 分鐘後再試。", 429, {"Retry-After": str(wait)})
         given = form.get("password", [""])[0].encode()
-        if not hmac.compare_digest(hashlib.sha256(given).digest(), hashlib.sha256(self._password).digest()):
+        correct = hmac.compare_digest(hashlib.sha256(given).digest(), hashlib.sha256(self._password).digest())
+        if wait := self.throttle.retry_after():
+            if not (correct and self.throttle.unlocked()):
+                minutes = -(-wait // 60)
+                return _login_page(target, f"嘗試次數過多，請 {minutes} 分鐘後再試。", 429, {"Retry-After": str(wait)})
+            self.throttle.reset()
+        if not correct:
             self.throttle.fail()
             await asyncio.sleep(0.5)
             return _login_page(target, "密碼不正確。", 401)
@@ -240,7 +271,9 @@ class AuthMiddleware:
     def _logout(self, request: Request, token: str | None) -> Response:
         if request.method != "POST":
             return JSONResponse({"detail": "不支援的請求方式"}, 405, headers={"Allow": "POST"})
-        self.sessions.revoke(token)
+        if not self.sessions.revoke(token):  # keeps the cookie, so signing out again can finish the job
+            detail = "已登出，但伺服器無法存檔，重新啟動後這次登入可能恢復有效。請釋出磁碟空間後再登出一次。"
+            return JSONResponse({"detail": detail}, 500, headers={"Cache-Control": "no-store"})
         response = Response(status_code=204, headers={"Clear-Site-Data": '"cache"', "Cache-Control": "no-store"})
         response.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
         return response
