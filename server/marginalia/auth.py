@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -25,6 +26,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+log = logging.getLogger("uvicorn.error")
 
 COOKIE = "marginalia_session"
 IDLE_SECONDS = 24 * 3600
@@ -117,14 +120,16 @@ class Sessions:
         live = {key: item for key, item in self._items.items() if self._live(item, now)}
         newest = sorted(live, key=lambda key: live[key]["seen"], reverse=True)[:MAX_SESSIONS]
         self._items = {key: live[key] for key in newest}
-        fd, name = tempfile.mkstemp(prefix=".sessions-", dir=self._path.parent)  # created with mode 0600
+        name = None
         try:
+            fd, name = tempfile.mkstemp(prefix=".sessions-", dir=self._path.parent)  # created with mode 0600
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 json.dump(self._items, file)
             os.replace(name, self._path)
-        except BaseException:
-            Path(name).unlink(missing_ok=True)
-            raise
+        except OSError as exc:  # a full disk must not lock the owner out; sessions stay valid in memory
+            log.warning("Cannot save sessions: %s", exc)
+            if name:
+                Path(name).unlink(missing_ok=True)
 
     @staticmethod
     def _live(item: dict[str, float], now: float) -> bool:

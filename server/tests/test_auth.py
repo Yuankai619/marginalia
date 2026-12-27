@@ -185,6 +185,16 @@ def test_sessions_survive_a_restart_but_not_a_password_change_or_logout(site):
     assert browser(cookies=cookies).get("/api/courses").status_code == 401
 
 
+def test_login_still_works_when_sessions_cannot_be_saved(site, monkeypatch):
+    def full(*_, **__):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(auth.tempfile, "mkstemp", full)
+    client = browser()
+    assert sign_in(client).status_code == 303
+    assert client.get("/api/courses").status_code == 200
+
+
 def test_open_event_stream_ends_after_logout(tmp_path):
     async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
