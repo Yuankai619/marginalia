@@ -82,7 +82,10 @@ def session(name: str) -> ort.InferenceSession:
     if device == "cuda" or (
         device == "auto" and "CUDAExecutionProvider" in ort.get_available_providers()
     ):
-        providers.insert(0, "CUDAExecutionProvider")
+        # Every voice clip has its own length, and by default cuDNN benchmarks its
+        # algorithms again for each new one: three times slower, twice the memory.
+        options = {"cudnn_conv_algo_search": "DEFAULT"}
+        providers.insert(0, ("CUDAExecutionProvider", options))
     model = ort.InferenceSession(str(weights(name)), opts, providers=providers)
     # ONNX Runtime falls back to the CPU without an error; gpu.run has to know.
     if device == "cuda" and model.get_providers()[0] != "CUDAExecutionProvider":

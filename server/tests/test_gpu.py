@@ -273,7 +273,7 @@ def test_only_the_child_process_puts_speaker_models_on_the_gpu(monkeypatch):
 
     class Session:
         def __init__(self, path, options, providers):
-            asked.append(providers[0])
+            asked.append([p if isinstance(p, str) else p[0] for p in providers][0])
 
         def get_providers(self):
             return ["CPUExecutionProvider"]  # what ONNX Runtime does when CUDA does not work
