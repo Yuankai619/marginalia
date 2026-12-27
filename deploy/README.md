@@ -4,7 +4,7 @@ One container runs the web app, the backend and speech recognition for a single 
 
 The login protects against other accounts, not against people who control Docker. Everyone in the `docker` group can act as root: read this directory, the recordings and the Claude login, or enter the container. Check who is in it with `getent group docker` before you install. If you do not trust all of them, use a separate machine or your own rootless Docker daemon.
 
-Requirements on the server: x86-64 Linux, Docker with Compose v2, membership of the `docker` group, about 3 GB on the Docker disk and 6 GB in the install directory (2 GB without a GPU). An NVIDIA GPU with a CUDA 12 driver is optional. The NVIDIA container runtime is not needed.
+Requirements on the server: x86-64 Linux, Docker with Compose v2, membership of the `docker` group, about 3 GB on the Docker disk and 3 GB in the install directory. An NVIDIA GPU with a CUDA 12 driver is optional. The NVIDIA container runtime is not needed.
 
 ## Install
 
@@ -26,9 +26,11 @@ cd ~/marginalia
 ./marginalia.sh setup marginalia.tar
 ```
 
-`setup` picks a free port, writes a random password to `auth/password` (mode 600, never printed), downloads the CUDA libraries, the speech model and the speaker models into this directory, checks them against known hashes, and starts the container. The server itself never downloads a model.
+`setup` picks a free port, writes a random password to `auth/password` (mode 600, never printed), downloads the CUDA library, the speech model and the speaker models into this directory, checks them against known hashes, and starts the container. The server itself never downloads a model: if a file is missing later, the job says so and `./marginalia.sh repair` fetches it.
 
-Each installation gets its own random name, `marginalia-<8 characters>`, stored in `.env`. Its container, network and image tags start with that name, and the script manages nothing else. A second installation only needs another empty directory; a copied directory is refused as long as the original is installed.
+Each installation gets a random ID, kept in `.install` and attached as a label to its container, network and images. The script stops, overwrites or deletes only what carries exactly that ID, and refuses otherwise. It also refuses to work in a copy of the directory, or when one of its directories is a symbolic link. A second installation only needs another empty directory.
+
+Always use the script. `docker compose` typed by hand goes by the project name alone and checks nothing.
 
 ## Open it
 
@@ -67,20 +69,35 @@ Open the printed address, approve, and paste the code back. The login is stored 
 | `MARGINALIA_MIN_FREE_GB` | 20 | Uploads and recordings that would leave less free space are refused |
 | `MARGINALIA_TZ` | Asia/Taipei | Time zone |
 
-The speech and speaker models are loaded for each job and their GPU memory is returned as soon as that ends. One GPU job runs at a time. If the card is full, the job waits and retries for about two minutes, then uses the CPU.
+Whisper is loaded for each job and its GPU memory is returned as soon as that ends. Speaker recognition runs on the CPU, where it is faster. One GPU job runs at a time. If the card is full, the job waits and retries for about two minutes, then uses the CPU.
 
 On a full disk you can still sign in, edit notes, delete files and answer questions: JSON requests up to 1 MB are always accepted. Jobs that have already started are not stopped.
 
 ## Update and roll back
 
-Build and copy the new image as in Install, and copy the files from `deploy/` again. If the list of CUDA libraries changed, `update` downloads them again and needs 6 GB for a moment. While the old `marginalia.tar` is still on the server, `rsync` sends only what changed. Then:
+Build and copy the new image as in Install, and copy the files from `deploy/` again. If the CUDA library changed, `update` downloads it again and needs 2 GB for a moment. While the old `marginalia.tar` is still on the server, `rsync` sends only what changed. Then:
 
 ```sh
 ./marginalia.sh update marginalia.tar
 ./marginalia.sh rollback
 ```
 
-`update` makes a backup first and returns to the current image by itself if the new one does not become healthy. It keeps the previous image and removes older ones that this installation loaded. If `update` is interrupted, the next command returns to the version that was running before. Updating or restarting stops a running job; start it again afterwards. `rollback` changes the program, not the data.
+`update` makes a backup first and returns to the current image by itself if the new one does not become healthy. It keeps the previous image and removes older ones of this installation. If `update` is interrupted, the next command returns to the version that was running before. Updating or restarting stops a running job; start it again afterwards. `rollback` changes the program, not the data.
+
+### Installations without an ID
+
+If `.install` is missing, every command that changes something asks for `claim`. Copy the current files from `deploy/` as above, then:
+
+```sh
+./marginalia.sh claim
+./marginalia.sh update marginalia.tar
+```
+
+`claim` first checks that exactly one container was started from this directory, that it uses this directory's `courses`, that it runs the image named in `.env`, and that nothing else uses its project or network. If any of that is wrong it changes nothing. Then it replaces the container and network with labelled ones that run the same image. Files, port and password stay, and so does the previous image for `rollback`. The app is away for a few seconds. If `claim` is interrupted, run it again.
+
+This includes the first version, in which every installation was called `marginalia` and `.env` had no `COMPOSE_PROJECT_NAME`.
+
+Older image tags have no ID, so `claim` only prints their names. Check that nothing else uses them, then remove them with `docker image rm`. Backups made before are kept and do not count towards the seven.
 
 ## Crashes
 
@@ -88,7 +105,7 @@ Docker restarts the container when the server process ends and when the machine 
 
 ## Backup
 
-`./marginalia.sh backup` writes `backups/<time>/` and keeps the newest seven. The container pauses for a few seconds meanwhile.
+`./marginalia.sh backup` writes `backups/<time>/` and keeps the newest seven it made. Anything else in `backups/` is left alone. The container pauses for a few seconds meanwhile.
 
 - `data.tar.gz`: notes, chats, exams, transcripts, alignment, settings and voiceprints.
 - `media/`: everything recorded in Marginalia, because no other copy exists. These are hard links, so they need no extra space until the original is deleted.
@@ -103,24 +120,38 @@ Hard links do not protect against a broken disk, so copy the backups off the ser
 rsync -aH SERVER:marginalia/backups/ ./marginalia-backups/
 ```
 
-To restore, stop the container, unpack both parts in the install directory, put your uploaded files back and start it. Copy with `rsync -a` or `cp -p`: with a changed file time, videos are transcribed again.
+### Restore into an empty directory
+
+This is the safe way: the current installation stays as it is until you have looked at the result. Install into a new directory as described above (it gets its own port and password), then:
 
 ```sh
 ./marginalia.sh stop
-tar -xpzf backups/<time>/data.tar.gz courses
-cp -a backups/<time>/media/. .
+tar -xpzf BACKUP/data.tar.gz courses
+cp -a BACKUP/media/. .
 rsync -a SLIDES-AND-VIDEOS/ courses/<course>/materials/
 ./marginalia.sh start
 ```
 
-Then press 產生筆記 on each course page. It renders the missing slide images again and keeps existing notes and transcripts.
+`BACKUP` is one `backups/<time>` directory. Do not unpack its `.env`: that belongs to the other installation. Press 產生筆記 on each course page to render the missing slide images again; existing notes and transcripts are kept. When everything is there, run `./marginalia.sh remove` in the old directory.
+
+### Restore in place
+
+Notes and transcripts go back to the time of the backup; files made since then stay. Recordings that still exist are the same files as in the backup, so skip them:
+
+```sh
+./marginalia.sh backup
+./marginalia.sh stop
+tar -xpzf backups/<time>/data.tar.gz courses
+rsync -a --ignore-existing --exclude=.marginalia backups/<time>/media/ ./
+./marginalia.sh start
+```
+
+Copy with `rsync -a` or `cp -a` in both cases: with a changed file time, videos are transcribed again.
 
 ## Remove
 
 ```sh
-project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env)
-docker compose --project-name "$project" down
-cut -d ' ' -f 1 images | xargs docker image rm
+./marginalia.sh remove
 ```
 
-Delete the install directory last; it holds all course data.
+This removes the container, the network and the images of this installation after checking their ID, and leaves everything in the directory. `setup` starts it again. Delete the directory yourself when you no longer need it; it holds all course data.

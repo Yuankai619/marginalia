@@ -35,6 +35,10 @@ _MODELS = {
 }
 
 
+class Missing(RuntimeError):
+    """A model that only the deployment script may download is absent or damaged."""
+
+
 def weights(name: str) -> Path:
     url, expected = _MODELS[name]
     root = Path(
@@ -47,6 +51,8 @@ def weights(name: str) -> Path:
         with path.open("rb") as f:
             if hashlib.file_digest(f, "sha256").hexdigest() == expected:
                 return path
+    if not config.MODEL_DOWNLOADS:
+        raise Missing("伺服器缺少說話者模型，請在伺服器執行 ./marginalia.sh repair")
     digest = hashlib.sha256()
     with (
         urllib.request.urlopen(url, timeout=60) as source,
@@ -62,39 +68,15 @@ def weights(name: str) -> Path:
     return path
 
 
-_device = "auto"
-
-
-def use(device: str) -> None:
-    """Load models on "cuda" or "cpu" from now on. Only for a child process of gpu.run."""
-    global _device
-    _device = device
-    session.cache_clear()
-    # On CUDA it warns about every layer for every clip, which buries the server log.
-    ort.set_default_logger_severity(3)
-
-
 @lru_cache(maxsize=2)
 def session(name: str) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
-    if _device != "auto":
-        opts.log_severity_level = 3
-    # On a shared GPU the server process itself must never hold graphics memory.
-    device = "cpu" if _device == "auto" and config.GPU else _device
     providers = ["CPUExecutionProvider"]
-    if device == "cuda" or (
-        device == "auto" and "CUDAExecutionProvider" in ort.get_available_providers()
-    ):
-        # Every voice clip has its own length, and by default cuDNN benchmarks its
-        # algorithms again for each new one: three times slower, twice the memory.
-        options = {"cudnn_conv_algo_search": "DEFAULT"}
-        providers.insert(0, ("CUDAExecutionProvider", options))
-    model = ort.InferenceSession(str(weights(name)), opts, providers=providers)
-    # ONNX Runtime falls back to the CPU without an error; gpu.run has to know.
-    if device == "cuda" and model.get_providers()[0] != "CUDAExecutionProvider":
-        raise RuntimeError("ONNX Runtime cannot use CUDA")
-    return model
+    # On a shared GPU the card is left to Whisper: these small models are as fast without it.
+    if not config.GPU and "CUDAExecutionProvider" in ort.get_available_providers():
+        providers.insert(0, "CUDAExecutionProvider")
+    return ort.InferenceSession(str(weights(name)), opts, providers=providers)
 
 
 def unit(x: np.ndarray) -> np.ndarray:

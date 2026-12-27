@@ -53,10 +53,15 @@ def load_model(name: str, device: str = "auto"):
 
     # A pinned revision was downloaded and verified beforehand (deploy/fetch_models.py); never swap it at run time.
     pinned = {"revision": config.WHISPER_REVISION, "local_files_only": True} if config.WHISPER_REVISION else {}
-    return WhisperModel(
-        name, device=_device() if device == "auto" else device, cpu_threads=config.WHISPER_THREADS,
-        compute_type="int8_float16" if device == "cuda" else "int8", **pinned,
-    )  # fmt: skip
+    try:
+        return WhisperModel(
+            name, device=_device() if device == "auto" else device, cpu_threads=config.WHISPER_THREADS,
+            compute_type="int8_float16" if device == "cuda" else "int8", **pinned,
+        )  # fmt: skip
+    except FileNotFoundError as exc:
+        if pinned:
+            raise RuntimeError("The speech model is missing. Run ./marginalia.sh repair on the server") from exc
+        raise
 
 
 def _decode(device: str, wav: str, model_name: str, prompt: str) -> Iterator[tuple]:

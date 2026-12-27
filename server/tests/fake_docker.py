@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""A stand-in for the docker CLI with containers and images in a JSON file, for test_deploy_script.py."""
+"""A stand-in for the docker CLI with its objects in a JSON file, for test_deploy_script.py."""
 
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,9 @@ state = json.loads((root / "state.json").read_text())
 args = sys.argv[1:]
 with (root / "log").open("a") as log:
     log.write(" ".join(args) + "\n")
+
+PROJECT = "com.docker.compose.project"
+OWNER = "io.marginalia.install"
 
 
 def finish(code=0):
@@ -30,31 +34,80 @@ def flag(name, default=None):
     return args[args.index(name) + 1] if name in args else default
 
 
-def find(key):
-    return next((c for c in state["containers"] if key in (c["id"], c["name"])), None)
+def new_id():
+    state["count"] = state.get("count", 0) + 1
+    return hashlib.sha256(str(state["count"]).encode()).hexdigest()
 
 
-def render(template, fields):
-    print(re.sub(r"\{\{(.+?)\}\}", lambda m: str(fields.get(m[1].strip(), "")), template))
+def find(kind, key):
+    return next((o for o in state[kind] if key in (o["id"], o["name"])), None) or finish(1)
 
 
-if args[0] == "compose":
+def image(key):
+    """An image by tag or ID; docker prints an empty line for one that does not exist."""
+    number = state["images"].get(key, key)
+    if number not in state["labels"]:
+        print()
+        finish(1)
+    return {"id": number, "labels": state["labels"][number]}
+
+
+def listed(kind):
+    found = state[kind]
+    for i, arg in enumerate(args):
+        if arg != "--filter":
+            continue
+        key, value = args[i + 1].split("=", 1)
+        if key == "label":
+            name, _, wanted = value.partition("=")
+            found = [o for o in found if o["labels"].get(name) == wanted]
+        else:
+            found = [o for o in found if re.search(value, o["name"])]
+    for item in found:
+        print(item["id"])
+
+
+def render(template, thing):
+    if "range" in template:  # the mount at a path, or the containers of a network
+        wanted = re.search(r'\.Destination "(.+?)"', template)
+        print(thing["mounts"].get(wanted[1], "") if wanted else " ".join(thing["containers"]))
+        return
+    fields = {
+        ".Id": thing["id"], ".State.Health.Status": thing.get("health"), ".State.Status": thing.get("status"),
+        ".RestartCount": thing.get("restarts"), ".Config.Image": thing.get("image"), ".Image": thing.get("image_id"),
+    }  # fmt: skip
+
+    def value(match):
+        label = re.fullmatch(r'index (?:\.Config)?\.Labels "(.+)"', match[1].strip())
+        return thing["labels"].get(label[1], "") if label else str(fields[match[1].strip()])
+
+    print(re.sub(r"\{\{(.+?)\}\}", value, template))
+
+
+def compose():
     project = flag("--project-name") or setting("COMPOSE_PROJECT_NAME") or "marginalia"
-    mine = next((c for c in state["containers"] if c["project"] == project), None)
+    mine = next((c for c in state["containers"] if c["labels"].get(PROJECT) == project), None)
     if "up" in args:
-        image = setting("MARGINALIA_IMAGE")
+        tag = setting("MARGINALIA_IMAGE")
         if state.get("kill_on_up"):  # the terminal goes away before docker did anything
             state["kill_on_up"] = False
             (root / "state.json").write_text(json.dumps(state))
             os.kill(os.getppid(), signal.SIGKILL)
             sys.exit(1)
-        if "--remove-orphans" in args:
-            state["containers"] = [c for c in state["containers"] if c["project"] != project or c is mine]
+        owner = {OWNER: setting("MARGINALIA_INSTALL_ID")} if setting("MARGINALIA_INSTALL_ID") else {}
+        labels = {PROJECT: project, f"{PROJECT}.working_dir": os.getcwd(), **owner}
         if not mine:
-            mine = {"id": f"id-{project}", "name": "marginalia", "project": project, "dir": os.getcwd()}
+            mine = {"id": new_id(), "name": f"{project}-app-1"}
             state["containers"].append(mine)
-        mine.update(image=image, status="running", health="unhealthy" if "broken" in image else "healthy")
-        mine["restarts"] = 9 if "broken" in image else 0
+        name = f"{project}_default"
+        if not any(n["name"] == name for n in state["networks"]):
+            state["networks"].append({"id": new_id(), "name": name, "labels": {PROJECT: project, **owner}})
+        next(n for n in state["networks"] if n["name"] == name)["containers"] = [mine["id"]]
+        bad = "broken" in tag
+        mine.update(labels=labels, image=tag, image_id=image(tag)["id"], status="running", restarts=9 if bad else 0)
+        mine.update(health="unhealthy" if bad else "healthy", mounts={"/data/courses": f"{os.getcwd()}/courses"})
+        if setting("MARGINALIA_GPU") == "1":
+            mine["mounts"]["/opt/nvidia/lib"] = f"{os.getcwd()}/gpu"
     elif "restart" in args:
         if state.get("restart_code"):
             finish(state["restart_code"])
@@ -65,25 +118,54 @@ if args[0] == "compose":
         mine["status"] = "exited"
     elif "ps" in args and mine and "--quiet" in args:
         print(mine["id"])
-elif args[0] in {"pause", "unpause"}:
-    find(args[1])["status"] = "paused" if args[0] == "pause" else "running"
-elif args[0] == "inspect":
-    c = find(args[-1]) or finish(1)
-    render(flag("--format"), {
-        ".State.Health.Status": c["health"], ".State.Status": c["status"], ".RestartCount": c["restarts"],
-        ".Config.Image": c["image"], 'index .Config.Labels "com.docker.compose.project.working_dir"': c["dir"],
-    })  # fmt: skip
-elif args[:2] == ["image", "inspect"]:
-    if args[-1] not in state["images"]:
-        print()
-        finish(1)
-    render(flag("--format", ""), {".Id": state["images"][args[-1]]})
-elif args[:2] == ["image", "ls"]:
-    print("\n".join(state["images"]))
-elif args[:2] == ["image", "rm"]:
-    state["images"].pop(args[2], None) or finish(1)
-elif args[0] == "tag":
-    state["images"][args[2]] = state["images"][args[1]]
-elif args[0] == "load":
-    state["images"]["marginalia:from-tar"] = "sha-tar"
+
+
+match args:
+    case ["compose", *_]:
+        compose()
+    case ["pause" | "unpause" | "stop" as verb, key]:
+        find("containers", key)["status"] = {"pause": "paused", "unpause": "running", "stop": "exited"}[verb]
+    case ["ps", *_]:
+        listed("containers")
+    case ["create", *_]:
+        source = image(args[-1])
+        owner = dict([flag("--label").split("=", 1)])
+        made = {"id": new_id(), "name": flag("--name"), "labels": {**source["labels"], **owner}, "status": "created"}
+        state["containers"].append(made)
+        print(made["id"])
+    case ["commit", *_, key]:
+        number = f"sha256:{new_id()}"
+        changes = dict(pair.split("=", 1) for pair in flag("--change").split()[1:])
+        state["labels"][number] = {**find("containers", key)["labels"], **changes}
+        print(number)
+    case ["rm", key]:
+        if find("containers", key)["status"] == "running":
+            finish(1)
+        state["containers"].remove(find("containers", key))
+    case ["network", "ls", *_]:
+        listed("networks")
+    case ["network", "inspect", *_, key]:
+        render(flag("--format"), find("networks", key))
+    case ["network", "rm", key]:
+        state["networks"].remove(find("networks", key))
+    case ["image", "inspect", *_, key]:
+        render(flag("--format", ""), image(key))
+    case ["image", "ls", *_, key]:
+        print("\n".join(number for tag, number in state["images"].items() if tag.split(":")[0] == key))
+    case ["image", "rm", key]:
+        state["images"].pop(key, None) or finish(1)
+    case ["inspect", "--type", "image", *_, key]:
+        render(flag("--format"), image(key))
+    case ["inspect", *_, key]:
+        render(flag("--format"), find("networks" if flag("--type") == "network" else "containers", key))
+    case ["tag", source, tag]:
+        state["images"][tag] = image(source)["id"]
+    case ["load", *_]:
+        tag, number = state["archive"]
+        state["images"][tag] = number
+        state["labels"].setdefault(number, {})
+    case ["run" | "logs" | "stats" | "exec", *_]:
+        pass
+    case _:
+        sys.exit(f"fake docker: {args}")
 finish()

@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import os
+import runpy
 import threading
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
-from marginalia import disk
+from marginalia import config, disk
 from marginalia.api import create_app
-from marginalia.jobs import JobRunner
+from marginalia.jobs import JobError, JobRunner
+from marginalia.recordings import analyze, models
 
 
 @pytest.fixture
@@ -83,6 +89,57 @@ def test_small_json_writes_still_work_on_a_full_disk(low_disk):
     low_disk.free = -1
     assert low_disk.client.post("/api/courses", json={"title": "new"}).status_code == 200
     assert low_disk.client.post("/api/courses", json={"title": "x" * disk.SMALL_JSON}).status_code == 507
+
+
+def test_a_recording_part_cannot_pass_as_small_json(low_disk):
+    low_disk.free = 1000
+    client = low_disk.client
+    headers = {"X-Recording-Writer": "d" * 32}
+    path = f"/api/recordings/{client.post('/api/recordings', json={'kind': 'audio', 'format': 'webm'}, headers=headers).json()['id']}"
+    low_disk.free = -1
+    for kind, status in {"application/json": 415, "Application/JSON; charset=utf-8": 415, "audio/webm": 507}.items():
+        response = client.put(f"{path}/chunks/0", content=b"{}", headers={**headers, "Content-Type": kind})
+        assert response.status_code == status, kind
+    assert client.get(path).json()["nextChunk"] == 0
+
+
+def test_the_server_never_downloads_a_model_when_deployed(course, tmp_path, monkeypatch):
+    monkeypatch.setenv("MARGINALIA_SPEAKER_MODELS", str(tmp_path))
+    monkeypatch.setattr(config, "MODEL_DOWNLOADS", False)
+    monkeypatch.setattr(models.urllib.request, "urlopen", lambda *_, **__: pytest.fail("tried to download"))
+    (tmp_path / "campplus.onnx").write_text("damaged")
+    for name in models._MODELS:
+        with pytest.raises(models.Missing, match="repair"):
+            models.weights(name)
+    assert (tmp_path / "campplus.onnx").read_text() == "damaged"
+
+    @contextmanager
+    def silence(*_):
+        yield np.zeros(16000, np.int16)
+
+    monkeypatch.setattr(analyze.store, "load", lambda _: {"course": course.id})
+    monkeypatch.setattr(analyze, "publish", lambda *_: "a")
+    monkeypatch.setattr(analyze, "samples", silence)
+    models.session.cache_clear()
+    with pytest.raises(JobError, match="repair"):
+        analyze.process(course, "0" * 32, lambda *_: None)
+
+
+def test_a_wrong_model_file_is_reported_and_nothing_is_deleted(tmp_path, monkeypatch):
+    """The cache entry is a link into another cache, as a shared Hugging Face cache could have it."""
+    ours, other = tmp_path / "ours", tmp_path / "other"
+    for folder in (ours, other):
+        folder.mkdir()
+    script = Path(os.environ.get("MARGINALIA_DEPLOY_DIR") or Path(__file__).resolve().parents[2] / "deploy") / "fetch_models.py"
+    for name in ("config.json", "model.bin", "preprocessor_config.json", "tokenizer.json", "vocabulary.json"):
+        (other / name).write_text("another version")
+        (ours / name).symlink_to(other / name)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda *_, **__: str(ours))
+    monkeypatch.setattr(config, "MODEL_DOWNLOADS", False)
+    with pytest.raises(SystemExit, match="not the expected file"):
+        runpy.run_path(str(script))
+    assert all((folder / "config.json").read_text() == "another version" for folder in (ours, other))
+    assert len(list(ours.iterdir())) == len(list(other.iterdir())) == 5
 
 
 def test_parallel_uploads_cannot_claim_the_same_space(low_disk):

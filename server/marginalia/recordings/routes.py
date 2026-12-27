@@ -108,6 +108,10 @@ def router(jobs) -> APIRouter:
 
     @api.put("/recordings/{rid}/chunks/{index}")
     async def put(rid: str, index: Annotated[int, Path(ge=0)], request: Request):
+        # Small JSON bodies may use the disk reserve (disk.py); a recording must not pass as one.
+        kind = request.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if kind == "application/json":
+            raise HTTPException(415, "錄製分段必須以二進位格式傳送")
         data = bytearray()
         async for part in request.stream():
             if len(data) + len(part) > store.MAX_CHUNK:

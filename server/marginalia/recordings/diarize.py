@@ -7,8 +7,6 @@ from itertools import pairwise
 
 import numpy as np
 
-from .. import config, gpu
-from . import models
 from .models import RATE, encode, session, unit
 
 
@@ -21,44 +19,14 @@ class Turn:
     speaker: str | None = None
 
 
-def windows(
-    pcm: np.ndarray, progress, limit=4, on_wait=lambda: None
-) -> list[Turn]:
-    turns = []
-
-    def receive(item):
-        turns.extend(item[1])
-        progress(item[0])
-
-    if config.GPU:
-        gpu.run(
-            _scan_on,
-            np.asarray(pcm),
-            limit,
-            on_start=lambda _: turns.clear(),
-            on_item=receive,
-            on_wait=on_wait,
-        )
-    else:
-        for item in _scan(pcm, limit):
-            receive(item)
-    return turns
-
-
-def _scan_on(device, pcm, limit):
-    models.use(device)
-    yield from _scan(pcm, limit)
-
-
-def _scan(pcm: np.ndarray, limit):
-    """Yield the finished fraction and the turns of each window."""
+def windows(pcm: np.ndarray, progress, limit=4) -> list[Turn]:
     # Each ten-second window has its own label permutation. Keep the central
     # eight seconds but allow context on both sides for a clean embedding.
     model = session("segment")
+    turns = []
     for pos in range(0, len(pcm), 8 * RATE):
         base = pos - RATE
         start, end = max(0, base), min(len(pcm), base + 10 * RATE)
-        turns = []
         x = np.zeros(10 * RATE, dtype=np.float32)
         x[start - base : end - base] = pcm[start:end] / 32768
         logits = model.run(None, {"input_values": x[None, None]})[0][0]
@@ -96,7 +64,8 @@ def _scan(pcm: np.ndarray, limit):
                 else:
                     turn.vector = encode(x[lo:hi])
                 turns.append(turn)
-        yield min(1.0, (pos + 8 * RATE) / len(pcm)), turns
+        progress(min(1.0, (pos + 8 * RATE) / len(pcm)))
+    return turns
 
 
 def cluster(turns: list[Turn]) -> None:

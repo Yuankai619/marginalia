@@ -1,8 +1,2 @@
-# CUDA libraries for Whisper (cuBLAS) and speaker recognition (all of them), kept outside the image. Any CUDA 12
-# driver can run them. ONNX Runtime here replaces the CPU build in the image, so it must support the image's Python.
+# The CUDA library Whisper (ctranslate2) loads at run time, kept outside the image. Any CUDA 12 driver can run it.
 nvidia-cublas-cu12==12.4.5.8 --hash=sha256:2fc8da60df463fdefa81e323eef2e36489e1c94335b5358bcb38360adf75ac9b
-nvidia-cuda-runtime-cu12==12.8.90 --hash=sha256:adade8dcbd0edf427b7204d480d6066d33902cab2a4707dcfc48a2d0fd44ab90
-nvidia-cudnn-cu12==9.10.2.21 --hash=sha256:949452be657fa16687d0930933f032835951ef0892b37d2d53824d1a84dc97a8
-nvidia-cufft-cu12==11.3.3.83 --hash=sha256:4d2dd21ec0b88cf61b62e6b43564355e5222e4a3fb394cac0db101f2dd0d4f74
-nvidia-curand-cu12==10.3.9.90 --hash=sha256:b32331d4f4df5d6eefa0554c565b626c7216f87a06a4f56fab27c3b68a830ec9
-onnxruntime-gpu==1.23.2 --hash=sha256:4f2d1f720685d729b5258ec1b36dee1de381b8898189908c98cbeecdb2f2b5c2

@@ -3,6 +3,8 @@ services:
   app:
     image: ${MARGINALIA_IMAGE:?}
     pull_policy: never # the tag exists only on this machine
+    labels:
+      io.marginalia.install: ${MARGINALIA_INSTALL_ID:?} # from .install; marginalia.sh changes nothing without it
     user: ${MARGINALIA_UID:?}:${MARGINALIA_GID:?}
     restart: unless-stopped
     ports:
@@ -33,3 +35,7 @@ services:
     logging:
       driver: json-file
       options: { max-size: 10m, max-file: "3" }
+networks:
+  default:
+    labels:
+      io.marginalia.install: ${MARGINALIA_INSTALL_ID:?}

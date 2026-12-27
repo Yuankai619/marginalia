@@ -43,7 +43,7 @@ server/                   Python 3.12, uv
     jobs.py               background job runner + progress events
     api.py                FastAPI app
     auth.py webapp.py     private server only: login, serving the built web app
-    disk.py gpu.py        private server only: disk reserve for uploads, speech models on a shared GPU
+    disk.py gpu.py        private server only: disk reserve for uploads, Whisper on a shared GPU
     reader.py             private server only: prebuilt static reader for exports, instead of Node.js
     cancel.py             lets code deep inside a job notice that the job was cancelled
     export.py             static export used by `pnpm build`
@@ -578,8 +578,9 @@ desktop app behave as before.
 | `MARGINALIA_WEB_DIST` | Serve this web build; unknown paths outside `/api`, `/files` and `/assets` return `index.html`. |
 | `MARGINALIA_MIN_FREE_GB` | Refuse request bodies (507) that would leave less free space on the courses disk. See Disk reserve. |
 | `MARGINALIA_CLAUDE_LOGIN_COMMAND` | Adds `loginCommand` to the Claude account, shown in place of `claude auth login`. |
-| `MARGINALIA_GPU=1` | Run speech and speaker models through `gpu.py`. |
+| `MARGINALIA_GPU=1` | Run Whisper through `gpu.py` and keep the speaker models on the CPU. |
 | `MARGINALIA_WHISPER_REVISION` | Use exactly this Hugging Face commit of the speech model, from the local cache only. `deploy/fetch_models.py` downloads and verifies it. |
+| `MARGINALIA_MODEL_DOWNLOADS=0` | Never download a speaker model. A job or enrollment that misses one fails with the repair command. |
 | `MARGINALIA_STATIC_DIST` | A static reader built for the address `/__MARGINALIA_BASE__/`. See Export without Node.js. |
 
 ### Login
@@ -607,10 +608,10 @@ desktop app behave as before.
   once for anything else. Space claimed by a request in progress is reserved until it ends. Bodies need a
   `Content-Length` (411).
 - JSON bodies up to 1 MiB always pass, so notes can be saved and things deleted on a full disk. Clients that send
-  recordings must use a binary or multipart type.
+  recordings must use a binary or multipart type; a recording part declared as JSON is refused with 415.
 - Files written by jobs are not covered.
 
-### Speech models on a shared GPU
+### Whisper on a shared GPU
 
 `gpu.run(work, *args, on_item, on_start, on_wait)` runs a module-level generator function `work(device, *args)` in a
 child process and passes on what it yields. The model is loaded inside the child, so all GPU memory is returned when
@@ -622,10 +623,22 @@ waiting.
 `gpu.run` checks for a cancelled job twice a second while it waits, loads or decodes. Code that writes a result calls
 `cancel.checkpoint()` right before it; the job runner installs the check, and outside a job it does nothing.
 
-Whisper, speaker segmentation and voiceprints of a new recording all run this way, one after the other. ONNX Runtime
-falls back to the CPU without an error, so `recordings.models.session` refuses that inside a GPU run. The server process
-itself keeps speaker models on the CPU: saving a voiceprint needs only a few short clips, and graphics memory loaded
-there would never be returned.
+Only Whisper runs this way. Speaker segmentation, voiceprints and matching against saved voiceprints run on two CPU
+threads in the server process, for new recordings as well as for enrollment: they are small, every clip has its own
+length, and the GPU took 1.7 times as long for an hour of audio (see [measurements](recording-tests.md#gpu-verification)).
+That leaves the shared card to Whisper.
+
+### Deployment ownership
+
+`deploy/marginalia.sh` shares its machine with other people's containers. `setup` draws a 128-bit ID and writes it, with
+the directory's path, to `.install`. The container, the network and every image tag it creates carry the ID in the label
+`io.marginalia.install`; directories it may delete later hold it in a `.marginalia` file together with their inode and
+path. Before it stops, overwrites or deletes anything, the script compares all of that and otherwise changes nothing.
+An image must also be listed in `images` with its ID, because images built on ours inherit the label. Files are only
+touched inside the installation directory and never through a symbolic link.
+
+All such commands are in the script's Ownership section, and nowhere else; `tests/test_deploy_script.py` enforces that and
+runs every command against foreign objects. Put new ones there, with a test.
 
 When note generation fails and Claude is not signed in, the job's `error` says so; slides and transcripts made by the
 same job are kept.

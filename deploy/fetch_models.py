@@ -1,7 +1,8 @@
 """Download the pinned speech and speaker models and check every file against its known SHA-256.
 
-Runs in a one-off container during setup and before an update; the server itself never downloads a model. When the
-files are already there this needs no network, only the time to read them.
+Runs in a one-off container during setup, repair and before an update; the server itself never downloads a model. When
+the files are already there this needs no network, only the time to read them. A wrong file is reported and left alone:
+the entries of a model cache are links, and what they lead to may belong to another cache.
 """
 
 import hashlib
@@ -43,9 +44,8 @@ for name, expected in FILES.items():
     with path.open("rb") as file:
         actual = hashlib.file_digest(file, "sha256").hexdigest()
     if actual != expected:
-        path.resolve().unlink()  # so that the next attempt downloads it again
-        path.unlink(missing_ok=True)
-        raise SystemExit(f"{name} is not the expected file and was removed; run the command again")
+        raise SystemExit(f"{path} is not the expected file. Move models/hub away and run ./marginalia.sh repair")
+config.MODEL_DOWNLOADS = True
 for name in models._MODELS:
     models.weights(name)  # downloads a missing or damaged file, and refuses a wrong one
 print(f"Models verified: speaker recognition; {config.WHISPER_MODEL} at {config.WHISPER_REVISION[:12]}")

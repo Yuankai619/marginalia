@@ -380,7 +380,7 @@ The backend supplies context from the current course: visible slides, speaker no
 
 ## Running on a private server
 
-[deploy/](deploy/README.md) runs the full app in one Docker container behind a login, with optional NVIDIA GPU transcription and speaker recognition. Reach it through an SSH tunnel.
+[deploy/](deploy/README.md) runs the full app in one Docker container behind a login, with optional NVIDIA GPU transcription. Reach it through an SSH tunnel.
 
 ## Deploying a static reader
 

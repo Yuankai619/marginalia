@@ -96,17 +96,12 @@ the same environment. This setup was exercised on a local RTX 3060 Ti with drive
 CUDA 12 libraries, cuDNN 9 and the multilingual small Whisper model. NVIDIA documents
 [minor-version compatibility and limits](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).
 
-A private server gets the same libraries through [deploy/](../deploy/README.md) and runs all
-models through `gpu.run`. Measured on an RTX 3090 with driver 535, `large-v3-turbo`, synthetic
-speech and other software on the machine, model loading included:
+A private server ([deploy/](../deploy/README.md)) uses the GPU for Whisper only and gets just cuBLAS. Measured on an
+RTX 3090 with driver 535, synthetic speech and other software on the machine, model loading included:
 
-| Work | Time | GPU memory |
+| Speaker segmentation and voiceprints | Two CPU threads | GPU, 281 MiB |
 | --- | ---: | ---: |
-| Speaker segmentation and voiceprints, 197 s of audio, GPU | 5.8 s | 281 MiB |
-| The same on two CPU threads | 3.6 s | none |
-| The same on the GPU with cuDNN's default algorithm search | 18.0 s | 503 MiB |
-| Whole recording job, 26 s with three speakers | 11.8 s | 1.3 GiB at most |
-| Whole recording job, 436 s with three speakers | 61 s | 1.3 GiB at most |
+| 197 s of audio | 3.6 s | 5.8 s |
+| 1 hour of audio, 1,370 voice clips, two runs each | 61.8 s and 62.3 s | 107.9 s and 107.6 s |
 
-The speaker models are small and every voice clip has its own length, so the GPU does not beat
-the CPU for them. Speaker changes make Whisper decode many short clips, which takes most of the job.
+The models are small and every voice clip has its own length, so the GPU does not beat the CPU for them.

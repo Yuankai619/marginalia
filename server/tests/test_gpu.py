@@ -12,9 +12,8 @@ import pytest
 
 from marginalia import cancel, config, gpu, media, transcribe
 from marginalia.jobs import JobRunner
-from marginalia.recordings import diarize, models
+from marginalia.recordings import models
 from marginalia.recordings import speech as recording_speech
-from marginalia.recordings.diarize import Turn
 from marginalia.store import read_json
 
 
@@ -233,13 +232,6 @@ def test_result_is_not_committed_after_a_cancel(recording, monkeypatch):
     assert recording.transcript("a") is None
 
 
-def scan_twice(device, pcm, limit):
-    yield 0.5, [Turn(0, 1, speaker=device)]
-    if device == "cuda":
-        raise RuntimeError("Failed to allocate memory for requested buffer of size 1024")
-    yield 1.0, [Turn(1, len(pcm) / 16000, speaker=device)]
-
-
 def clip_twice(device, pcm, spans, model, prompt):
     yield 2.0, "zh", [(0.0, 2.0, "网络", [(0.0, 2.0, "网络")])]
     if device == "cuda":
@@ -247,21 +239,17 @@ def clip_twice(device, pcm, spans, model, prompt):
     yield 4.0, "en", [(2.0, 4.0, "packet", [(2.0, 4.0, "packet")])]
 
 
-def test_recordings_use_the_shared_gpu_and_drop_a_failed_attempt(recording, monkeypatch):
-    monkeypatch.setattr(diarize, "_scan_on", scan_twice)
+def test_recordings_wait_for_the_shared_gpu_and_drop_a_failed_attempt(recording, monkeypatch):
     monkeypatch.setattr(recording_speech, "_decode", clip_twice)
     pcm = np.zeros(4 * 16000, np.int16)
-    waits = []
+    messages = []
+    work = lambda: recording_speech.decode(recording, "a", pcm, [], lambda _, message: messages.append(message))
     with gpu._exclusive(lambda: None):
-        work = lambda: waits.append(diarize.windows(pcm, lambda _: None, 4, lambda: waits.append("wait")))
-        analysis = threading.Thread(target=work)
-        analysis.start()
+        job = threading.Thread(target=work)
+        job.start()
         time.sleep(1.2)
-        assert waits == ["wait"]
-    analysis.join(30)
-    turns = waits[-1]
-    assert [(t.start, t.end, t.speaker) for t in turns] == [(0, 1, "cpu"), (1, 4, "cpu")]
-    recording_speech.decode(recording, "a", pcm, turns, lambda *_: None)
+        assert messages == ["顯示卡忙碌中，排隊等候"]
+    job.join(30)
     saved = recording.transcript("a")
     assert [s["text"] for s in saved["segments"]] == ["網絡", "packet"]
     assert saved["segments"][1]["words"] == [{"start": 2.0, "end": 4.0, "text": "packet"}]
@@ -276,25 +264,14 @@ def test_a_cancelled_recording_keeps_no_transcript(recording, monkeypatch):
     assert recording.transcript("a") is None
 
 
-def test_only_the_child_process_puts_speaker_models_on_the_gpu(monkeypatch):
+def test_speaker_models_leave_a_shared_gpu_to_whisper(monkeypatch):
     asked = []
-
-    class Session:
-        def __init__(self, path, options, providers):
-            asked.append(providers[0] if isinstance(providers[0], str) else providers[0][0])
-
-        def get_providers(self):
-            return ["CPUExecutionProvider"]  # what ONNX Runtime does when CUDA does not work
-
     monkeypatch.setattr(models, "weights", lambda name: name)
-    monkeypatch.setattr(models.ort, "InferenceSession", Session)
+    monkeypatch.setattr(models.ort, "InferenceSession", lambda path, options, providers: asked.append(providers[0]))
     monkeypatch.setattr(models.ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
-    monkeypatch.setattr(config, "GPU", True)
-    monkeypatch.setattr(models, "_device", "auto")
-    models.session.cache_clear()
-    models.session("campplus")
-    models.use("cuda")
-    with pytest.raises(RuntimeError, match="cannot use CUDA"):
+    for shared in (False, True):
+        monkeypatch.setattr(config, "GPU", shared)
+        models.session.cache_clear()
         models.session("campplus")
     models.session.cache_clear()
-    assert asked == ["CPUExecutionProvider", "CUDAExecutionProvider"]
+    assert asked == ["CUDAExecutionProvider", "CPUExecutionProvider"]
