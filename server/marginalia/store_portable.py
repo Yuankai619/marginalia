@@ -46,7 +46,8 @@ def atomic_output(path: Path, *, root: Path | None = None) -> Iterator[BinaryIO]
     _check_parents(destination.parent)
     temporary = destination.with_name(f".tmp-{secrets.token_hex(16)}")
     try:
-        with os.fdopen(os.open(temporary, _CREATE, 0o600), "wb") as output:
+        # Opened by path so that `output.name` can be handed to another program, which has no /dev/fd here.
+        with open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
             yield output
         os.replace(temporary, destination)
     finally:

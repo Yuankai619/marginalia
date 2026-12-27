@@ -69,6 +69,8 @@ def durable(path: Path, data: bytes) -> None:
 
 
 def sync_dir(path: Path) -> None:
+    if os.name != "posix":  # Windows cannot open a directory, and NTFS journals its entries
+        return
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)

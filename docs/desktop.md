@@ -153,9 +153,15 @@ cargo test --workspace --locked
 
 ## 之後要加的錄音
 
-錄音、同步錄影和說話者辨識等後端 API 完成後再做，這裡先留好位置：
+後端已經支援錄音、同步錄影和說話者辨識，契約在 [architecture.md](architecture.md) 的
+「Local recording and speakers (v1)」。桌面版的畫面還沒做，位置先留好：
 
-- 擷取麥克風、系統聲音和螢幕放在新的 `crates/marginalia-capture`，由應用直接擷取，檔案寫進課程的 `materials/`，
-  再走現有的匯入與處理流程。`marginalia-media` 只負責播放。
+- 擷取麥克風、系統聲音和螢幕放在新的 `crates/marginalia-capture`，由應用直接擷取，混成一條音軌後編成一個連續的
+  WebM、MP4 或 WAV。`marginalia-media` 只負責播放。
+- 上傳走 `crates/marginalia-client`：建立錄製、依序上傳分段、結束。每次錄製產生一個 128 位元的隨機值，
+  建立、上傳、結束和捨棄都帶 `X-Recording-Writer`。這個值只存在復原佇列裡，不寫進網址、錯誤訊息或 log。
+- 還沒送達的分段和 `X-Recording-Writer` 的值先寫進應用的資料夾，後端確認收到才刪。應用或後端中途結束，下次開啟可以接著送。
+- 不直接寫進課程的 `materials/`。後端處理完才把成品放進去，之後的對齊和產生筆記跟其他錄影一樣。
 - 錄音時持有 `session.rs` 的 `Working`。關閉視窗、換課程資料夾和安裝更新都已經先檢查它，錄音中不會被打斷。
+  後端處理錄音的工作（`recording`）和其他工作一樣，也會擋住這三件事。
 - macOS 需要在 `Info.plist` 加上麥克風與螢幕錄製的用途說明，並在 `entitlements.plist` 加上音訊輸入權限。
