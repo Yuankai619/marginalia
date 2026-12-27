@@ -88,6 +88,17 @@ def test_create_list_and_scope_validation(client):
     assert [e["id"] for e in listed] == ["midterm"]
 
 
+def test_an_exam_keeps_an_id_of_its_own(client):
+    """The browser files unsaved work under it: another exam made later under the same name has a different one."""
+    url = "/api/courses/demo/exams"
+    client.post(url, json={"title": "期中考", "id": "midterm"})
+    first = client.get(f"{url}/midterm").json()["exam"]["uid"]
+    client.put(f"{url}/midterm", json={"title": "期中考（改名）"})
+    assert client.get(f"{url}/midterm").json()["exam"]["uid"] == first
+    client.post(url, json={"title": "期末考", "id": "final"})
+    assert client.get(f"{url}/final").json()["exam"]["uid"] != first
+
+
 @pytest.mark.parametrize("bad", ["..", ".hidden", "a/b", "-x", "%2e%2e"])
 def test_bad_exam_ids_are_refused(client, bad):
     response = client.post("/api/courses/demo/exams", json={"title": "x", "id": bad})

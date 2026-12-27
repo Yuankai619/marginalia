@@ -26,7 +26,8 @@ const buttonVariants = cva(
           "border border-border bg-card text-foreground hover:border-foreground/20 hover:bg-muted/60 aria-expanded:bg-muted",
         ghost:
           "text-foreground/75 hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground aria-pressed:bg-muted aria-pressed:text-foreground",
-        destructive: "bg-destructive text-white hover:brightness-105",
+        destructive:
+          "bg-destructive text-white hover:brightness-105 dark:text-background",
       },
       size: {
         default: "h-8 gap-1.5 px-3 pointer-coarse:h-10 pointer-coarse:px-4",

@@ -215,8 +215,8 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | DELETE | `/api/courses/{c}/decks/{d}`, `/videos/{v}` | | `{trash: token}` |
 | GET | `/api/trash` | | `[{token,kind,title,course,courseTitle,deletedAt}]`, newest first, then `{token,damaged:true}` entries |
 | POST | `/api/trash/{token}/restore` | | `{kind,title,course}`; 409 when something took its place |
-| GET | `/api/courses/{c}/export` | | `{contents, latest:{job,createdAt,base,size}|null}`: what an export would publish now, and the finished one that can still be downloaded |
-| GET | `/api/courses/{c}/export/{job}` | | that job's ZIP; 410 once something it published was hidden, deleted or replaced |
+| GET | `/api/courses/{c}/export` | | `{contents, version, latest:{job,createdAt,base,size}|null}`: what an export would publish now, a name for exactly that, and the finished one that can still be downloaded |
+| GET | `/api/courses/{c}/export/{job}` | | that job's ZIP; 410 once the course would no longer publish the same content |
 | GET | `/api/courses/{c}/decks/{d}` | | `{deck, slides:[{index,title,text,speakerNotes,image,thumb,ranges:[{video,start,end}],note:{status,updatedAt}|null}]}` |
 | GET | `/api/courses/{c}/decks/{d}/notes/{i}` | | `{markdown, meta, review|null, version}` |
 | PUT | `/api/courses/{c}/decks/{d}/notes/{i}` | `{markdown, version}` | `{meta, version}`; sets `status: edited`; 409 see Versions |
@@ -224,7 +224,7 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | GET | `/api/courses/{c}/videos/{v}/transcript` | `?from=&to=` seconds | `{segments:[{start,end,text}], partial:bool}` |
 | GET | `/api/courses/{c}/alignment` | | alignment.json |
 | PUT | `/api/courses/{c}/alignment/segments` | `{video,start,end,deck,slide}` | alignment.json (adds a manual segment, replacing the automatic ones it covers) |
-| GET | `/files/{c}/{path}` | | file under the course dir; `materials/` videos support HTTP Range. Paths are confined to the course dir. |
+| GET | `/files/{c}/{path}` | | file under the course dir; `materials/` videos support HTTP Range. Paths are confined to the course dir. `generated/export/` is a 404: ZIPs are only given out by the export route, which checks them |
 | POST | `/api/courses/{c}/jobs` | `{kind, decks?, videos?, slides?, options?}` | `{id}` |
 | GET | `/api/jobs` | `?course=` | `[job]` |
 | GET | `/api/jobs/{id}` | | job |
@@ -238,9 +238,11 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 `job` = `{id, course, kind, state:"queued"|"running"|"done"|"failed"|"cancelled", progress:0..1, message,
 steps:[{name,state,progress,message}], createdAt, startedAt?, finishedAt?, error?}`.
 Job kinds: `pipeline` (everything for the given decks; `options.review: true` runs the note checks at the end),
-`scan`, `render`, `align`, `transcribe`, `generate`, `review`, `exam` (see Exam prep), `export` (`options.base`,
-default `/`, and `options.exclude: {transcripts, speakerNotes, edited, exams:[id]}`: builds the static reader for this
-course into one ZIP per job; it needs Node.js and the installed web packages, and never touches `apps/web/dist`).
+`scan`, `render`, `align`, `transcribe`, `generate`, `review`, `exam` (see Exam prep), `recording` (see Local
+recording) and `export` (builds the static reader for this course into one ZIP per job; it needs Node.js and the
+installed web packages, and never touches `apps/web/dist`). Export options: `version` and `videoUrls` as the user saw
+them (required, see Confirmed export), `base` (default `/`) and
+`exclude: {transcripts, speakerNotes, edited, editedSections, exams:[id]}`; unknown keys are a 422.
 `error` is written for the user: `errors.JobError` messages pass through, anything else becomes a generic sentence
 and the traceback goes to the server log. A full disk is a 507 on any route.
 
@@ -251,7 +253,9 @@ exam uploads. `.trash` is not a course and is never exported.
 
 - An entry holds everything that belongs to the item: for a deck or video the source file, `generated/`, `notes/`,
   review records, its manifest entry and its alignment. Nothing stays behind for a new file of the same name to pick up.
-- While an entry exists its id is reserved (manifest `retired` keeps removed ids for good), so new material never gets
+  A recorded video or its course also takes the recording's session folder along (`recordings/sync.py`); voiceprints
+  are separate and stay. A course that is being recorded into cannot be deleted (409).
+- While an entry exists its id is reserved (manifest `retired: {deck:[id], video:[id]}` keeps removed ids for good; a plain list from before counts for both), so new material never gets
   the id of something that can come back. Restoring puts things back under the course they came from (`uid` in
   `course.json`), and answers 409 with what to restore first when the parent is itself in the trash.
 - `meta.json` names what the entry is; where its parts go is derived from that, never read from a path in the record.
@@ -270,7 +274,23 @@ the saved text is another one by then, the server writes nothing and answers 409
 choose. `version: null` means "there was nothing yet"; leaving the field out skips the check (scripts only). Saving
 the very same text again always succeeds.
 
-Unsaved text lives in the browser per tab (`apps/web/src/lib/keep.ts`), with the version it was written on.
+#### Unsaved text
+
+Every editor (page notes, handout sections) goes through `apps/web/src/lib/drafts.ts`; pages use it through
+`use-drafts.ts` and never touch the stored drafts themselves. The rules:
+
+- **Whose it is.** A draft belongs to one thing and to the tab it was typed in. Things are named by `uid`s
+  (`course.json`, `exam.json`; written when created or first read), so another course or exam that takes over the name
+  never sees it. Tabs do not write to each other's drafts.
+- **What is kept.** Every change on screen is stored at the same moment, with the version it was written on. An image
+  that is still uploading is stored as the text it replaced.
+- **Moving to another tab.** Only when the first tab is certainly gone: each tab holds a Web Lock for as long as its
+  page exists, however busy it is. No timeouts. Without Web Locks (plain http from another device) nobody can tell, so
+  the text is offered as a copy; the original is removed once that copy is saved, unless it was typed on since.
+- **Replacing.** Saving names the version it was written on, and a conflict is always the user's choice. Text given up
+  there can be brought back only while nothing newer has been typed in its place.
+
+Mock exam answers and the exam setup form are also kept under the exam's `uid`.
 
 Chat request:
 
@@ -293,6 +313,24 @@ Claude 與 Codex 共用 `marginalia.agents.prompts.build_system(course, mode, de
 Codex 沒有讀檔工具，所有可用課程 context 都必須由這份 prompt 提供。
 
 ## Static export (`pnpm build`)
+
+### Confirmed export
+
+`export.py` is the only place that decides what is public, for the dialog, the ZIP and `pnpm build` alike. It writes
+what is explicitly listed there and nothing else, titles and metadata included.
+
+- A deck that is not converted yet publishes nothing: no page, title, notes or alignment. The dialog names it. An exam
+  of which nothing can be published leaves no title either.
+- `version` covers the content of every file and the list the user is shown. Starting an export sends it back with
+  the video addresses; if the course would publish anything else by then, the answer is 409 and the dialog shows the
+  new list.
+- `freeze()` writes the course as it was at one moment: it reads everything again afterwards and starts over when
+  something changed, then compares with what was confirmed. A change while the site is being built fails the job.
+- A finished ZIP is offered and downloadable only while the course would still publish the same content (410 after).
+- Recordings: the published video entry has its title, date and pages like any other. Media, sessions, speakers and
+  voiceprints are never read by the export.
+
+### Files
 
 ```
 dist/data/courses.json
@@ -364,7 +402,7 @@ courses/<c>/exams/<exam>/
 - `exam.json`:
 
   ```json
-  { "id": "midterm", "title": "期中考", "createdAt": "…", "updatedAt": "…",
+  { "id": "midterm", "uid": "…", "title": "期中考", "createdAt": "…", "updatedAt": "…",
     "scope": { "decks": ["l2-…", "l3-…"], "videos": ["os20260923"] },
     "options": { "questionCount": 20, "types": ["choice", "fill", "short", "essay", "calc"], "minutes": 90 },
     "hidden": false }
@@ -392,7 +430,9 @@ courses/<c>/exams/<exam>/
   The user's edits are protected like notes: generation never overwrites an `edited` section; if any section is
   `edited`, handout generation keeps the whole handout (result `kept`) unless `force`. Each generated section and the
   quiz record `decks`, the decks they were written from (`[]` for a section written by hand). A regenerated handout
-  replaces every section file atomically per file and removes surplus non-edited `NNN.md` beyond the new count.
+  replaces every section file atomically per file and removes surplus non-edited `NNN.md` beyond the new count. All of
+  that happens under the exam's lock, and a section saved by the user since the job started is neither replaced nor
+  removed (the job message says how many were kept).
 - `quiz.json`:
 
   ```json
@@ -570,9 +610,9 @@ dist/data/<c>/exams/<e>.json                {exam:{id,title,scope:{decks}}, hand
 dist/files/<c>/exams/<e>/handout/assets/*   referenced handout images, revalidated like note assets
 ```
 
-- Exported: exams not `hidden` whose effective scope (`scope.decks`, or every visible deck when empty) is entirely
-  among the exported decks, so `--deck` or a later `hiddenDecks` change never publishes text written from
-  unpublished slides. Within such an exam, sections whose `sources` or questions whose `sources` cite an unexported
+- Exported: exams not `hidden` whose named `scope.decks` are all among the exported decks, so `--deck` or a later
+  `hiddenDecks` change never publishes text written from unpublished slides. An empty scope names nothing; the rules
+  below decide each part. Within such an exam, sections whose `sources` or questions whose `sources` cite an unexported
   deck are left out, and so is material whose recorded `decks` are not all exported, whatever the scope says today.
   Without that record (older exams) it is exported only when the course has no hidden or deleted deck. Sections of any status (missing = edited) and questions with `pastRef` removed; assets referenced
   by sections or by quiz prompts, options and solutions.
@@ -689,6 +729,8 @@ The common fields below include nullable `video`, `mediaUrl` and `job`.
   transcript. Move before aligning or citing the recording. The server refuses moves with
   existing alignment references. Scan, align and generate notes normally after adding slides.
   A conflicting course mutation or job can return 409 immediately. Retry after it finishes.
+- Deleting the video or its course from the course page keeps the session with it in the trash; see Trash. Renaming
+  the video there renames the recording.
 - Confirm deletion explicitly. It removes the recording folder, media, generated video
   directory (including transcript), alignment references and manifest entry. Independently
   enrolled voiceprints, course notes and other materials survive. A changed source is a 409.

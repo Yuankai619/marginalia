@@ -373,7 +373,7 @@ The backend supplies context from the current course: visible slides, speaker no
 
 ## Deploying a static reader
 
-To share one course, choose **匯出網站** (Export website) from the course page's **⋯** menu. It builds the read-only site as a ZIP; unzip it on any static host. The dialog lists what will be public and lets you leave out transcripts, speaker notes, notes you edited or individual exams; it also asks for the hosting path and, optionally, public video URLs. The ZIP can be downloaded until something in it is hidden, deleted or replaced.
+To share one course, choose **匯出網站** (Export website) from the course page's **⋯** menu. It builds the read-only site as a ZIP; unzip it on any static host. The dialog lists what will be public and lets you leave out transcripts, speaker notes, notes you edited, handout sections you edited or individual exams; it also asks for the hosting path and, optionally, public video URLs. Only what the dialog listed is published: if the course changes before the export starts, you are asked again. The ZIP can be downloaded until the course no longer matches it.
 
 To export several courses or script it, install the dependencies described above and build from the repository root:
 
