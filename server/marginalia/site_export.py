@@ -1,10 +1,15 @@
 """The `export` job: one course as a complete read-only website in a ZIP, without needing the command line.
 
 Same output as `pnpm build` for one course, but built in a private folder so it never touches apps/web/dist.
+
+One rule keeps private content out: a ZIP only ever holds what the user confirmed. They are shown `contents` and get
+its `version`; the job is refused when the course has another version by then, freezes that version before anything
+slow starts, and a finished ZIP is handed out only while the course would still give exactly the same site.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -15,12 +20,19 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    field_validator,
+)
+
 from . import config, export
 from .errors import JobError
-from .exam.store import list_exams
 from .store import Course, atomic_output, read_json, unlink_output, write_json
 
 Progress = Callable[[float, str], None]
+log = logging.getLogger(__name__)
 BASE = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*")
 
 
@@ -32,16 +44,52 @@ def _record(course: Course, job: str) -> Path:
     return zip_path(course, job).with_suffix(".json")
 
 
+class Exclude(BaseModel):
+    """What the user left out. Unknown keys are refused: ignoring one would publish what it was meant to keep back."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    transcripts: bool = False
+    speakerNotes: bool = False
+    edited: bool = False
+    editedSections: bool = False
+    exams: list[str] = []
+
+
+class Options(BaseModel):
+    """An export job's options: exactly what the user confirmed (`version` and `videoUrls` as GET …/export gave them)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: str
+    videoUrls: dict[str, str] = {}
+    base: str = "/"
+    exclude: Exclude = Exclude()
+
+    @field_validator("base")
+    @classmethod
+    def _folder(cls, value: str) -> str:
+        if not BASE.fullmatch(value):
+            raise ValueError("base must be / or plain folder names between slashes")
+        return value
+
+    def agreed(self) -> tuple[str, dict]:
+        return self.version, export.public_urls(self.videoUrls)
+
+
+def confirm(course: Course, options: object) -> None:
+    """Raises export.Changed unless the course is still what the user agreed to publish."""
+    if export.look(course).offer() != Options.model_validate(options).agreed():
+        raise export.Changed(export.RECONFIRM)
+
+
 def latest(course: Course) -> dict | None:
-    """The last export that may still be handed out: {job, createdAt, base, size}. One holding anything that has been
-    hidden or deleted since is removed here, so an old ZIP never leaks it."""
+    """The last export that may still be handed out: {job, createdAt, base, size}. One that is no longer what an export
+    with the same choices would give (anything in it was edited, hidden or deleted) is removed here."""
     folder = course.path(config.GENERATED, "export")
     records = [r for p in folder.glob("*.json") if isinstance(r := read_json(p), dict)] if folder.is_dir() else []
-    now = _public(course)
     kept = None
     for record in sorted(records, key=lambda r: r["createdAt"], reverse=True):
         path = zip_path(course, record["job"])
-        if kept is None and path.is_file() and all(set(record["holds"][k]) <= now[k] for k in now):
+        if kept is None and path.is_file() and _current(course, record):
             kept = {**{k: record[k] for k in ("job", "createdAt", "base")}, "size": path.stat().st_size}
         else:
             unlink_output(path)
@@ -49,11 +97,13 @@ def latest(course: Course) -> dict | None:
     return kept
 
 
-def _public(course: Course) -> dict[str, set[str]]:
-    return {
-        "decks": {d["id"] for d in course.visible_decks()}, "videos": {v["id"] for v in course.manifest()["videos"]},
-        "exams": {e.id for e in list_exams(course) if not e.info().get("hidden")},
-    }  # fmt: skip
+def _current(course: Course, record: dict) -> bool:
+    try:
+        skip = export.Skip.of(Exclude.model_validate(record["exclude"]).model_dump())
+        return export.look(course, skip).content() == record["content"]
+    except (KeyError, ValueError, TypeError, OSError) as exc:  # can't be checked, so it isn't handed out
+        log.warning("dropping export %s: %s", record.get("job"), exc)
+        return False
 
 
 def _build_reader(out: Path, base: str, progress: Progress) -> None:
@@ -85,38 +135,40 @@ def _build_reader(out: Path, base: str, progress: Progress) -> None:
 
 
 def build_site(course: Course, job: str, options: dict | None = None, progress: Progress = lambda f, m: None) -> Path:
-    options = options or {}
-    base = options.get("base") or "/"
-    if not BASE.fullmatch(base):
-        raise JobError("網址路徑要以 / 開頭和結尾，例如 /my-course/")
+    """Freeze what the user confirmed, then build the reader around it. Nothing is read from the course after that."""
+    try:
+        chosen = Options.model_validate(options)
+    except ValidationError as exc:
+        raise JobError("這個匯出沒有確認過的內容清單，請從「匯出網站」重新開始") from exc
+    exclude = chosen.exclude.model_dump()
     # Outside the courses folder: export refuses to write into its own source.
     with tempfile.TemporaryDirectory(prefix="marginalia-export-") as tmp:
-        site = Path(tmp) / "site"
-        _build_reader(site, base, progress)
+        frozen, site = Path(tmp) / "frozen", Path(tmp) / "site"
+        frozen.mkdir()
+        progress(0.02, "整理筆記和投影片")
+        try:
+            published = export.freeze(course, frozen, export.Skip.of(exclude), confirmed=chosen.agreed())
+        except export.Changed as exc:
+            raise JobError(str(exc)) from exc
+        export.write_courses(frozen, [published.line])
+        _build_reader(site, chosen.base, progress)
         shutil.copyfile(site / "index.html", site / "404.html")
-        progress(0.6, "整理筆記和投影片")
-        skip = export.Skip.of(options.get("exclude"))
-        export.export_courses(site, [course.id], skip=skip)
-        data = site / "data" / course.id
-        published = read_json(data / "course.json")
-        holds = {
-            **{k: [e["id"] for e in published[k]] for k in ("decks", "videos")},
-            "exams": [e["id"] for e in read_json(data / "exams.json")],
-        }  # fmt: skip
-        files = sorted(p for p in site.rglob("*") if p.is_file())
+        files = sorted((p, root) for root in (frozen, site) for p in root.rglob("*") if p.is_file())
         target = zip_path(course, job)
         with atomic_output(target, root=course.gen) as output, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-            for n, path in enumerate(files, 1):
+            for n, (path, root) in enumerate(files, 1):
                 if n % 20 == 0:
                     progress(0.7 + 0.3 * n / len(files), "壓縮檔案")
-                archive.write(path, path.relative_to(site))
+                archive.write(path, path.relative_to(root))
         write_json(_record(course, job), {
-            "job": job, "createdAt": datetime.now().astimezone().isoformat(timespec="seconds"), "base": base, "holds": holds,
+            "job": job, "createdAt": datetime.now().astimezone().isoformat(timespec="seconds"), "base": chosen.base,
+            "exclude": exclude, "content": published.content(),
         })  # fmt: skip
     # This one replaces the others because it was made last, not because its clock says so.
     for other in target.parent.glob("*.json"):
         if other.stem != job:
             unlink_output(zip_path(course, other.stem))
             unlink_output(other)
-    latest(course)  # and it goes too when something in it was hidden or deleted meanwhile
+    if latest(course) is None:
+        raise JobError("製作期間課程內容有變動，這份網站已經過期，請重新匯出")
     return target

@@ -132,7 +132,7 @@ def _scan(course: Course, titles: dict[str, str]) -> dict:
     old_by_src = {e["source"]: e for e in old["decks"] + old["videos"]}
 
     # Ids in use, and ids of deleted material: notes, exams and exports refer to those, so a new file never gets one.
-    retired = set(old.get("retired", [])) | trash.reserved(course, "deck") | trash.reserved(course, "video")
+    retired = set().union(*(trash.retired(old, kind) | trash.reserved(course, kind) for kind in ("deck", "video")))
     kept = {e["id"] for e in old_by_src.values() if (course.dir / e["source"]).is_file()}
     moved = {e["id"]: e for e in old_by_src.values() if e["id"] not in kept}
 

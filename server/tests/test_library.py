@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from marginalia import (
     activity,
     config,
+    export,
     ingest,
     jobs,
     pipeline,
@@ -64,6 +65,15 @@ def lecture(client) -> Course:
     write_json(course.gen / "alignment.json", {"videos": {"v": {"step": 1}}, "segments": [
         {"video": "v", "start": 0, "end": 10, "deck": "a", "slide": 1, "manual": True}]})  # fmt: skip
     return course
+
+
+def convert(course: Course) -> None:
+    """Pretend every deck has been rendered."""
+    manifest = course.manifest()
+    for deck in manifest["decks"]:
+        deck.update(rendered=True, slideCount=1)
+        write_json(course.deck_path(deck["id"], "slides.json"), [{"index": 1, "title": deck["title"]}])
+    course.save_manifest(manifest)
 
 
 def expire(courses, token):
@@ -249,6 +259,7 @@ def test_scan_keeps_hidden_material_hidden(client, tmp_path):
     (course.materials / "a.pdf").rename(course.materials / "week1" / "a.pdf")
     ingest.scan(course)
     assert [d["id"] for d in course.visible_decks()] == ["c", "d"]
+    convert(course)
     export_courses(tmp_path / "out")
     data = json.loads((tmp_path / "out/data/demo/course.json").read_text())
     assert [d["id"] for d in data["decks"]] == ["c", "d"]
@@ -573,7 +584,7 @@ def test_pipeline_runs_the_checks_only_when_asked(client, monkeypatch):
 
 
 @pytest.fixture
-def export_site(runner, monkeypatch):
+def export_site(client, runner, monkeypatch):
     def reader(out, base, progress):
         out.mkdir()
         (out / "index.html").write_text(base)
@@ -585,7 +596,18 @@ def export_site(runner, monkeypatch):
         await runner.tasks[job["id"]]
         return runner.get(job["id"])
 
-    return lambda course, **options: asyncio.run(run(course, options))
+    def confirmed(course, **options):
+        return asyncio.run(run(course, {**agree(client, course), **options}))
+
+    return confirmed
+
+
+def agree(client, course) -> dict:
+    """What the export dialog sends back after showing the contents."""
+    return {
+        "version": client.get(f"/api/courses/{course}/export").json()["version"],
+        "videoUrls": client.get(f"/api/courses/{course}").json()["info"]["videoUrls"],
+    }
 
 
 def archive_text(client, course, job) -> str:
@@ -605,21 +627,145 @@ def test_export_job_builds_a_downloadable_site(client, export_site):
     with zipfile.ZipFile(io.BytesIO(client.get(f"/api/courses/作業系統/export/{job['id']}").content)) as archive:
         assert {"index.html", "404.html", "data/courses.json"} <= set(archive.namelist())
         assert archive.read("404.html") == b"/os/"
-    failed = export_site("作業系統", base="os")
-    assert failed["state"] == "failed" and "網址路徑" in failed["error"]
+    # The checked route is the only way to it.
+    assert client.get(f"/files/作業系統/generated/export/{job['id']}.zip").status_code == 404
+    assert client.get(f"/files/作業系統/materials/../generated/export/{job['id']}.json").status_code == 404
+    agreed = agree(client, "作業系統")
+    for wrong in ({"base": "os"}, {"exclude": {"transcript": True}}, {"exclude": {"exams": "e"}}, {"version": None}):
+        body = {"kind": "export", "options": {**agreed, **wrong}}
+        assert client.post("/api/courses/作業系統/jobs", json=body).status_code == 422
+    assert export_site("作業系統", version=None)["state"] == "failed"
 
 
-@pytest.mark.parametrize("remove", ["hide", "delete", "delete-exam", "hide-exam"])
-def test_an_export_expires_when_something_in_it_is_hidden_or_deleted(client, export_site, remove):
-    """Review 5."""
-    lecture(client)
+def private_things(client, course: Course) -> dict:
+    """Ways something the user wrote for themselves turns up in a course."""
+    return {
+        "note": lambda: client.put("/api/courses/demo/decks/a/notes/1", json={"markdown": "PRIVATE 筆記"}),
+        "exam": lambda: (
+            client.post("/api/courses/demo/exams", json={"title": "PRIVATE 考", "id": "p"}),
+            Exam(course, "p").save_quiz([{"id": "q1", "type": "short", "prompt": "PRIVATE", "points": 1}], ["a"]),
+        ),
+        "recording": lambda: ((course.materials / "PRIVATE.wav").write_bytes(b"RIFF"), ingest.scan(course)),
+        "deck name": lambda: client.put("/api/courses/demo/decks/a", json={"title": "PRIVATE 簡報"}),
+        "video address": lambda: client.put("/api/courses/demo", json={"videoUrls": {"v": "https://private.example/PRIVATE"}}),
+    }  # fmt: skip
+
+
+THINGS = ["note", "exam", "recording", "deck name", "video address"]
+
+
+@pytest.mark.parametrize("thing", THINGS)
+def test_nothing_added_after_confirming_is_published(client, runner, export_site, monkeypatch, thing):
+    """Second review 1: neither before the job starts, nor while it runs, nor by asking for an old job again."""
+    course = lecture(client)
+    add = private_things(client, course)[thing]
+    old = export_site("demo")["params"]["options"]
+    agreed = agree(client, "demo")
+
+    build = site_export._build_reader
+    monkeypatch.setattr(site_export, "_build_reader", lambda *args: (add(), build(*args)))
+    during = export_site("demo", **agreed)
+    assert during["state"] == "failed" and "重新匯出" in during["error"]
+    assert not list(course.gen.glob("export/*"))
+    monkeypatch.setattr(site_export, "_build_reader", build)
+
+    for options in (agreed, old):
+        refused = client.post("/api/courses/demo/jobs", json={"kind": "export", "options": options})
+        assert refused.status_code == 409 and "重新確認" in refused.json()["detail"]
+        assert "重新確認" in export_site("demo", **options)["error"]  # the job checks for itself
+    assert export_site("demo")["state"] == "done"  # shown and agreed to
+
+
+def test_the_zip_is_what_was_frozen_not_what_the_course_became(client, export_site, monkeypatch):
+    course = lecture(client)
+    seen = {}
+
+    def reader(out, base, progress):
+        client.put("/api/courses/demo/decks/a/notes/1", json={"markdown": "PRIVATE"})
+        out.mkdir()
+        (out / "index.html").write_text(base)
+
+    def expired(course):
+        for path in course.gen.glob("export/*.zip"):
+            archive = zipfile.ZipFile(path)
+            seen["text"] = "".join(archive.read(n).decode() for n in archive.namelist() if n.endswith(".json"))
+
+    options = agree(client, "demo")
+    monkeypatch.setattr(site_export, "_build_reader", reader)
+    monkeypatch.setattr(site_export, "latest", expired)
+    export_site("demo", **options)
+    assert "老師說的話" in seen["text"] and "PRIVATE" not in seen["text"]
+    assert course.note_path("a", 1).exists()
+
+
+def test_a_frozen_course_is_from_one_moment(client, tmp_path, monkeypatch):
+    course = lecture(client)
+    read, turns = export._read, iter(range(1000))
+    note = course.path("notes", "a", "001.md")
+
+    def busy(*args):
+        write_text(note, f"第 {next(turns)} 版")
+        return read(*args)
+
+    monkeypatch.setattr(export, "_read", busy)
+    with pytest.raises(export.Changed):
+        export.freeze(course, tmp_path / "out")
+    assert not [p for p in (tmp_path / "out").rglob("*") if p.is_file()]
+    monkeypatch.setattr(export, "_read", read)
+    export.freeze(course, tmp_path / "out")
+
+
+def test_a_deck_that_is_not_converted_leaves_no_trace(client, export_site):
+    """Second review 3: not in the list, the alignment, the exams or a file of its own."""
+    course = lecture(client)
+    (course.materials / "third.pdf").write_bytes(b"%PDF")
+    ingest.scan(course)
+    client.put("/api/courses/demo/decks/third", json={"title": "還沒公開的標題"})
+    data = json.loads((course.gen / "alignment.json").read_text())
+    data["segments"].append({"video": "v", "deck": "third", "slide": 1, "start": 900, "end": 901})
+    write_json(course.gen / "alignment.json", data)
+    client.post("/api/courses/demo/exams", json={"title": "期中考", "id": "e", "scope": {"decks": ["a", "third"]}})
+    Exam(course, "e").save_quiz([{"id": "q1", "type": "short", "prompt": "考題", "points": 1}], ["a", "third"])
+    contents = client.get("/api/courses/demo/export").json()["contents"]
+    assert contents["unconverted"] == ["還沒公開的標題"] and contents["decks"] == 1
+    job = export_site("demo")
+    text = archive_text(client, "demo", job["id"])
+    assert "老師說的話" in text and "third" not in text and "還沒公開的標題" not in text and "期中考" not in text
+    with zipfile.ZipFile(io.BytesIO(client.get(f"/api/courses/demo/export/{job['id']}").content)) as archive:
+        assert not [n for n in archive.namelist() if "third" in n]
+
+
+def test_a_deleted_recording_does_not_hide_older_questions(client, export_site):
+    """Second review, suggestion 3: only a deleted deck makes their source uncertain."""
+    course = lecture(client)
+    client.post("/api/courses/demo/exams", json={"title": "期中考", "id": "e"})
+    question = {"id": "q1", "type": "short", "prompt": "舊考題", "points": 1}
+    write_json(Exam(course, "e").path("quiz.json"), {"hash": "h", "questions": [question]})  # no `decks` recorded
+    token = client.delete("/api/courses/demo/videos/v").json()["trash"]
+    assert "舊考題" in archive_text(client, "demo", export_site("demo")["id"])
+    client.post(f"/api/trash/{token}/restore")
+    client.delete("/api/courses/demo/decks/a")
+    assert client.get("/api/courses/demo/export").json()["contents"]["exams"][0]["questions"] == 0
+
+
+@pytest.mark.parametrize("remove", ["hide", "delete", "delete-exam", "hide-exam", "edit", "rename"])
+def test_an_export_expires_when_something_in_it_changes(client, export_site, remove):
+    """Review 5, second review 2."""
+    course = lecture(client)
     client.post("/api/courses/demo/exams", json={"title": "考", "id": "e"})
+    Exam(course, "e").save_quiz([{"id": "q1", "type": "short", "prompt": "考題", "points": 1}], ["a"])
+    client.put("/api/courses/demo/decks/a/notes/1", json={"markdown": "改一下，私人段落"})
     first, job = export_site("demo")["id"], export_site("demo")["id"]
     assert client.get(f"/api/courses/demo/export/{first}").status_code == 410  # replaced by the newer one
-    client.put("/api/courses/demo/decks/a/notes/1", json={"markdown": "改一下"})
+    # What the site doesn't have can change freely.
+    course.set_status("deck:a", {"state": "done"})
+    (course.materials / "later.pdf").write_bytes(b"%PDF")
+    ingest.scan(course)
     assert client.get("/api/courses/demo/export").json()["latest"]["job"] == job
     {
         "hide": lambda: client.put("/api/courses/demo", json={"hiddenDecks": ["a"]}),
+        "edit": lambda: client.put("/api/courses/demo/decks/a/notes/1", json={"markdown": "改一下"}),
+        "rename": lambda: client.put("/api/courses/demo", json={"title": "新的名稱"}),
         "delete": lambda: client.delete("/api/courses/demo/decks/a"),
         "delete-exam": lambda: client.delete("/api/courses/demo/exams/e"),
         "hide-exam": lambda: client.put("/api/courses/demo/exams/e", json={"hidden": True}),
@@ -650,6 +796,7 @@ def test_exam_material_is_published_by_where_it_came_from(client, export_site):
     """Review 3: narrowing the scope later must not publish questions written from a hidden deck."""
     create(client, "demo")
     upload(client, "demo", "a.pdf", "b.pdf", "c.pdf")
+    convert(Course("demo"))
     client.post("/api/courses/demo/exams", json={"title": "期中考", "id": "e", "scope": {"decks": ["a", "b"]}})
     exam = Exam(Course("demo"), "e")
     question = {"id": "q1", "type": "short", "prompt": "隱藏的考題", "points": 1, "origin": "past"}
@@ -677,13 +824,20 @@ def test_export_lists_what_it_publishes_and_leaves_out_what_is_excluded(client, 
     client.put("/api/courses/demo/decks/a/notes/1", json={"markdown": "手寫內容"})
     client.post("/api/courses/demo/exams", json={"title": "期中考", "id": "e"})
     Exam(course, "e").save_quiz([{"id": "q1", "type": "short", "prompt": "考題內容", "points": 1}], ["a"])
+    client.put("/api/courses/demo/exams/e/handout/1", json={"markdown": "手寫講義"})
     contents = client.get("/api/courses/demo/export").json()["contents"]
     assert {k: contents[k] for k in ("decks", "slides", "notes", "editedNotes", "speakerNotes", "transcripts")} == {
         "decks": 1, "slides": 1, "notes": 0, "editedNotes": 1, "speakerNotes": 1, "transcripts": 1}  # fmt: skip
-    assert contents["exams"] == [{"id": "e", "title": "期中考", "sections": 0, "questions": 1, "withheld": 0}]
-    private = ("老師說的話", "手寫內容", "備註內容", "考題內容")
+    assert contents["exams"] == [
+        {"id": "e", "title": "期中考", "sections": 1, "editedSections": 1, "questions": 1, "withheld": 0}]  # fmt: skip
+    private = ("老師說的話", "手寫內容", "備註內容", "考題內容", "手寫講義")
     everything = archive_text(client, "demo", export_site("demo")["id"])
     assert all(text in everything for text in private)
+    # Notes and handout sections of one's own are separate choices.
+    text = archive_text(client, "demo", export_site("demo", exclude={"edited": True})["id"])
+    assert "手寫內容" not in text and "手寫講義" in text
+    text = archive_text(client, "demo", export_site("demo", exclude={"editedSections": True})["id"])
+    assert "手寫內容" in text and "手寫講義" not in text and "考題內容" in text
     exclude = {"transcripts": True, "edited": True, "speakerNotes": True, "exams": ["e"]}
     text = archive_text(client, "demo", export_site("demo", exclude=exclude)["id"])
     assert not any(t in text for t in private) and "期中考" not in text

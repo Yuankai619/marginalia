@@ -21,7 +21,7 @@ import yaml
 from anyio import CancelScope
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import activity, config, export, ingest, library, note_assets, site_export, trash
@@ -638,6 +638,8 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
     async def files(course_id: str, path: str, request: Request):
         course = _course(course_id)
         file = _safe_file(course, path)
+        if file.is_relative_to(course.path(config.GENERATED, "export")):
+            raise _error(404, "找不到檔案")  # only GET …/export/{job} checks that a finished site is still current
         headers = {"X-Content-Type-Options": "nosniff"}
         if file.suffix.lower() == ".svg":
             # Opened on its own, an SVG is a document: let it load nothing from anywhere.
@@ -662,7 +664,8 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
     @app.get("/api/courses/{course_id}/export")
     def export_info(course_id: str):
         course = _course(course_id)
-        return {"contents": export.contents(course), "latest": site_export.latest(course)}
+        now = export.look(course)
+        return {"contents": now.contents, "version": now.version, "latest": site_export.latest(course)}
 
     @app.get("/api/courses/{course_id}/export/{job}")
     def download_site(course_id: str, job: str):
@@ -678,6 +681,13 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
         course = _course(course_id)
         if body.kind == "exam":
             await exam_routes.check_job(course, body.options)
+        if body.kind == "export":
+            try:
+                await asyncio.to_thread(site_export.confirm, course, body.options)
+            except ValidationError as exc:
+                raise _error(422, "匯出的設定不正確") from exc
+            except export.Changed as exc:
+                raise _error(409, str(exc)) from exc
         if body.kind in {"generate", "review"}:
             # Asked for from a page that may be out of date: what the user wrote since is never overwritten.
             body.options.pop("force", None)

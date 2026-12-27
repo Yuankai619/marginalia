@@ -150,6 +150,13 @@ def reserved(course: Course, kind: str, exam: str | None = None) -> set[str]:
     return {m["id"] for m in entries() if m["kind"] == kind and m.get("courseUid") == uid and m.get("exam") == exam}
 
 
+def retired(manifest: dict, kind: str) -> set[str]:
+    """Ids of removed material. Kept per kind: what was made from a deleted deck may not be public (export.Allowed),
+    while a deleted recording says nothing about that."""
+    ids = manifest.get("retired") or {}
+    return set(ids) if isinstance(ids, list) else set(ids.get(kind, []))  # a list: written before kinds were kept
+
+
 def reserved_sources(course: Course) -> set[str]:
     uid = course.info().get("uid")
     return {m["entry"]["source"] for m in entries() if m.get("entry") and m.get("courseUid") == uid}
@@ -228,7 +235,10 @@ def discard(course: Course, kind: str, title: str, item: str | None = None, *, e
             if kind in {"deck", "video"}:
                 manifest = course.manifest()
                 manifest[f"{kind}s"] = [e for e in manifest[f"{kind}s"] if e["id"] != item]
-                manifest["retired"] = sorted({*manifest.get("retired", []), item})
+                manifest["retired"] = {
+                    **{k: sorted(retired(manifest, k)) for k in ("deck", "video")},
+                    kind: sorted(retired(manifest, kind) | {item}),
+                }
                 moves += _staged(folder, course, "manifest.json", manifest)
                 if alignment := _raw_alignment(course):
                     segments = alignment.get("segments", [])
@@ -306,7 +316,10 @@ def restore(token: str) -> dict:
                 from .ingest import in_order
 
                 manifest[f"{kind}s"].append(meta["entry"])
-                manifest["retired"] = [i for i in manifest.get("retired", []) if i != item]
+                manifest["retired"] = {
+                    **{k: sorted(retired(manifest, k)) for k in ("deck", "video")},
+                    kind: sorted(retired(manifest, kind) - {item}),
+                }
                 moves += _staged(folder, course, "manifest.json", in_order(manifest))
                 if meta.get("alignment"):
                     merged = _merged(_raw_alignment(course) or {}, meta["alignment"], item if kind == "video" else None)
