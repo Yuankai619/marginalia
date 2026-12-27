@@ -37,16 +37,16 @@ def decode(course, vid, pcm, turns, progress):
     transcript = course.video_output_path(vid, "transcript.json")
     progress(0, "載入 Whisper 模型")
     model = transcribe.load_model(config.WHISPER_MODEL)
-    prompt = transcribe.initial_prompt(course)
     traditional = OpenCC("s2tw")
     segments = []
     languages = set()
     for index, (start, end) in enumerate(clips(turns, total)):
         audio = pcm[round(start * RATE) : round(end * RATE)].astype(np.float32) / 32768
+        # A short turn can echo a title instead of the opening words. Keep the
+        # decoder independent of course metadata and convert script afterwards.
         lines, info = model.transcribe(
             audio,
             multilingual=True,
-            initial_prompt=prompt,
             vad_filter=True,
             beam_size=1,
             condition_on_previous_text=False,

@@ -287,14 +287,12 @@ def test_bilingual_clips_rebase_word_times_and_bound_long_audio(course, monkeypa
     clips = list(speech.clips(turns, 10800))
     assert clips[0] == (0, 2.2) and clips[-1][1] == 10800
     assert all(round(b * 16000) - round(a * 16000) <= 120 * 16000 for a, b in clips)
-    utterances = iter([("en", "Welcome"), ("zh", "我觉得第二组的报告比较完整")])
+    opening = "Mentioned that the lecture was recorded."
+    utterances = iter([("en", opening), ("zh", "我觉得第二组的报告比较完整")])
 
     def transcribe(audio, **options):
         assert options["word_timestamps"] and options["multilingual"]
-        assert (
-            options["initial_prompt"]
-            == "測試 lecture. 課程以英文為主，穿插中文。課本詞彙"
-        )
+        assert not options.get("initial_prompt") and not options.get("hotwords")
         lang, text = next(utterances)
         word = SimpleNamespace(start=0.1, end=1.6, word=text)
         line = SimpleNamespace(start=0.1, end=1.6, text=text, words=[word])
@@ -314,6 +312,9 @@ def test_bilingual_clips_rebase_word_times_and_bound_long_audio(course, monkeypa
     result = speech.decode(
         course, "lecture", np.zeros(64000, np.int16), turns, lambda *_: None
     )
+    first = result["segments"][0]
+    assert first["words"][0]["text"] == first["text"] == opening
+    assert attribution.assign(result["segments"], turns)[0]["text"] == opening
     assert result["segments"][1]["words"][0]["start"] == 2.3
     assert result["language"] == "en+zh"
     assert (
