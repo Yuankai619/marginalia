@@ -46,6 +46,34 @@ def samples(course, vid):
         yield np.memmap(f, mode="r", dtype="<i2")
 
 
+def simulated_channel(samples, seed):
+    """Add a reproducible microphone response, short room tail and 20 dB SNR."""
+    rng = np.random.default_rng(3934 + seed)
+    n = len(samples)
+    freq = np.fft.rfftfreq(n, 1 / RATE)
+    response = np.interp(
+        freq,
+        [0, 125, 300, 1400, 3000, 5000, 8000],
+        [0.01, 0.07, 0.32, 1, 1.3, 0.12, 0.02],
+    )
+    filtered = np.fft.irfft(np.fft.rfft(samples) * response, n)
+    impulse = unit(rng.normal(size=4000) * np.exp(-np.arange(4000) / 1400)) * 0.4
+    impulse[0] = 1
+    length = n + len(impulse)
+    room = np.fft.irfft(
+        np.fft.rfft(filtered, length) * np.fft.rfft(impulse, length), length
+    )[:n]
+    return (room + rng.normal(size=n) * np.std(room) * 0.1).astype(np.float32)
+
+
+def channel_evidence(pcm, intervals):
+    vectors = [
+        encode(simulated_channel(pcm[a:b].astype(np.float32) / 32768, seed))
+        for seed, (a, b) in enumerate(intervals)
+    ]
+    return unit(np.mean(vectors, axis=0))
+
+
 def evidence(pcm, intervals):
     vectors = [encode(pcm[a:b].astype(np.float32) / 32768) for a, b in intervals]
     mean = unit(np.mean(vectors, axis=0))
@@ -82,7 +110,9 @@ def summarize(pcm, transcript, turns):
                 "canEnroll": sid in ranges,
             }
         )
-    library.recognize(speakers, vectors)
+    if library.read():
+        channels = {sid: channel_evidence(pcm, spans) for sid, spans in ranges.items()}
+        library.recognize(speakers, vectors, channels)
     return {
         "speakers": speakers,
         "segments": lines,
@@ -151,11 +181,24 @@ def result(rid: str) -> dict:
 
 
 def public(data: dict) -> dict:
-    return {"speakers": data["speakers"], "segments": data["segments"]}
+    entries = library.read()
+    speakers = []
+    for speaker in data["speakers"]:
+        row = speaker.copy()
+        suggestion = entries.get(row.pop("suggestion", None))
+        if suggestion:
+            row["suggestion"] = suggestion["name"]
+        speakers.append(row)
+    return {"speakers": speakers, "segments": data["segments"]}
 
 
 def correct(
-    record: dict, sid: str, name: str | None, role: str | None, enroll: bool
+    record: dict,
+    sid: str,
+    name: str | None,
+    role: str | None,
+    enroll: bool,
+    add_to: str | None = None,
 ) -> dict:
     rid = record["id"]
     with library.lock:
@@ -165,9 +208,13 @@ def correct(
             raise HTTPException(404, "找不到說話者")
         if role is not None:
             speaker.update(role=role, roleInferred=False)
+        if add_to is not None and not enroll:
+            raise HTTPException(422, "加入樣本必須先同意儲存聲紋")
         if enroll:
             if not name or not speaker["canEnroll"]:
                 raise HTTPException(422, "請輸入姓名並確認有足夠的單人語音")
+            before = library.read()
+            library.check_name(before, name, add_to)
             course = store.course(record["course"])
             vid = record["video"]
             video = course.video(vid)
@@ -179,17 +226,22 @@ def correct(
                 raise HTTPException(409, "原始錄製檔已變更")
             with samples(course, vid) as pcm:
                 vector = evidence(pcm, data["ranges"][sid])
+                channel = channel_evidence(pcm, data["ranges"][sid])
             if vector is None:
                 raise HTTPException(422, "聲音不夠一致，無法儲存聲紋")
-            speaker.update(voiceprint=library.enroll(name, vector), canEnroll=False)
+            speaker.update(
+                voiceprint=library.enroll(name, vector, add_to=add_to, channel=channel),
+                canEnroll=False,
+            )
         elif name and name != speaker["name"]:
             speaker.update(voiceprint=None, canEnroll=sid in data["ranges"])
         if name:
+            speaker.pop("suggestion", None)
             speaker.update(name=name, match="manual")
         try:
             store.persist(store.private(rid, "result.json"), data)
         except Exception:
             if enroll:
-                library.delete(speaker["voiceprint"])
+                library.write(before)
             raise
         return public(data)

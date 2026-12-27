@@ -62,10 +62,17 @@ def evaluate(turns, reference, duration):
     correct = max(
         sum(counts[i, j] for i, j in enumerate(p) if j < len(labels)) for p in pairs
     )
-    der = (np.maximum(truth.sum(0), found.sum(0)).sum() - correct) / truth.sum()
+    ref, hyp = truth.sum(0), found.sum(0)
+    miss = np.maximum(ref - hyp, 0).sum() / truth.sum()
+    false_alarm = np.maximum(hyp - ref, 0).sum() / truth.sum()
+    confusion = (np.minimum(ref, hyp).sum() - correct) / truth.sum()
+    der = miss + false_alarm + confusion
     both = truth.sum(0) > 1
     recall = (both & overlap).sum() / max(1, both.sum())
-    return f"DER={der:.2%}, overlap recall={recall:.2%}, speakers={len(labels)}"
+    return (
+        f"DER={der:.2%}, miss={miss:.2%}, false alarm={false_alarm:.2%}, "
+        f"confusion={confusion:.2%}, overlap recall={recall:.2%}, speakers={len(labels)}"
+    )
 
 
 def main(path):
@@ -75,19 +82,28 @@ def main(path):
         pcm = np.frombuffer(f.readframes(f.getnframes()), "<i2")
     duration = len(pcm) / RATE
     print(path.stem, f"{duration:.2f}s")
-    for method in ("pauses", "online", "offline"):
+    for method, limit in (
+        ("pauses", None),
+        ("online", 10),
+        ("offline", 10),
+        ("online", 4),
+        ("offline", 4),
+    ):
         times = []
         for _ in range(4):
             begin = time.monotonic()
             turns = (
                 pauses(pcm)
                 if method == "pauses"
-                else windows(pcm, lambda _: None, 10 if method == "online" else 4)
+                else windows(pcm, lambda _: None, limit)
             )
             (cluster if method == "offline" else online)(turns)
             times.append(time.monotonic() - begin)
         print(
-            method, f"{np.median(times[1:]):.3f}s", evaluate(turns, reference, duration)
+            method,
+            limit,
+            f"{np.median(times[1:]):.3f}s",
+            evaluate(turns, reference, duration),
         )
 
 

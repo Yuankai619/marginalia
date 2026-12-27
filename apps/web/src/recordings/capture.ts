@@ -1,5 +1,5 @@
-import { type Recording, request } from "./api";
-import { exclusive, spool } from "./spool";
+import { type Recording, RecordingError, request } from "./api";
+import { exclusive, permanent, rememberWriter, spool } from "./spool";
 
 export type Source = {
   recorder: MediaRecorder;
@@ -12,6 +12,7 @@ export type Source = {
 export async function prepare(
   screen: boolean,
   ended: () => void,
+  warn: (message: string) => void,
 ): Promise<Source> {
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
     throw new Error("請用 localhost 或 HTTPS 開啟本頁，才能使用麥克風。");
@@ -68,20 +69,34 @@ export async function prepare(
       audioBitsPerSecond: 96000,
       ...(screen ? { videoBitsPerSecond: 2200000 } : {}),
     });
-    for (const track of [
-      ...mic.getAudioTracks(),
-      ...(display?.getTracks() ?? []),
-    ]) {
+    const inputs = [...mic.getAudioTracks(), ...(display?.getTracks() ?? [])];
+    const label = (track: MediaStreamTrack) =>
+      track.kind === "video"
+        ? "共享畫面"
+        : mic.getTracks().includes(track)
+          ? "麥克風"
+          : "共享聲音";
+    for (const track of inputs) {
       if (track.readyState === "ended")
         throw new Error("分享已停止，請重新選擇來源。");
       track.addEventListener(
         "ended",
         () => {
-          if (recorder.state !== "inactive") recorder.stop();
-          else {
+          if (recorder.state === "inactive") {
             close();
             ended();
+            return;
           }
+          const live = inputs.filter((t) => t.readyState === "live");
+          if (!live.length) {
+            warn("所有來源已中斷，正在儲存已錄製的內容。");
+            recorder.stop();
+            return;
+          }
+          const lost = inputs.filter((t) => t.readyState === "ended");
+          warn(
+            `${lost.map(label).join("、")}已中斷，繼續錄製${live.map(label).join("、")}。`,
+          );
         },
         { once: true },
       );
@@ -104,21 +119,37 @@ export async function record(
   onStop: () => void,
 ) {
   const { recorder } = source;
-  const recording = await request<Recording>("/recordings", "POST", {
-    kind: source.display ? "video" : "audio",
-    format: recorder.mimeType.includes("webm") ? "webm" : "mp4",
-    title: title.trim() || undefined,
-    course: course || null,
-  });
+  const writer = crypto.randomUUID().replaceAll("-", "");
+  const recording = await request<Recording>(
+    "/recordings",
+    "POST",
+    {
+      kind: source.display ? "video" : "audio",
+      format: recorder.mimeType.includes("webm") ? "webm" : "mp4",
+      title: title.trim() || undefined,
+      course: course || null,
+    },
+    { writer },
+  );
+  rememberWriter(recording.id, writer);
   return exclusive(recording.id, async () => {
     const queue = await spool(recording.id);
     let count = 0;
     let writes = Promise.resolve();
     let failed = false;
+    let conflict = false;
     function send() {
+      if (conflict) return;
       queue.drain().then(
         () => onSave("已儲存到本機"),
-        () => onSave("上傳中斷，已暫存在瀏覽器，正在重試"),
+        (error) => {
+          if (permanent(error)) {
+            conflict = true;
+            onSave("伺服器已無法接收這筆錄製。停止後請匯出本機分段。");
+          } else if (error instanceof RecordingError && error.status === 507) {
+            onSave("伺服器寫入失敗，分段暫存在瀏覽器。請檢查磁碟空間。");
+          } else onSave("上傳中斷，已暫存在瀏覽器，正在重試");
+        },
       );
     }
     const retry = window.setInterval(send, 5000);
@@ -155,7 +186,21 @@ export async function record(
       await writes;
       if (failed)
         throw new Error("錄製中斷。請檢查磁碟空間，再復原已儲存的部分。");
-      return await queue.finish(count);
+      try {
+        return await queue.finish(count);
+      } catch (error) {
+        if (permanent(error))
+          throw new Error(
+            "這筆錄製已結束、遭刪除或分段衝突。請在錄製紀錄匯出剩餘的本機分段。",
+          );
+        if (error instanceof RecordingError && error.status === 507)
+          throw new Error(
+            "分段仍保留在瀏覽器。請檢查伺服器磁碟空間，再選擇「復原並儲存」。",
+          );
+        throw new Error(
+          "儲存中斷，已錄製的內容仍保留。請在錄製紀錄選擇「復原並儲存」。",
+        );
+      }
     } finally {
       clearInterval(retry);
       queue.close();

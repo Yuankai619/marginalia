@@ -115,7 +115,11 @@ function Report({
                     <p className="mt-1 text-[13px] text-brand">聲紋自動辨識</p>
                   )}
                   {s.match === "uncertain" && (
-                    <p className="mt-1 text-[13px]">聲紋比對不確定</p>
+                    <p className="mt-1 break-words text-[13px]">
+                      {s.suggestion
+                        ? `可能是「${s.suggestion}」，請確認`
+                        : "聲紋比對不確定"}
+                    </p>
                   )}
                   {s.match === "manual" && s.voiceprint && (
                     <p className="mt-1 text-[13px] text-brand">已儲存聲紋</p>

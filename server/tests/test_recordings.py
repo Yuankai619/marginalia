@@ -23,7 +23,7 @@ def root(monkeypatch, tmp_path):
 
 
 def client():
-    return TestClient(create_app(JobRunner()))
+    return TestClient(create_app(JobRunner()), headers={"X-Recording-Writer": "d" * 32})
 
 
 def start(c, **options):
@@ -287,10 +287,14 @@ def test_bilingual_clips_rebase_word_times_and_bound_long_audio(course, monkeypa
     clips = list(speech.clips(turns, 10800))
     assert clips[0] == (0, 2.2) and clips[-1][1] == 10800
     assert all(round(b * 16000) - round(a * 16000) <= 120 * 16000 for a, b in clips)
-    utterances = iter([("en", "Welcome"), ("zh", "早安")])
+    utterances = iter([("en", "Welcome"), ("zh", "我觉得第二组的报告比较完整")])
 
     def transcribe(audio, **options):
         assert options["word_timestamps"] and options["multilingual"]
+        assert (
+            options["initial_prompt"]
+            == "測試 lecture. 課程以英文為主，穿插中文。課本詞彙"
+        )
         lang, text = next(utterances)
         word = SimpleNamespace(start=0.1, end=1.6, word=text)
         line = SimpleNamespace(start=0.1, end=1.6, text=text, words=[word])
@@ -301,6 +305,8 @@ def test_bilingual_clips_rebase_word_times_and_bound_long_audio(course, monkeypa
         "load_model",
         lambda _: SimpleNamespace(transcribe=transcribe),
     )
+    course.save_info({"title": "測試"})
+    monkeypatch.setattr(speech.transcribe, "_vocabulary", lambda c: "課本詞彙")
     (course.materials / "lecture.m4a").touch()
     course.save_manifest(
         {"decks": [], "videos": [{"id": "lecture", "source": "materials/lecture.m4a"}]}
@@ -310,6 +316,11 @@ def test_bilingual_clips_rebase_word_times_and_bound_long_audio(course, monkeypa
     )
     assert result["segments"][1]["words"][0]["start"] == 2.3
     assert result["language"] == "en+zh"
+    assert (
+        result["segments"][1]["words"][0]["text"]
+        == result["segments"][1]["text"]
+        == "我覺得第二組的報告比較完整"
+    )
     assert course.transcript_current("lecture")
 
 
@@ -328,3 +339,421 @@ def test_missing_gpu_libraries_use_cpu(monkeypatch):
 
     monkeypatch.setattr(transcribe.ctypes, "CDLL", missing)
     assert transcribe._device() == "cpu"
+
+
+@pytest.fixture
+def completed(root, monkeypatch):
+    monkeypatch.setattr(analyze.speech, "decode", fake_asr)
+    monkeypatch.setattr(analyze, "encode", lambda _: np.array([1.0, 0.0]))
+    monkeypatch.setattr(
+        diarize, "windows", lambda *args: [Turn(0, 3.6, np.array([1.0, 0.0]))]
+    )
+    with client() as c:
+        course = Course("original")
+        course.materials.mkdir(parents=True)
+        path = start(c, course=course.id)
+        c.put(f"{path}/chunks/0", content=audio())
+        record = finish(c, path, 1)
+        assert record["state"] == "ready"
+        yield c, path, record, course
+
+
+@pytest.mark.parametrize("operation", ["finish", "discard", "append"])
+def test_another_device_cannot_take_recording(root, operation):
+    writer = {"X-Recording-Writer": "a" * 32}
+    with client() as c:
+        record = c.post(
+            "/api/recordings", json={"kind": "audio", "format": "wav"}, headers=writer
+        ).json()
+        path = f"/api/recordings/{record['id']}"
+        assert c.put(f"{path}/chunks/0", content=b"first", headers=writer).is_success
+        if operation == "finish":
+            response = c.post(f"{path}/finish", json={"chunks": 1})
+        elif operation == "discard":
+            response = c.delete(path, params={"force": True})
+        else:
+            response = c.put(
+                f"{path}/chunks/1",
+                content=b"other",
+                headers={"X-Recording-Writer": "b" * 32},
+            )
+        assert response.status_code == 409
+        assert c.get(path).json()["active"]
+        assert writer["X-Recording-Writer"] not in c.get("/api/recordings").text
+    with client() as c:
+        assert c.put(f"{path}/chunks/1", content=b"second", headers=writer).is_success
+        assert c.delete(path, headers=writer).is_success
+
+
+def test_stale_writer_needs_explicit_takeover(root):
+    import os
+
+    with client() as c:
+        record = c.post(
+            "/api/recordings",
+            json={"kind": "audio", "format": "wav"},
+            headers={"X-Recording-Writer": "c" * 32},
+        ).json()
+        path = f"/api/recordings/{record['id']}"
+        os.utime(store.private(record["id"], "session.json"), (1, 1))
+        assert c.delete(path).status_code == 409
+        assert not c.get(path).json()["active"]
+        assert c.delete(path, params={"force": True}).status_code == 204
+
+
+def test_duplicate_enrollment_needs_confirmation(completed):
+    c, path, _, _ = completed
+    pid = library.enroll("Prof", np.array([1.0, 0.0]))
+    edit = f"{path}/speakers/s1"
+    body = {"name": "Prof", "enroll": True}
+    assert c.patch(edit, json=body).status_code == 409
+    assert len(library.read()) == 1
+    assert c.patch(edit, json={**body, "addTo": pid}).is_success
+    assert c.get("/api/voiceprints").json()[0]["samples"] == 2
+    speakers = [{"id": "s1"}]
+    library.recognize(speakers, {"s1": np.array([1.0, 0.0])})
+    assert speakers[0]["match"] == "automatic"
+    other = library.enroll("Second", np.array([0.0, 1.0]))
+    assert (
+        c.patch(f"/api/voiceprints/{other}", json={"name": "Prof"}).status_code == 409
+    )
+
+
+def test_append_rollback_preserves_existing_samples(completed, monkeypatch):
+    _, _, record, _ = completed
+    pid = library.enroll("Prof", np.array([1.0, 0.0]))
+    before = library.read()
+    real = store.persist
+
+    def fail_result(path, data):
+        if path.name == "result.json":
+            raise OSError("out of space")
+        real(path, data)
+
+    monkeypatch.setattr(store, "persist", fail_result)
+    with pytest.raises(OSError):
+        analyze.correct(record, "s1", "Prof", None, True, pid)
+    assert library.read() == before
+
+
+def test_round_trip_and_retry_after_move_failure(completed, monkeypatch):
+    c, path, record, source = completed
+    target = Course("target")
+    target.materials.mkdir(parents=True)
+    with monkeypatch.context() as m:
+
+        def fail_save(_):
+            raise OSError("out of space")
+
+        m.setattr(store, "save", fail_save)
+        with pytest.raises(OSError):
+            c.patch(path, json={"course": target.id})
+    assert c.patch(path, json={"course": target.id}).status_code == 200
+    assert c.patch(path, json={"course": source.id}).status_code == 200
+    assert source.transcript_current(record["video"])
+
+
+def test_rename_does_not_wait_for_unrelated_job(completed):
+    c, path, _, _ = completed
+    cpu = c.app.state.jobs.cpu
+    c.portal.call(cpu.acquire)
+    import asyncio
+
+    async def release_later():
+        asyncio.get_running_loop().call_later(1.5, cpu.release)
+
+    c.portal.call(release_later)
+    before = time.monotonic()
+    assert c.patch(path, json={"title": "A"}).is_success
+    assert time.monotonic() - before < 1
+
+
+def test_move_during_alignment_refused_immediately(completed):
+    c, path, _, source = completed
+    target = Course("target")
+    target.materials.mkdir(parents=True)
+    c.app.state.jobs.jobs["busy"] = {
+        "state": "running",
+        "kind": "align",
+        "course": source.id,
+        "params": {},
+        "createdAt": "",
+    }
+    assert c.patch(path, json={"course": target.id}).status_code == 409
+    assert c.delete(path).status_code == 409
+    assert c.patch(path, json={"title": "new title"}).is_success
+
+
+def test_scan_and_publication_keep_both_entries(root, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from marginalia.recordings import publish
+
+    course = Course("shared")
+    course.materials.mkdir(parents=True)
+    (course.materials / "existing.mp4").touch()
+    reading, resume = Event(), Event()
+
+    def duration(_):
+        reading.set()
+        assert resume.wait(5)
+        return 2
+
+    monkeypatch.setattr(ingest.media, "duration", duration)
+    with ThreadPoolExecutor(2) as pool:
+        scan = pool.submit(ingest.scan, course)
+        assert reading.wait(5)
+        saved = pool.submit(
+            publish.register,
+            course,
+            {"id": "recording", "source": "materials/recording.mp4"},
+        )
+        try:
+            saved.result(timeout=0.2)
+        except TimeoutError:
+            pass
+        finally:
+            resume.set()
+        scan.result()
+        saved.result()
+    assert {v["id"] for v in course.manifest()["videos"]} == {"existing", "recording"}
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_killed_voiceprint_write_is_cleaned(root, startup):
+    store.private().mkdir(parents=True)
+    pid = library.enroll("Marker", np.array([1.0, 0.0]))
+    orphan = store.private(".tmp-" + "a" * 32)
+    unrelated = store.private(".tmp-user")
+    unrelated.touch()
+    orphan.write_bytes(store.private("voiceprints.json").read_bytes())
+    if startup:
+        with client():
+            pass
+    else:
+        library.delete(pid)
+    assert not orphan.exists() and unrelated.exists()
+
+
+def test_republish_reclaims_spool_after_checkpoint(completed):
+    from marginalia.recordings import publish
+
+    _, _, record, course = completed
+    rid = record["id"]
+    store.durable(store.chunk(rid, 0), audio())
+    staged = store.private(rid, "output.m4a")
+    staged.hardlink_to(course.source_path(course.video(record["video"])["source"]))
+    assert publish.publish(course, record) == record["video"]
+    assert not staged.exists() and not store.private(rid, "chunks").exists()
+
+
+def test_delete_published_media_results_and_alignment(completed):
+    c, path, record, course = completed
+    vid = record["video"]
+    write_json(
+        course.gen / "alignment.json",
+        {
+            "videos": {vid: {}, "other": {}},
+            "segments": [{"video": vid}, {"video": "other"}],
+        },
+    )
+    pid = library.enroll("Prof", np.array([1.0, 0.0]))
+    (course.video_dir(vid) / "frames.npz").touch()
+    assert c.delete(path).status_code == 204
+    assert c.get(record["mediaUrl"]).status_code == 404
+    assert c.get(path + "/result").status_code == 404
+    assert not store.folder(record["id"]).exists()
+    assert not course.video(vid) and not course.video_dir(vid).exists()
+    assert course.alignment() == {
+        "videos": {"other": {}},
+        "segments": [{"video": "other"}],
+    }
+    assert pid in library.read() and course.exists()
+
+
+def test_delete_replaced_media_refused(completed):
+    c, path, record, course = completed
+    source = course.source_path(course.video(record["video"])["source"])
+    source.write_bytes(b"replacement")
+    assert c.delete(path).status_code == 409
+    assert source.read_bytes() == b"replacement"
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_delete_discard_and_auto_course_cleanup(root, failure):
+    with client() as c:
+        path = start(c)
+        if failure:
+            c.put(f"{path}/chunks/0", content=b"bad")
+            assert finish(c, path, 1)["state"] == "failed"
+        assert c.delete(path).status_code == 204
+        assert c.get("/api/courses").json() == []
+
+
+def test_zero_length_word_keeps_speaker_but_not_overlap():
+    words = [
+        {"text": t, "start": a, "end": b}
+        for t, a, b in [("a", 0, 1), (" b", 1, 1), (" c", 1, 2), (" x", 2, 2)]
+    ]
+    parts = attribution.assign(
+        [{"words": words}], [Turn(0, 2, speaker="s1"), Turn(2, 3, uncertain="overlap")]
+    )
+    assert [(p["text"], p["speaker"]) for p in parts] == [("a b c", "s1"), ("x", None)]
+    assert parts[-1]["uncertain"] == "overlap"
+
+
+def test_scan_ignores_date_like_recording_id(course, monkeypatch):
+    vid = "rec-a840118e" + "b" * 24
+    (course.materials / f"{vid}.m4a").touch()
+    monkeypatch.setattr(ingest.media, "duration", lambda p: 1)
+    course.save_manifest(
+        {
+            "decks": [],
+            "videos": [
+                {"source": f"materials/{vid}.m4a", "id": vid, "date": "2026-04-01"}
+            ],
+        }
+    )
+    assert ingest.scan(course)["videos"][0]["date"] == "2026-04-01"
+
+
+@pytest.mark.parametrize("invalid", [b"{", b"[]", b'{"state":"recording"}', b"\xff"])
+def test_one_corrupt_session_does_not_hide_others(root, invalid):
+    with client() as c:
+        path = start(c)
+        bad = start(c).split("/")[-1]
+        store.private(bad, "session.json").write_bytes(invalid)
+        result = c.get("/api/recordings")
+        assert result.status_code == 200
+        assert result.json() == [c.get(path).json()]
+        assert result.headers["X-Damaged-Recordings"] == "1"
+
+
+def test_move_back_to_original_course(completed):
+    c, path, record, source = completed
+    target = Course("target")
+    target.materials.mkdir(parents=True)
+    assert c.patch(path, json={"course": target.id}).is_success
+    assert c.patch(path, json={"course": source.id}).is_success
+    assert source.transcript_current(record["video"])
+
+
+def test_cross_channel_match_and_uncertain_suggestion(root):
+    store.private().mkdir(parents=True)
+    vector = np.array([1.0, 0.0])
+    channel = np.array([0.5, np.sqrt(0.75)])
+    pid = library.enroll("A", vector, channel=channel)
+    speaker = {"id": "s1"}
+    library.recognize([speaker], {"s1": channel})
+    assert speaker["match"] == "automatic"
+    assert speaker["voiceprint"] == pid
+    second = {"id": "s2"}
+    library.recognize([second], {"s2": np.array([0.73, -np.sqrt(1 - 0.73**2)])})
+    assert second["match"] == "uncertain" and "name" not in second
+    assert second["suggestion"] == pid
+    library.delete(pid)
+    assert library.read() == {}
+
+
+def test_auto_course_cleanup_keeps_user_changes(root):
+    with client() as c:
+        path = start(c)
+        source = Course(c.get(path).json()["course"])
+        source.save_info({"title": "Custom"})
+        assert c.delete(path).is_success
+        assert source.info()["title"] == "Custom"
+
+
+def test_cleanup_after_moving_only_recording(completed):
+    c, _, _, dest = completed
+    path = start(c)
+    c.put(f"{path}/chunks/0", content=audio())
+    record = finish(c, path, 1)
+    assert c.patch(path, json={"course": dest.id}).is_success
+    assert not Course(record["course"]).exists()
+    assert c.patch(path, json={"course": record["course"]}).is_success
+    assert Course(record["course"]).transcript_current(record["video"])
+
+
+def test_single_match_with_no_runner_up_needs_stronger_evidence(root):
+    store.private().mkdir(parents=True)
+    library.enroll("A", np.array([0.0, 1.0]), channel=np.array([1.0, 0.0]))
+    speaker = {"id": "s1"}
+    library.recognize([speaker], {"s1": np.array([0.80, 0.60])})
+    assert speaker["match"] == "uncertain" and "name" not in speaker
+
+
+def test_new_api_sessions_require_a_writer(root):
+    with TestClient(create_app(JobRunner())) as c:
+        body = {"kind": "audio", "format": "wav"}
+        assert c.post("/api/recordings", json=body).status_code == 422
+        assert (
+            c.post(
+                "/api/recordings", json=body, headers={"X-Recording-Writer": "x"}
+            ).status_code
+            == 422
+        )
+        assert not store.private().exists()
+
+
+def test_legacy_session_must_expire_before_takeover(root):
+    import os
+
+    record = store.create(None, None, "audio", "wav")
+    rid = record["id"]
+    path = f"/api/recordings/{rid}"
+    with client() as c:
+        assert c.delete(path, params={"force": True}).status_code == 409
+        os.utime(store.private(rid, "session.json"), (1, 1))
+        assert c.delete(path).status_code == 409
+        assert c.delete(path, params={"force": True}).status_code == 204
+
+
+def test_channel_compensation_preserves_a_strong_direct_match(root):
+    store.private().mkdir(parents=True)
+    library.enroll("A", np.array([1.0, 0.0]), channel=np.array([0.0, 1.0]))
+    speaker = {"id": "s1"}
+    library.recognize([speaker], {"s1": np.array([0.81, np.sqrt(1 - 0.81**2)])})
+    assert speaker["match"] == "automatic"
+
+
+@pytest.mark.parametrize("size", [0, 0xFFFFFFFF])
+def test_streaming_wav_length_placeholders(root, size):
+    from marginalia.recordings import publish
+
+    record = store.create(None, "streaming", "audio", "wav")
+    raw = bytearray(audio())
+    raw[4:8] = raw[40:44] = size.to_bytes(4, "little")
+    store.append(record["id"], 0, raw)
+    course = Course(record["course"])
+    vid = publish.publish(course, store.load(record["id"]))
+    assert abs(course.video(vid)["duration"] - 4) < 0.2
+
+
+def test_crash_during_voiceprint_replace(root):
+    import subprocess
+    import sys
+
+    store.private().mkdir(parents=True)
+    pid = library.enroll("Keep", np.array([1.0, 0.0]))
+    # Exit after the temp file was synced but before the atomic replace.
+    program = """
+import os
+from pathlib import Path
+import sys
+import numpy as np
+from marginalia import config
+from marginalia.recordings import library
+config.COURSES_DIR = Path(sys.argv[1])
+os.replace = lambda *a, **kw: os._exit(31)
+library.enroll("Interrupted", np.array([0., 1.]))
+"""
+    result = subprocess.run([sys.executable, "-c", program, str(root)], check=False)
+    assert result.returncode == 31
+    assert len(list(store.private().glob(".tmp-*"))) == 1
+    with client() as c:
+        assert not list(store.private().glob(".tmp-*"))
+        assert list(library.read()) == [pid]
+        assert c.delete(f"/api/voiceprints/{pid}").is_success
+        assert library.read() == {}

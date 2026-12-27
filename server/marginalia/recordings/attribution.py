@@ -10,8 +10,11 @@ from .diarize import Turn
 
 
 def _label(turns, ends, start, end, *, require_single=False):
+    first = bisect_right(ends, start)
+    if start == end and first < len(turns) and turns[first].start <= start:
+        return turns[first].speaker, turns[first].uncertain
     support = Counter()
-    for i in range(bisect_right(ends, start), len(turns)):
+    for i in range(first, len(turns)):
         t = turns[i]
         if t.start >= end:
             break

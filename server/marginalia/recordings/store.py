@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .. import config
 from ..course_access import check_course
@@ -20,6 +23,23 @@ from ..store import Course, atomic_output, read_json
 MAX_CHUNK = 16 * 1024**2
 ID = re.compile("[a-f0-9]{32}")
 lock = RLock()
+ACTIVE_SECONDS = 90
+
+
+class Session(BaseModel):
+    model_config = ConfigDict(strict=True)
+    id: str
+    title: str
+    course: str
+    kind: Literal["audio", "video"]
+    format: Literal["webm", "mp4", "wav"]
+    createdAt: str
+    nextChunk: int
+    bytes: int
+    job: str | None
+    video: str | None
+    mediaUrl: str | None
+    state: Literal["recording", "processing", "ready", "failed"]
 
 
 def now() -> str:
@@ -66,10 +86,58 @@ def save(record: dict) -> None:
 
 def load(rid: str) -> dict:
     folder(rid)
-    record = read_json(private(rid, "session.json"))
-    if not record or record.get("id") != rid:
+    try:
+        record = Session.model_validate(
+            read_json(private(rid, "session.json"))
+        ).model_dump()
+    except (ValidationError, UnicodeError):
+        raise HTTPException(404, "錄製紀錄損壞") from None
+    if record["id"] != rid or record["video"] not in (None, f"rec-{rid}"):
         raise HTTPException(404, "找不到錄製紀錄")
     return record
+
+
+def active(rid: str) -> bool:
+    return time.time() - private(rid, "session.json").stat().st_mtime < ACTIVE_SECONDS
+
+
+def original(record: dict) -> dict | None:
+    rid = record["id"]
+    cid = f"class-{rid}"
+    if record["course"] != cid and not Course(cid).exists():
+        marker = read_json(private(rid, "auto.json"))
+        if marker and marker.get("course") == cid:
+            return marker
+    return None
+
+
+def describe(record: dict) -> dict:
+    if record["state"] == "recording":
+        rid = record["id"]
+        return {
+            **record,
+            "active": active(rid),
+            "protected": private(rid, "writer.sha256").exists(),
+        }
+    if record["state"] == "ready" and (marker := original(record)):
+        return {**record, "originalCourse": marker}
+    return record
+
+
+def check_writer(record: dict, writer: str | None, force: bool = False) -> None:
+    if record["state"] != "recording":
+        return
+    rid = record["id"]
+    digest = private(rid, "writer.sha256")
+    if (
+        writer
+        and digest.exists()
+        and hashlib.sha256(writer.encode()).digest() == digest.read_bytes()
+    ):
+        return
+    if force and not active(rid):
+        return
+    raise HTTPException(409, "另一台裝置正在錄製。請回到原本的裝置儲存。")
 
 
 def state(record: dict, jobs) -> dict:
@@ -93,7 +161,11 @@ def course(cid: str) -> Course:
     raise HTTPException(404, "找不到課程")
 
 
-def create(cid: str | None, title: str | None, kind: str, fmt: str) -> dict:
+def create(
+    cid: str | None, title: str | None, kind: str, fmt: str, writer: str | None = None
+) -> dict:
+    if writer is not None and not ID.fullmatch(writer):
+        raise HTTPException(422, "錄製寫入者格式不正確")
     if kind == "video" and fmt == "wav":
         raise HTTPException(422, "WAV 只能錄製音訊")
     if cid is not None:
@@ -102,10 +174,13 @@ def create(cid: str | None, title: str | None, kind: str, fmt: str) -> dict:
     title = title or datetime.now().strftime("錄製 %Y-%m-%d %H:%M")
     private().mkdir(parents=True, exist_ok=True, mode=0o700)
     folder(rid).mkdir(mode=0o700)
+    if writer:
+        durable(private(rid, "writer.sha256"), hashlib.sha256(writer.encode()).digest())
     if cid is None:
         target = Course(f"class-{rid}")
         target.materials.mkdir(parents=True)
         target.save_info({"title": title})
+        persist(private(rid, "auto.json"), {"course": target.id, "title": title})
         cid = target.id
     record = {
         "id": rid,
@@ -132,9 +207,11 @@ def chunk(rid: str, index: int) -> Path:
     return private(rid, "chunks", str(index))
 
 
-def append(rid: str, index: int, data: bytes) -> dict:
+def append(rid: str, index: int, data: bytes, writer: str | None = None) -> dict:
     with lock:
         record = load(rid)
+        if private(rid, "writer.sha256").exists():
+            check_writer(record, writer)
         if record["state"] != "recording" or index > record["nextChunk"]:
             raise HTTPException(409, "錄製已結束或分段順序不正確")
         path = chunk(rid, index)
@@ -147,10 +224,3 @@ def append(rid: str, index: int, data: bytes) -> dict:
             record["bytes"] += len(data)
             save(record)
         return {"nextChunk": record["nextChunk"], "bytes": record["bytes"]}
-
-
-def discard(rid: str) -> None:
-    with lock:
-        if load(rid)["state"] != "recording":
-            raise HTTPException(409, "只能捨棄未完成的錄製")
-        shutil.rmtree(folder(rid))

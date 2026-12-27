@@ -28,6 +28,10 @@ def _vocabulary(course: Course, limit: int = 600) -> str:
     return text[:limit]
 
 
+def initial_prompt(course: Course) -> str:
+    return f"{course.info()['title']} lecture. 課程以英文為主，穿插中文。{_vocabulary(course)}"
+
+
 def _device() -> str:
     # A visible driver alone makes CTranslate2 select CUDA. Some containers
     # lack its runtime libraries and fail only on the first encoder call.
@@ -67,14 +71,13 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
     model_name = model_name or config.WHISPER_MODEL
     progress(0.01, f"載入 Whisper 模型 {model_name}")
     model = load_model(model_name)
-    prompt = f"{course.info()['title']} lecture. 課程以英文為主，穿插中文。{_vocabulary(course)}"
     segments_iter, info = model.transcribe(
         str(wav),
         multilingual=True,
         vad_filter=True,
         beam_size=1,
         condition_on_previous_text=False,
-        initial_prompt=prompt,
+        initial_prompt=initial_prompt(course),
         word_timestamps=False,
     )
     total = info.duration or v.get("duration") or 1

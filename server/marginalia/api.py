@@ -26,6 +26,7 @@ from .course_access import check_course, confined
 from .exam import routes as exam_routes
 from .jobs import JobRunner, runner
 from .llm.accounts import accounts
+from .recordings import library as recording_library
 from .recordings import routes as recording_routes
 from .store import (
     Course,
@@ -181,6 +182,7 @@ class JobRequest(BaseModel):
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
+    recording_library.cleanup()
     await app.state.jobs.recover()
     yield
 

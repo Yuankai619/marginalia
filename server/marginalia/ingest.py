@@ -71,6 +71,11 @@ def _unique(base: str, taken: set[str]) -> str:
 def scan(course: Course) -> dict:
     course.materials.mkdir(parents=True, exist_ok=True)
     unpack_zips(course)
+    with course.manifest_lock:
+        return _scan_files(course)
+
+
+def _scan_files(course: Course) -> dict:
     old = course.manifest()
     old_by_src = {e["source"]: e for e in old["decks"] + old["videos"]}
 
@@ -113,6 +118,8 @@ def scan(course: Course) -> dict:
                 "kind": "audio" if ext in config.AUDIO_EXTS else "video",
             }
             taken.add(entry["id"])
+            if re.fullmatch(r"rec-[0-9a-f]{32}", p.stem):
+                entry["date"] = prev.get("date") or guess_date("", p.stat().st_mtime)
             unchanged = all(prev.get(key) == entry[key] for key in ("size", "mtimeNs"))
             entry["duration"] = prev.get("duration") if unchanged and prev.get("duration") else round(media.duration(p), 2)
             videos.append(entry)

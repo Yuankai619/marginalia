@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import re
 from threading import RLock
 from uuid import uuid4
 
 import numpy as np
 from fastapi import HTTPException
 
-from ..store import read_json
+from ..store import read_json, unlink_output
 from . import store
 from .models import ENCODER, unit
 
 lock = RLock()
 MIN_MATCH = 0.80
+CHANNEL_PENALTY = 0.02
+SUGGEST = 0.70
 MARGIN = 0.12
 
 
@@ -27,7 +30,18 @@ def read() -> dict:
     return data["entries"]
 
 
+def cleanup() -> None:
+    # atomic_output normally unlinks these in finally, except on process death.
+    # Only the library uses atomic_output directly under the private root.
+    with lock:
+        for path in store.private().glob(".tmp-*"):
+            if re.fullmatch(r"\.tmp-[a-f0-9]{32}", path.name):
+                unlink_output(path)
+                store.sync_dir(path.parent)
+
+
 def write(entries: dict) -> None:
+    cleanup()
     store.persist(
         store.private("voiceprints.json"), {"model": ENCODER, "entries": entries}
     )
@@ -48,16 +62,39 @@ def find(entries: dict, pid: str) -> dict:
     return entries[pid]
 
 
-def enroll(name: str, vector: np.ndarray) -> str:
+def check_name(entries: dict, name: str, pid: str | None) -> None:
+    if any(k != pid and e["name"] == name for k, e in entries.items()):
+        raise HTTPException(
+            409, "已有同名聲紋。請確認是同一人後加入樣本，或使用不同姓名。"
+        )
+
+
+def enroll(
+    name: str,
+    vector: np.ndarray,
+    *,
+    add_to: str | None = None,
+    channel: np.ndarray | None = None,
+) -> str:
     with lock:
         entries = read()
-        pid = uuid4().hex
-        entries[pid] = {
-            "id": pid,
-            "name": name,
-            "createdAt": store.now(),
-            "vectors": [unit(vector).tolist()],
-        }
+        check_name(entries, name, add_to)
+        if add_to is not None:
+            entry = find(entries, add_to)
+            if entry["name"] != name:
+                raise HTTPException(409, "聲紋名稱已變更，請再確認")
+            pid = add_to
+        else:
+            pid = uuid4().hex
+            entry = entries[pid] = {
+                "id": pid,
+                "name": name,
+                "createdAt": store.now(),
+                "vectors": [],
+            }
+        entry["vectors"].append(unit(vector).tolist())
+        if channel is not None:
+            entry.setdefault("channels", []).append(unit(channel).tolist())
         write(entries)
         return pid
 
@@ -67,11 +104,14 @@ def update(pid: str, *, name: str | None = None, source: str | None = None) -> d
         entries = read()
         entry = find(entries, pid)
         if name:
+            check_name(entries, name, pid)
             entry["name"] = name
         if source:
             if source == pid:
                 raise HTTPException(422, "不能合併同一筆聲紋")
-            entry["vectors"].extend(find(entries, source)["vectors"])
+            other = find(entries, source)
+            entry["vectors"].extend(other["vectors"])
+            entry.setdefault("channels", []).extend(other.get("channels", []))
             del entries[source]
         write(entries)
         return public(entry)
@@ -85,7 +125,24 @@ def delete(pid: str) -> None:
         write(entries)
 
 
-def recognize(speakers: list[dict], vectors: dict[str, np.ndarray]) -> None:
+def similarity(entry: dict, vector: np.ndarray, channel: np.ndarray | None) -> float:
+    # Permit one simulated channel, never compare two artificially noisy voices.
+    center = unit(np.mean(entry["vectors"], axis=0))
+    scores = [vector @ center]
+    if entry.get("channels"):
+        scores.append(
+            vector @ unit(np.mean(entry["channels"], axis=0)) - CHANNEL_PENALTY
+        )
+    if channel is not None:
+        scores.append(channel @ center - CHANNEL_PENALTY)
+    return float(max(scores))
+
+
+def recognize(
+    speakers: list[dict],
+    vectors: dict[str, np.ndarray],
+    channels: dict[str, np.ndarray] | None = None,
+) -> None:
     entries = read()
     if not entries:
         return
@@ -95,17 +152,20 @@ def recognize(speakers: list[dict], vectors: dict[str, np.ndarray]) -> None:
         vector = vectors.get(speaker["id"])
         if vector is None:
             continue
+        channel = (channels or {}).get(speaker["id"])
         scores = sorted(
-            (float(vector @ unit(np.mean(entry["vectors"], axis=0))), pid)
-            for pid, entry in entries.items()
+            (similarity(entry, vector, channel), pid) for pid, entry in entries.items()
         )
         best, pid = scores[-1]
         if best < 0.40:
             speaker["match"] = "unknown"
-        elif best >= MIN_MATCH and (len(scores) == 1 or best - scores[-2][0] >= MARGIN):
-            candidates.setdefault(pid, []).append(speaker)
+        elif best >= SUGGEST and (len(scores) == 1 or best - scores[-2][0] >= MARGIN):
+            candidates.setdefault(pid, []).append((speaker, best))
     for pid, matches in candidates.items():
-        if len(matches) == 1:
-            matches[0].update(
-                match="automatic", name=entries[pid]["name"], voiceprint=pid
-            )
+        if len(matches) != 1:
+            continue
+        speaker, score = matches[0]
+        if score >= MIN_MATCH:
+            speaker.update(match="automatic", name=entries[pid]["name"], voiceprint=pid)
+        else:
+            speaker["suggestion"] = pid

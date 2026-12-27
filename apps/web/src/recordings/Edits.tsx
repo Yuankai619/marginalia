@@ -12,6 +12,7 @@ import {
   request,
   type Speaker,
   sessionPath,
+  type Voiceprint,
 } from "./api";
 import { field } from "./Recorder";
 
@@ -90,6 +91,14 @@ export function EditRecording({
               value={course}
               onChange={(e) => setCourse(e.target.value)}
             >
+              {recording.originalCourse &&
+                !courses.some(
+                  (c) => c.id === recording.originalCourse?.course,
+                ) && (
+                  <option value={recording.originalCourse.course}>
+                    {recording.originalCourse.title}（重建原課程）
+                  </option>
+                )}
               {courses.map((c) => (
                 <option value={c.id} key={c.id}>
                   {c.title}
@@ -138,6 +147,20 @@ export function EditSpeaker({
     e.preventDefault();
     setBusy(true);
     try {
+      let addTo: string | undefined;
+      if (enroll) {
+        const library = await request<Voiceprint[]>("/voiceprints");
+        const known = library.find((p) => p.name === name.trim());
+        if (known) {
+          if (
+            !window.confirm(
+              `聲紋庫已有「${known.name}」。確認是同一人，將這次的聲音加入既有樣本？`,
+            )
+          )
+            return;
+          addTo = known.id;
+        }
+      }
       update(
         await request<Result>(
           `${sessionPath(recording)}/speakers/${speaker.id}`,
@@ -147,6 +170,7 @@ export function EditSpeaker({
               enroll || name.trim() !== speaker.name ? name.trim() : undefined,
             role: role.trim() !== speaker.role ? role.trim() : undefined,
             enroll,
+            addTo,
           },
         ),
       );
@@ -198,6 +222,15 @@ export function EditSpeaker({
               className={field}
             />
           </label>
+          {speaker.suggestion && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setName(speaker.suggestion ?? "")}
+            >
+              填入建議姓名「{speaker.suggestion}」
+            </Button>
+          )}
           {speaker.canEnroll ? (
             <label className="flex items-start gap-2 leading-6">
               <input

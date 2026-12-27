@@ -579,18 +579,36 @@ a filesystem path, a speaker embedding or a model URL. The default course is cre
 
 ### Capture, recovery and processing
 
+Generate a fresh random 128-bit writer value (32 lowercase hex digits) per recording.
+Persist it with the client's recovery queue. **Send `X-Recording-Writer` on create,
+every chunk PUT, the first finish and discard of a pending recording.** Omission on
+create is a 422. A different or missing writer on an open protected session is a 409.
+Never put the value in a URL, an error or a log. This coordinates local writers.
+It does not authenticate a user or secure the local server against untrusted peers.
+
 | Method | Path | Body or query | Result |
 | --- | --- | --- | --- |
 | POST | `/api/recordings` | JSON `{kind:"audio"\|"video", format:"webm"\|"mp4"\|"wav", course?:string\|null, title?:string}` | Recording, initially `recording`. Omit course or pass null for a new course titled like the recording. Omit title for a dated title. |
-| GET | `/api/recordings` | optional `?course=<id>` | Recording[], newest first, including unfinished sessions |
+| GET | `/api/recordings` | optional `?course=<id>` | Recording[], newest first. The response header `X-Damaged-Recordings` counts skipped unreadable sessions across all courses. |
 | GET | `/api/recordings/{r}` | | Recording |
 | PUT | `/api/recordings/{r}/chunks/{index}` | raw bytes, `application/octet-stream`, 1 byte to 16 MiB inclusive | `{nextChunk,bytes}` after durable storage |
-| POST | `/api/recordings/{r}/finish` | JSON `{chunks:integer}`, total including the last flush | Recording with background job. Also retries failed or interrupted processing. |
+| POST | `/api/recordings/{r}/finish` | Optional `?force=true`, JSON `{chunks:integer}`, total including the last flush | Recording with background job. Also retries failed or interrupted processing. |
 | PATCH | `/api/recordings/{r}` | JSON `{title?:string,course?:string}` | Recording. Rename or move to an existing course after completion. Rename the course separately with the existing course PUT. |
-| DELETE | `/api/recordings/{r}` | | 204, discard an unfinished capture before processing |
+| DELETE | `/api/recordings/{r}` | Optional `?pending=true` and `force=true` | 204. Discard an open capture or delete a ready/failed recording. Pass `pending=true` when discarding so a stale screen cannot delete a finished result. Processing jobs return 409. |
 | GET | `/api/recordings/{r}/result` | | Result, when ready |
 
-Example Recording (all fields present, `video`, `mediaUrl` and `job` nullable):
+While `state=recording`, GET and create also return `protected:boolean` (the session has
+a writer digest) and `active:boolean` (created or received a new chunk in the last 90 s).
+Show active captures on other devices as in progress without recovery/discard controls.
+A writer with the matching value can recover immediately, even after restarting the
+server. A client that lost the value may explicitly force finish or discard **only**
+once inactive. Warn first that offline parts on the original device will be excluded.
+An interrupted capture predating writer support can still upload its remaining parts
+and needs this explicit recovery for finish/discard. Force never authorizes new bytes.
+
+A ready recording may include `originalCourse:{course,title}` if moving it emptied its
+untouched auto-created course. PATCH with that course id recreates it when moving back.
+The common fields below include nullable `video`, `mediaUrl` and `job`.
 
 ```json
 {
@@ -606,11 +624,15 @@ Example Recording (all fields present, `video`, `mediaUrl` and `job` nullable):
 - Capture one continuous muxed stream with synchronized timestamps. Mix microphone and shared
   sound into **one** audio track. Send WebM (Opus, optional VP8/VP9), fragmented MP4 (AAC,
   optional H.264), or PCM16 WAV (audio only). Split the bytes, including the header once,
-  in order from index 0. A chunk need not decode by itself. Never append another container
+  in order from index 0. Streaming PCM WAV may use 0 or 0xFFFFFFFF in the RIFF and data
+  length fields when the total is unknown. A chunk need not decode by itself. Never append another container
   after restarting a capture device. Finalize the available prefix and start a new recording.
 - Keep a persistent FIFO on the client until each PUT succeeds. Retry the same bytes at the
   same index after a lost response. While recording, duplicates with identical contents are
   idempotent. Conflicting bytes, gaps and finish counts differing from `nextChunk` return 409.
+  A chunk write failure returns 507. Keep the bytes, report the disk error and retry after
+  freeing space. On 404/409 stop automatic retries, explain the conflict and offer export of
+  local bytes even if the server no longer lists this id. Such a tail may lack a header.
   On reconnect, GET the recording, replay outstanding chunks, flush the encoder, then finish.
   After a crash, recover the last contiguous prefix. The last incomplete media packet may be lost.
   Show source-specific meters before capture. Missing shared audio must be explicit.
@@ -624,6 +646,11 @@ Example Recording (all fields present, `video`, `mediaUrl` and `job` nullable):
   The stable `video` id is registered in the usual manifest. Moving preserves that id and
   transcript. Move before aligning or citing the recording. The server refuses moves with
   existing alignment references. Scan, align and generate notes normally after adding slides.
+  A conflicting course mutation or job can return 409 immediately. Retry after it finishes.
+- Confirm deletion explicitly. It removes the recording folder, media, generated video
+  directory (including transcript), alignment references and manifest entry. Independently
+  enrolled voiceprints, course notes and other materials survive. A changed source is a 409.
+  Only an untouched, empty course created for this recording is automatically removed.
 
 ### Result, corrections and optional enrollment
 
@@ -644,15 +671,23 @@ Speaker ids are scoped to a recording. Roles are editable free text (up to 40 ch
 empty allowed). A proposed role is a heuristic. `uncertain` is null or one of `overlap`,
 `short`, `ambiguous`, with null speaker on uncertain text. `match` is `unknown` (no match),
 `uncertain` (insufficient separation or evidence), `automatic`, or `manual`.
-`voiceprint` is an id or null. Only explicit enrollment persists a voice embedding.
+`voiceprint` is an id or null. An uncertain match may return `suggestion:string` with a
+possible name. This does not label the transcript or change the library. Display it for
+confirmation. Only explicit enrollment persists a voice embedding.
 
 | Method | Path | Body | Result |
 | --- | --- | --- | --- |
-| PATCH | `/api/recordings/{r}/speakers/{s}` | `{name?:string,role?:string,enroll?:boolean}` | Result. Name edits apply to this session. Pass a name and `enroll:true` to also create a library entry, only when `canEnroll`. |
+| PATCH | `/api/recordings/{r}/speakers/{s}` | `{name?:string,role?:string,enroll?:boolean,addTo?:string}` | Result. Name edits apply to this session. Pass a name and `enroll:true` to also create a library entry, only when `canEnroll`. |
 | GET | `/api/voiceprints` | | Voiceprint[] |
 | PATCH | `/api/voiceprints/{p}` | `{name:string}` | Voiceprint |
 | POST | `/api/voiceprints/{p}/merge` | `{source:string}` | Voiceprint. Keep p and its name, combine samples and remove source. |
 | DELETE | `/api/voiceprints/{p}` | | 204. Delete the stored embeddings. Historical recording labels and original media remain. |
+
+Check for an exact trimmed name in the library before enrolling. After confirming it is
+the same person, pass the existing id in `addTo` together with `name` and `enroll:true`.
+A duplicate name without confirmation, a mismatched destination name or renaming to
+another entry's name returns 409. Use a distinct name for a namesake. Existing duplicate
+records can be merged explicitly.
 
 Voiceprint is `{id,name,createdAt,samples:integer}`. A library rename applies to future
 matches. Results are snapshots. Deleted or merged-away references resolve to null.
@@ -663,10 +698,16 @@ Never expose vectors, samples of speech or similarity matrices through the libra
 - Under `MARGINALIA_COURSES/.recordings/`, outside every course, each `<r>/` contains
   `session.json` (recording metadata and processing checkpoints), `chunks/<index>`
   (binary upload, removed after successful media publication), and `result.json`
-  (Result and clean time ranges for opt-in enrollment). No per-recording vector cache.
+  (Result and clean time ranges for opt-in enrollment). `writer.sha256` stores the binary
+  writer digest, `auto.json` the original auto-created course id and title, and `source.json`
+  the media fingerprint for safe deletion independent of rescans. No per-recording vector cache.
 - `voiceprints.json` in this same private root holds versioned model-specific records,
-  each with metadata and an array of unit vectors. Restrict access to the owner. Replace
-  atomically on edits and deletion. Never log vectors or send them to a model service,
+  each with metadata, `vectors` (original samples) and optional `channels` (one simulated
+  microphone variant per new sample). Both arrays contain private 192-dimensional unit
+  vectors. Old entries without variants remain readable. Restrict access to the owner. Replace
+  atomically on edits and deletion. On startup and before rewriting the library, remove
+  abandoned atomic writes matching `.tmp-<32 lowercase hex digits>` directly in this root
+  under the library lock. Never log vectors or send them to a model service,
   course agent, static export, or client. Model weights are cached separately outside git.
 - Normal course `materials/rec-<r>.<ext>` and `generated/videos/rec-<r>/transcript.json`
   keep the existing fingerprint and segment contract. Word timings may be stored for
@@ -676,7 +717,9 @@ Never expose vectors, samples of speech or similarity matrices through the libra
 ### Local processing and privacy
 
 The server mixes no tracks. The recorder uses one media clock and a Web Audio compressor
-feeding one output track. The client requests two-second data events, writes each blob to
+feeding one output track. If a microphone, shared audio or video ends, keep the remaining
+live inputs on the same recorder, warn in the UI and tab title, and finish when all inputs end.
+The client requests two-second data events, writes each blob to
 IndexedDB before upload, removes it on acknowledgement and retries while capturing.
 It asks the browser for an exclusive lock per recording when Web Locks are available.
 Browser storage is finite. On quota exhaustion capture stops so the contiguous saved prefix
@@ -693,6 +736,9 @@ Keep the private root and courses on the same filesystem. Transcription or model
 can retry from published media. A restart during processing follows normal job recovery.
 Rename and move keep the file stem and update the manifest title. Moving keeps the
 transcript fingerprint valid, since source paths are relative and file identity is preserved.
+A per-course lock serializes scans, slide metadata changes and publication. Rename and
+move use non-blocking acquisition, independently of the CPU queue. Remuxing and inference
+run outside the course lock. A scan preserves the recording date even when an id resembles a date.
 
 The recording worker reads 16 kHz mono PCM from an unlinked temporary file. It uses
 [public ONNX segmentation weights](https://huggingface.co/onnx-community/pyannote-segmentation-3.0)
@@ -711,42 +757,118 @@ Whisper keeps its existing model setting and cache.
   (up to 64) and abstain for weak scores or a close runner-up. This bounds storage and
   avoids an all-pairs matrix over an entire lecture.
 - Decode with faster-whisper at speaker changes, in blocks of at most 120 seconds.
-  Word times are offset to the media clock. Keep single-speaker lines intact. For a
+  Each clip uses the course transcription prompt and slide vocabulary. Convert the resulting
+  Chinese text and word labels to Traditional Chinese with OpenCC s2tw. Word times are
+  offset to the media clock. A zero-length word uses the speaker at that instant under
+  half-open interval semantics. Keep single-speaker lines intact. For a
   hand-off, assign by word overlap and join consecutive words with the same attribution.
   A word touching detected simultaneous speech gets no speaker. Very short fragments,
   mixed support and missing timing evidence stay uncertain. Role suggestions come from
   local phrase cues in the attributed text. No role is inferred from a voiceprint.
-- Match only from at least three seconds of consistent single-speaker evidence, using
-  up to six intervals of at least 1.5 s each. The best library cosine must reach 0.80
-  and exceed the runner-up by at least 0.12. Two session speakers claiming the same
-  entry both abstain. No implicit update from automatic matches. A manual save computes
-  a 192-dimensional unit vector again from the checked source and clean intervals.
-  The library uses model id `campplus-zh-en-advanced-v1` and a mean per merged entry.
-  Deletion rewrites the library without that entry and its samples. This does not erase
-  media, independently made backups or historical labels. The private directory is
-  excluded from course access, Vite filesystem serving and git. API list and result
-  responses contain metadata only about library entries.
+- Match only from at least three seconds of consistent single-speaker evidence, using up
+  to six intervals of at least 1.5 s each. For each person take the largest of three
+  cosines. Compare the original voices directly, or apply one simulated microphone to
+  either the enrollment or the query and subtract 0.02. Never compare two simulated
+  variants. The simulated response attenuates low and high frequencies, convolves a
+  decaying room tail and adds reproducible noise at 20 dB SNR.
+- Require a score of 0.80 (0.82 for a simulated channel alone), a lead of at least
+  0.12 over the runner-up and no other session candidate for the same person. A clear
+  leader from 0.70 up to the acceptance threshold can be suggested for confirmation.
+  A suggestion remains uncertain. Automatic matches never update the library.
+  A manual save recomputes both vectors from verified media. The library uses model id
+  `campplus-zh-en-advanced-v1` and separate normalized means of original and simulated
+  vectors per entry. Deletion removes both from the library. Media, independently made
+  backups and historical labels survive. The private directory is excluded from course
+  access, Vite filesystem serving and git.
+
+### Recording model and dependency licenses
+
+| Component | Upstream license and source |
+| --- | --- |
+| Powerset speaker segmentation | MIT, [public ONNX conversion](https://huggingface.co/onnx-community/pyannote-segmentation-3.0) |
+| CAM++ zh/en advanced speaker encoder | Apache-2.0, [3D-Speaker](https://github.com/modelscope/3D-Speaker), [ONNX distribution](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) |
+| Mel filter bank | Apache-2.0, [kaldi-native-fbank](https://github.com/csukuangfj/kaldi-native-fbank) |
+| Runtime | MIT, [ONNX Runtime](https://github.com/microsoft/onnxruntime) and [CTranslate2](https://github.com/OpenNMT/CTranslate2) |
+| Speech recognition and VAD | MIT, [Whisper](https://github.com/openai/whisper), [default converted weights](https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [Silero VAD](https://github.com/snakers4/silero-vad) |
+| Traditional Chinese conversion | Apache, [opencc-python-reimplemented](https://pypi.org/project/opencc-python-reimplemented/) |
+| Optional test synthesis only | GPL-3.0-or-later, [Piper](https://github.com/OHF-Voice/piper1-gpl). Check the individual [voice model cards](https://huggingface.co/rhasspy/piper-voices) separately. |
+
+Weights, the optional synthesizer and generated test speech are downloaded or created locally.
+They are excluded from the repository.
 
 ### Synthetic evaluation
 
-Run the optional checks in [recording-tests.md](recording-tests.md). On this development
-machine (CPU, two ONNX threads, 16 kHz), three synthetic voices spoke English and Mandarin.
-The clean recording was 49.39 seconds. A different 60.54-second script mixed tight hand-offs,
-overlaps and additive noise. Times below are medians of three warm runs including embedding
-and clustering, excluding Whisper and model download. DER uses a 10 ms grid with optimal
-speaker permutation, no boundary collar, and counts an abstention as a miss. Overlap recall
-measures concurrent reference frames marked uncertain for overlap.
+See [recording-tests.md](recording-tests.md) for commands. The DER comparison uses the
+same three English and Mandarin Piper voices used during development. It measures these
+two scripts only. With synthesis seed 73 the clean fixture was 49.25 seconds. A different 59.67-second script
+mixed tight hand-offs, overlap and noise. A 10 ms grid, optimal speaker permutation and
+no collar count abstentions on speech as misses. All error components use reference
+speaker-time as denominator, including concurrent speakers. CPU times are medians of
+three warm runs with two ONNX threads, excluding downloads and Whisper.
 
-| Method | Clean DER | Clean time | Mixed DER | Mixed time | Mixed overlap recall |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Silero pauses + CAM++ online centroids | 1.09% | 0.323 s | 66.01% | 0.391 s | 0% |
-| Powerset segmentation + online centroids | 2.33% | 0.483 s | 41.62% | 0.576 s | 84.52% |
-| Powerset + bounded spans + full-session reassignment | 2.33% | 0.487 s | 19.06% | 0.587 s | 84.52% |
+| Segmentation, clustering, span cap | Clean DER (miss / false alarm / confusion) | Time | Mixed DER (miss / false alarm / confusion) | Time |
+| --- | --- | ---: | --- | ---: |
+| Silero pauses, online | 1.05% (0.68 / 0.37 / 0.00) | 0.321 s | 66.12% (7.08 / 1.40 / 57.64) | 0.404 s |
+| Powerset, online, 10 s | 1.56% (0.49 / 1.07 / 0.00) | 0.501 s | 41.66% (16.20 / 0.79 / 24.67) | 0.609 s |
+| Powerset, full session, 10 s | 1.56% (0.49 / 1.07 / 0.00) | 0.504 s | 41.66% (16.20 / 0.79 / 24.67) | 0.606 s |
+| Powerset, online, 4 s | 1.56% (0.49 / 1.07 / 0.00) | 0.518 s | 18.56% (16.20 / 0.79 / 1.57) | 0.616 s |
+| Powerset, full session, 4 s | 1.56% (0.49 / 1.07 / 0.00) | 0.517 s | 18.56% (16.20 / 0.79 / 1.57) | 0.619 s |
 
-The third method retained all three speakers in the mixed case with similar runtime to the
-second. The pause baseline merged them. The overlap detector still missed some simultaneous
-speech. Calibration on different utterances from three Piper and four Flite voices yielded
-seven same-voice cosines from 0.818 to 0.890, with a maximum of 0.471 across 42 cross-voice
-pairs. The 0.80 cutoff prioritizes rejecting false names. The additional margin and evidence
-checks can reject true matches. These synthetic samples do not estimate real-world error rates
-or establish identity. Confirm names before saving.
+The pause method had the lowest clean DER and merged speakers on the mixed fixture.
+All powerset runs marked 73.10% of overlapping frames as overlap. At either fixed
+cap, online and full-session clustering tied on both fixtures. This supports short spans
+on the mixed script. It does not establish a general advantage for full-session clustering.
+The latter is retained for its explicit weak-score and runner-up abstention rules.
+
+#### Cross-channel voiceprint calibration
+
+The verification benchmark uses Piper LibriTTS-R, a seeded permutation of voice ids,
+two enrollment lines and two different query lines per speaker. It evaluates clean
+enrollment against six channels. These include a headset EQ with increased gain, Opus
+at 20 kbit/s, room reflections, a laptop response with reflections and 18 dB noise,
+and the same laptop simulation through Opus. Laptop and remote gain changes are
+−12 dB and −9 dB. The query simulator uses a different filter, impulse response,
+noise and gain from the app's channel compensation. It uses clean reference boundaries
+to isolate verification from diarization and ASR errors.
+
+Four development groups of 24 distinct speakers (96 total) were used to choose the rule.
+Each group was a separate gallery. There were 576 known-speaker queries, 576 more with
+the correct entry removed, and 13,248 one-to-one comparisons against a wrong person.
+These trials share voices and utterances. They are correlated.
+
+| Rule | Correct / 576 | Wrong auto-name with target removed / 576 | Wrong one-to-one acceptance / 13,248 |
+| --- | ---: | ---: | ---: |
+| Original only, 0.80 | 332 | 0 | 0 |
+| Original only, 0.60 | 408 | 44 | 293 |
+| Include simulated channels, 0.78 for both | 512 | 2 | 4 |
+| Include simulated channels, 0.80 for both | 470 | 2 | 4 |
+| Include simulated channels, 0.82 for both | 389 | 0 | 0 |
+| Original 0.80, simulated 0.82 | 437 | 0 | 0 |
+
+The last rule retained the best recall among the tested rules with zero false accepts
+on development data. Of 576 known-speaker queries, 437 (75.87%) were correct and
+139 (24.13%) uncertain. Lowering the direct threshold alone caused false names.
+The 0.70 suggestion cutoff only offers a name for human confirmation. It never
+overrides a near tie or an ambiguous speaker.
+
+Two additional disjoint groups of 24 previously unused speakers (48 total) were evaluated
+after the decision. Counts below are correct automatic matches out of 48 per channel.
+
+| Query channel | Original only | Selected rule | Uncertain with selected rule |
+| --- | ---: | ---: | ---: |
+| Clean | 48 | 48 | 0 |
+| Headset | 34 | 34 | 14 |
+| Opus | 48 | 48 | 0 |
+| Room | 41 | 41 | 7 |
+| Laptop | 0 | 30 | 18 |
+| Laptop through Opus | 0 | 20 | 28 |
+
+Across the 288 held-out queries, 221 (76.74%) auto-matched correctly, 67 (23.26%)
+were uncertain and none received a wrong automatic name. The original rule recognized
+171 (59.38%). Removing the true person yielded 0/288 false automatic matches and
+288/288 uncertain. In single-entry mode 222/288 genuine attempts succeeded, 66 were
+uncertain and 0/6,624 impostor comparisons auto-matched (2,515 uncertain, 4,109 unknown).
+The hardest condition still required confirmation for 28/48 speakers. All verification
+voices use the same English synthesis model. No claim of real-world error rate,
+biometric proof of identity, cross-language stability or robustness to other microphones
+follows from this experiment. Confirm names before saving.

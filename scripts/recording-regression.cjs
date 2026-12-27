@@ -51,6 +51,26 @@ async function capture(file, recover, video) {
       await page.waitForTimeout(5000);
       const saved = await (await context.request.get(endpoint)).json();
       assert.ok(saved.nextChunk > 0);
+      assert.ok(saved.active && saved.protected);
+      const other = await browser.newPage();
+      try {
+        await other.goto(url + "/record");
+        await other.getByText("錄製中", { exact: true }).waitFor();
+        assert.equal(await button(other, "復原並儲存").count(), 0);
+        assert.equal(await button(other, "捨棄").count(), 0);
+        assert.equal(
+          (
+            await other.request.post(endpoint + "/finish", {
+              data: { chunks: saved.nextChunk },
+            })
+          ).status(),
+          409,
+        );
+        assert.equal((await other.request.delete(endpoint)).status(), 409);
+        console.log("Second profile blocked");
+      } finally {
+        await other.close();
+      }
       await context.setOffline(true);
       await page.waitForTimeout(19400);
       await page.getByText(/上傳中斷/).waitFor({ timeout: 3000 });
@@ -58,6 +78,11 @@ async function capture(file, recover, video) {
       await context.setOffline(false);
       page = await context.newPage();
       await page.goto(url + "/record");
+      const download = page.waitForEvent("download");
+      await button(page, "匯出本機分段").click();
+      const tail = await download;
+      assert.match(tail.suggestedFilename(), /-from-\d+\.bin$/);
+      assert.ok((await tail.createReadStream()).readable);
       await button(page, "復原並儲存").click();
       await page.waitForURL(url + "/record/" + record.id);
       const after = await (await context.request.get(endpoint)).json();
@@ -85,12 +110,12 @@ async function capture(file, recover, video) {
     );
     if (video) {
       await page.locator("video").waitFor();
-      await page.waitForFunction(
-        () => {
-          const video = document.querySelector("video");
-          return video.videoWidth > 0 && video.querySelector("track").readyState === 2;
-        },
-      );
+      await page.waitForFunction(() => {
+        const video = document.querySelector("video");
+        return (
+          video.videoWidth > 0 && video.querySelector("track").readyState === 2
+        );
+      });
       assert.equal(
         await page
           .locator("video")
@@ -98,6 +123,23 @@ async function capture(file, recover, video) {
         report.segments.length,
       );
       assert.ok(done.mediaUrl.endsWith(".webm"));
+      await page.goto(url + "/record");
+      page.once("dialog", (dialog) => dialog.accept());
+      await page
+        .getByRole("listitem")
+        .filter({ has: button(page, "刪除") })
+        .first()
+        .getByRole("button", { name: "刪除" })
+        .click();
+      await page.waitForFunction(
+        async (path) => (await fetch(path)).status === 404,
+        endpoint,
+      );
+      assert.equal(
+        (await context.request.get(url + done.mediaUrl)).status(),
+        404,
+      );
+      console.log("Published video deleted");
     } else {
       assert.ok(report.speakers.length >= 2);
       assert.ok(
@@ -137,6 +179,27 @@ async function capture(file, recover, video) {
             (s) => s.speaker === known.id && /memory|processor/i.test(s.text),
           ),
         );
+        // Unlink the automatic label, then explicitly save a second sample.
+        await button(page, "編輯測試講師").click();
+        await page.getByLabel("姓名", { exact: true }).fill("待確認");
+        await button(page, "儲存").click();
+        await button(page, "編輯待確認").click();
+        await page.getByLabel("姓名", { exact: true }).fill("測試講師");
+        await page.getByRole("checkbox").check();
+        page.once("dialog", async (dialog) => {
+          assert.match(dialog.message(), /加入既有樣本/);
+          await dialog.accept();
+        });
+        await button(page, "儲存").click();
+        await page.getByText("已儲存聲紋").waitFor();
+        const updated = await (
+          await context.request.get(url + "/api/voiceprints")
+        ).json();
+        assert.deepEqual(
+          updated.map((person) => person.samples),
+          [2],
+        );
+        console.log("Confirmed a second sample for the same person");
         const destination = await (
           await context.request.post(url + "/api/courses", {
             data: { title: "測試課程" },

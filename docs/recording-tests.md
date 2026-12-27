@@ -7,16 +7,16 @@ checks are opt-in. Use a fresh fixture root. Never point them at a personal cour
 
 ## Synthetic, local speech
 
-From the repository root, with the normal dependencies installed, prepare three optional
+From the repository root, with the normal dependencies installed, prepare four optional
 [Piper voices](https://huggingface.co/rhasspy/piper-voices) for test speech. No TTS package
-is needed by the app. The local Flite calibration uses a system FFmpeg built with `libflite`.
+is needed by the app. The verification benchmark uses system FFmpeg with `libopus`.
 The generated WAVs, ground truth, credentials-free model weights and screenshots stay outside git.
 
 ```sh
 export RECORDING_FIXTURES="$(mktemp -d "$HOME/.cache/marginalia-recording-XXXXXXXX")"
 export TMPDIR="$RECORDING_FIXTURES"
 mkdir -p "$RECORDING_FIXTURES/voices"
-for voice in en/en_US/lessac/medium/en_US-lessac-medium en/en_US/ryan/medium/en_US-ryan-medium zh/zh_CN/huayan/medium/zh_CN-huayan-medium
+for voice in en/en_US/libritts_r/medium/en_US-libritts_r-medium en/en_US/lessac/medium/en_US-lessac-medium en/en_US/ryan/medium/en_US-ryan-medium zh/zh_CN/huayan/medium/zh_CN-huayan-medium
 do
   for ext in .onnx .onnx.json
   do
@@ -28,10 +28,20 @@ done
   uv pip install --target "$RECORDING_FIXTURES/tts" --no-deps piper-tts==1.9.2
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_fixture.py
   uv run python tools/recording_benchmark.py "$RECORDING_FIXTURES/clean.wav" "$RECORDING_FIXTURES/mixed.wav"
-  uv run python tools/recording_calibration.py
+  PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_calibration.py calibrate
+  PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_calibration.py validate
   uv run python tools/recording_duration.py
 )
 ```
+
+The DER benchmark measures both online and full-session methods at both span caps.
+The calibration command compares the original rule, a lower cutoff, shared cutoffs
+with channel simulation and the production rule on four disjoint groups of 24 voices.
+The validation command uses the next two groups in the same fixed permutation. For
+each channel, test identification against the group, remove the true speaker and
+repeat, then run single-entry comparisons. Output contains counts only. The guard
+checks for improved aggregate recall, successful laptop and remote recognition, and
+no automatic false names on these fixtures. Calibration never writes a library.
 
 The duration test generates three hours of low-bitrate blank video with a silent track,
 submits the bytes in 5,400 parts through the actual storage code, reloads the cursor, retries
@@ -49,14 +59,21 @@ directory below the fixture root.
 ```sh
 (cd server && MARGINALIA_COURSES="$RECORDING_FIXTURES/courses" MARGINALIA_WHISPER_THREADS=2 MARGINALIA_WHISPER_MODEL=small MARGINALIA_ALLOWED_ORIGINS=http://127.0.0.1:15178 uv run uvicorn marginalia.api:app --host 127.0.0.1 --port 18778)
 MARGINALIA_API=http://127.0.0.1:18778 pnpm --filter @marginalia/web dev --host 127.0.0.1 --port 15178 --strictPort
-NODE_PATH=/path/to/playwright/node_modules RECORDING_URL=http://127.0.0.1:15178 node scripts/recording-regression.cjs
+export NODE_PATH="$PWD/apps/site/node_modules" RECORDING_URL=http://127.0.0.1:15178
+node scripts/recording-interruptions.cjs
+node scripts/recording-regression.cjs
 ```
 
 Use an existing Playwright installation with Chromium, or specify its binary via
 `RECORDING_BROWSER`. Fake device flags supply a synthetic display and file-backed microphone.
-The test drops connectivity, closes the tab, restores from IndexedDB and finishes the first
-capture. It verifies timestamp playback, enrollment, recognition during a different script,
-a course move, video recording with captions, and the missing-shared-audio fallback.
+The interruptions test ends microphone, shared audio and display tracks separately.
+It decodes the remaining audio after the interruption and exercises 404, 409 and
+transient PUT failures in real IndexedDB, including export without a server record.
+The full test tries to finish and discard from another browser profile, drops
+connectivity, closes the tab, exports the remaining bytes, restores from IndexedDB
+and finishes the first capture. It verifies timestamp playback, enrollment,
+recognition during a different script, a course move, video recording with captions,
+deletion of the published video and the missing-shared-audio fallback.
 The script does not use real meetings or a note writer subscription.
 
 ## GPU verification

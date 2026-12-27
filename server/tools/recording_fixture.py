@@ -10,6 +10,7 @@ import onnxruntime as ort
 from piper_tts.voice import PiperConfig, PiperVoice
 
 root = Path(os.environ["RECORDING_FIXTURES"])
+ort.set_seed(73)
 options = ort.SessionOptions()
 options.intra_op_num_threads = 2
 voices = ["en_US-lessac-medium", "en_US-ryan-medium", "zh_CN-huayan-medium"]

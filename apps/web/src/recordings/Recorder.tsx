@@ -89,6 +89,15 @@ export function Recorder({
   const [elapsed, setElapsed] = useState(0);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
+  const [warning, setWarning] = useState("");
+  useEffect(() => {
+    if (!started || !warning) return;
+    const pageTitle = document.title;
+    document.title = warning;
+    return () => {
+      document.title = pageTitle;
+    };
+  }, [started, warning]);
   const active = useRef(false);
   const mounted = useRef(false);
   useBlocker(
@@ -128,11 +137,16 @@ export function Recorder({
     setBusy(true);
     setError("");
     setAllowSilent(false);
+    setWarning("");
     try {
-      const next = await prepare(screen, () => {
-        setSource(null);
-        setError("音訊或畫面分享已停止，請重新選擇。");
-      });
+      const next = await prepare(
+        screen,
+        () => {
+          setSource(null);
+          setError("音訊或畫面分享已停止，請重新選擇。");
+        },
+        setWarning,
+      );
       if (!mounted.current) next.close();
       else setSource(next);
     } catch (e) {
@@ -261,6 +275,11 @@ export function Recorder({
             />
             確認只錄畫面與麥克風，沒有共享聲音
           </label>
+        )}
+        {warning && (
+          <p role="alert" className="text-sm text-destructive">
+            {warning}
+          </p>
         )}
         {error && (
           <p role="alert" className="text-sm text-destructive">

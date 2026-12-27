@@ -5,6 +5,7 @@ from __future__ import annotations
 from itertools import pairwise
 
 import numpy as np
+from opencc import OpenCC
 
 from .. import config, transcribe
 from ..store import unlink_output, write_json
@@ -36,6 +37,8 @@ def decode(course, vid, pcm, turns, progress):
     transcript = course.video_output_path(vid, "transcript.json")
     progress(0, "載入 Whisper 模型")
     model = transcribe.load_model(config.WHISPER_MODEL)
+    prompt = transcribe.initial_prompt(course)
+    traditional = OpenCC("s2tw")
     segments = []
     languages = set()
     for index, (start, end) in enumerate(clips(turns, total)):
@@ -43,6 +46,7 @@ def decode(course, vid, pcm, turns, progress):
         lines, info = model.transcribe(
             audio,
             multilingual=True,
+            initial_prompt=prompt,
             vad_filter=True,
             beam_size=1,
             condition_on_previous_text=False,
@@ -52,19 +56,32 @@ def decode(course, vid, pcm, turns, progress):
         for s in lines:
             if not s.text.strip():
                 continue
+            text = traditional.convert(s.text)
+            # Convert the whole phrase before re-slicing it at Whisper boundaries:
+            # a single character can have several traditional forms.
+            words = []
+            cursor = 0
+            for w in s.words or ():
+                end_word = cursor + len(w.word)
+                word = (
+                    text[cursor:end_word]
+                    if len(text) == len(s.text) and s.text[cursor:end_word] == w.word
+                    else traditional.convert(w.word)
+                )
+                words.append(
+                    {
+                        "start": round(start + w.start, 3),
+                        "end": round(start + w.end, 3),
+                        "text": word,
+                    }
+                )
+                cursor = end_word
             segments.append(
                 {
                     "start": round(start + s.start, 3),
                     "end": round(start + s.end, 3),
-                    "text": s.text.strip(),
-                    "words": [
-                        {
-                            "start": round(start + w.start, 3),
-                            "end": round(start + w.end, 3),
-                            "text": w.word,
-                        }
-                        for w in s.words or ()
-                    ],
+                    "text": text.strip(),
+                    "words": words,
                 }
             )
         progress(end / total, f"轉錄中 {end / 60:.1f}/{total / 60:.1f} 分鐘")
