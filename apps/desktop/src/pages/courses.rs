@@ -1,0 +1,190 @@
+//! All courses (apps/web/src/pages/Courses.tsx).
+
+use gpui_kit::{
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Task, Window,
+    assets::IconName,
+    component::{
+        Icon,
+        input::{Input, InputState},
+    },
+    div,
+    prelude::*,
+    px,
+};
+use marginalia_client::Course;
+
+use super::prompt::{self, Wording};
+use crate::{
+    net,
+    session::client,
+    shell::{self, Route},
+    theme::tokens,
+    ui::{self, Empty, Look as _},
+};
+
+pub struct CoursesPage {
+    courses: Option<Result<Vec<Course>, String>>,
+    query: Entity<InputState>,
+    _loading: Option<Task<()>>,
+}
+
+impl CoursesPage {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜尋課程"));
+        cx.observe(&query, |_, _, cx| cx.notify()).detach();
+        let loading = client(cx).map(|client| {
+            net::load(window, cx, async move { client.courses().await }, |page: &mut Self, result, _, _| {
+                page.courses = Some(result.map_err(|error| error.to_string()));
+            })
+        });
+        Self { courses: None, query, _loading: loading }
+    }
+
+    fn create(window: &mut Window, cx: &mut gpui_kit::App) {
+        let wording = Wording {
+            title: "新增課程".into(),
+            description: "建立後把投影片和上課錄影拖進課程頁，就能開始產生筆記。".into(),
+            label: "課程名稱".into(),
+            placeholder: "例如：作業系統".into(),
+            action: "建立課程".into(),
+            cancel: "取消".into(),
+            failed: "建立課程失敗".into(),
+        };
+        prompt::open(
+            wording,
+            "",
+            |title, _, cx| client(cx).map(|client| net::send(async move { client.create_course(&title).await })),
+            |course, window, cx| shell::go(Route::Course(course.id), window, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn list(&self, courses: &[Course], cx: &mut Context<Self>) -> gpui_kit::Div {
+        let new = || {
+            ui::primary("create-first", "新增課程")
+                .icon(IconName::Plus)
+                .on_click(|_, window, cx| Self::create(window, cx))
+        };
+        if courses.is_empty() {
+            return Empty::new(IconName::Library, "還沒有課程")
+                .description("新增一門課，再把投影片和錄影放進去。")
+                .action(new())
+                .render(cx);
+        }
+        let query = self.query.read(cx).value().trim().to_lowercase();
+        let shown: Vec<_> = courses
+            .iter()
+            .filter(|course| {
+                format!("{} {}", course.title, course.subtitle.as_deref().unwrap_or_default())
+                    .to_lowercase()
+                    .contains(&query)
+            })
+            .collect();
+        if shown.is_empty() {
+            return Empty::new(IconName::Search, "找不到符合的課程").description("換個關鍵字試試。").render(cx);
+        }
+        div().grid().grid_cols(3).gap_3().children(shown.into_iter().map(|course| card(course, cx)))
+    }
+}
+
+fn card(course: &Course, cx: &gpui_kit::App) -> impl IntoElement + use<> {
+    let t = *tokens(cx);
+    let route = Route::Course(course.id.clone());
+    let count = |icon, text: String| div().flex().items_center().gap_1p5().child(ui::icon(icon)).child(text);
+    ui::pressable(
+        gpui_kit::SharedString::from(format!("course-{}", course.id)),
+        course.title.clone(),
+        cx,
+        move |_, window, cx| shell::go(route.clone(), window, cx),
+    )
+    .card(cx)
+    .flex()
+    .flex_col()
+    .p_5()
+    .hover(|style| style.border_color(t.foreground.opacity(0.35)))
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(36.))
+            .rounded(px(8.))
+            .bg(t.brand_soft)
+            .text_color(t.brand)
+            .child(Icon::new(IconName::BookOpen).size(px(18.))),
+    )
+    .child(div().mt_4().font_px(16.).strong().child(course.title.clone()))
+    .children(
+        course
+            .subtitle
+            .clone()
+            .filter(|text| !text.is_empty())
+            .map(|text| div().mt_1().font_px(13.).quiet(cx).child(text)),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_wrap()
+            .flex_1()
+            .items_end()
+            .gap_x_4()
+            .gap_y_1()
+            .pt_6()
+            .font_px(12.5)
+            .quiet(cx)
+            .child(count(IconName::Presentation, format!("{} 份投影片", course.deck_count)))
+            .child(count(IconName::Film, format!("{} 部錄影", course.video_count))),
+    )
+}
+
+impl Render for CoursesPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let many = matches!(&self.courses, Some(Ok(courses)) if courses.len() > 3);
+        let content = match &self.courses {
+            None => ui::loading("讀取課程", cx),
+            Some(Err(error)) => Empty::failed("無法讀取課程", error.clone()).render(cx).into_any_element(),
+            Some(Ok(courses)) => self.list(courses, cx).into_any_element(),
+        };
+        div().id("courses").flex_1().min_h_0().overflow_y_scroll().child(
+            div()
+                .w_full()
+                .max_w(px(1024.))
+                .mx_auto()
+                .px_6()
+                .py(px(48.))
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div().child(div().font_px(28.).strong().child("我的課程")).child(
+                                div()
+                                    .mt_1p5()
+                                    .font_px(14.)
+                                    .quiet(cx)
+                                    .child("投影片、上課錄影和逐頁筆記放在一起讀；每句筆記都能跳回老師講到的那一秒。"),
+                            ),
+                        )
+                        .child(
+                            ui::primary("create", "新增課程")
+                                .icon(IconName::Plus)
+                                .on_click(|_, window, cx| Self::create(window, cx)),
+                        ),
+                )
+                .when(many, |page| {
+                    page.child(
+                        div().mt_8().max_w(px(384.)).child(
+                            Input::new(&self.query)
+                                .prefix(ui::icon(IconName::Search))
+                                .cleanable(true)
+                                .aria_label("搜尋課程"),
+                        ),
+                    )
+                })
+                .child(div().mt_8().child(content)),
+        )
+    }
+}
