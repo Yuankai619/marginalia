@@ -311,26 +311,25 @@ mod tests {
         make(&["courses", "demo", "course.json"], r#"{"title": "合成課程"}"#);
         make(&["courses", "demo", "materials", "private.txt"], "stays here");
         let server = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server");
-        let export = |course: &str| Export {
+        let export = |course: &str, base: &Path| Export {
             runtime: Runtime::checkout(&server),
-            courses: dir.path().join("courses"),
+            courses: base.join("courses"),
             path: tools::search_path(),
             reader: dir.path().join("reader"),
             course: course.into(),
             base: "/x/".into(),
         };
-        let out = export("demo").run(dir.path()).unwrap();
+        let out = export("demo", dir.path()).run(dir.path()).unwrap();
         assert!(fs::read_to_string(out.join("data/courses.json")).unwrap().contains("合成課程"));
         assert!(!out.join("files").exists() && fs::read_to_string(out.join("index.html")).unwrap() == "/x/");
-        assert!(export("missing").run(dir.path()).is_err());
+        assert!(export("missing", dir.path()).run(dir.path()).is_err());
         assert!(!dir.path().join("missing-site").exists());
         #[cfg(unix)]
         {
-            let (real, link) = (dir.path().join("real"), dir.path().join("link"));
-            fs::create_dir(&real).unwrap();
-            std::os::unix::fs::symlink(&real, &link).unwrap();
-            export("demo").run(&link).unwrap();
-            assert!(real.join("demo-site/data/courses.json").is_file());
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+            export("demo", &link).run(&link).unwrap();
+            assert!(dir.path().join("demo-site-2/data/courses.json").is_file());
         }
     }
 
