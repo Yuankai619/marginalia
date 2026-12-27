@@ -9,7 +9,7 @@ unset "${!MARGINALIA_@}" "${!COMPOSE_@}" # settings come from .env, not from the
 usage() {
   cat <<'TEXT'
 Usage: ./marginalia.sh <command>
-  setup <image>    First install: settings, password, GPU libraries, speech model, start
+  setup <image>    First install: settings, password, GPU libraries, models, start
   update <image>   Switch to another image; returns to the current one if it does not become healthy
   rollback         Switch back to the previous image
   start | stop | restart | status | logs
@@ -117,10 +117,30 @@ one_off() { # run a tool from the image with nothing but the given mounts
     --security-opt no-new-privileges:true --cpus 4 --memory 4g "$@"
 }
 
-fetch_model() { # the exact files this image expects; quick when they are already here
+fetch_gpu_libraries() { # again only when the list changed; the running container keeps the old directory until it restarts
+  [[ "$(setting MARGINALIA_GPU)" == 1 ]] || return 0
+  ! cmp --silent gpu-requirements.txt gpu/installed.txt || return 0
+  local keep free
+  keep="$(setting MARGINALIA_MIN_FREE_GB)"
+  free="$(df --output=avail --block-size=1G . | tail -n 1)"
+  [[ $((free - 6)) -ge "${keep:-20}" ]] || die "The CUDA libraries need 6 GB for a moment, more than MARGINALIA_MIN_FREE_GB allows."
+  echo "Downloading CUDA libraries (about 1.7 GB, 3 GB unpacked)"
+  rm -rf gpu.next gpu.old
+  mkdir gpu.next
+  # Through tmp/: the default would fill the container layer on the system disk.
+  one_off --volume "$PWD/gpu.next:/gpu" --volume "$PWD/tmp:/data/tmp" \
+    --volume "$PWD/gpu-requirements.txt:/requirements.txt:ro" --entrypoint /usr/local/bin/python "$candidate" \
+    -m pip install --no-cache-dir --no-deps --require-hashes --only-binary :all: --target /gpu --requirement /requirements.txt
+  cp gpu-requirements.txt gpu.next/installed.txt
+  mv gpu gpu.old
+  mv gpu.next gpu
+  rm -rf gpu.old
+}
+
+fetch_models() { # the exact files this image expects; quick when they are already here
   [[ "$(setting MARGINALIA_FETCH_MODEL)" != 0 ]] || return 0
-  echo "Checking the speech model (about 1.6 GB on first use)"
-  one_off --volume "$PWD/models:/data/models" "$candidate" python /app/fetch_model.py
+  echo "Checking the speech and speaker models (about 1.7 GB on first use)"
+  one_off --volume "$PWD/models:/data/models" "$candidate" python /app/fetch_models.py
 }
 
 free_port() {
@@ -148,14 +168,8 @@ setup() {
       put MARGINALIA_GPU 0
     fi
   fi
-  if [[ "$(setting MARGINALIA_GPU)" == 1 && ! -d gpu/nvidia/cublas/lib ]]; then
-    echo "Downloading CUDA libraries (about 0.4 GB, 0.6 GB unpacked)"
-    # Through tmp/: the default would fill the container layer on the system disk.
-    one_off --volume "$PWD/gpu:/gpu" --volume "$PWD/tmp:/data/tmp" \
-      --volume "$PWD/gpu-requirements.txt:/requirements.txt:ro" --entrypoint /usr/local/bin/python "$candidate" \
-      -m pip install --no-cache-dir --no-deps --require-hashes --only-binary :all: --target /gpu --requirement /requirements.txt
-  fi
-  fetch_model
+  fetch_gpu_libraries
+  fetch_models
   up || die "The container did not become healthy. See: ./marginalia.sh logs"
   echo "Running on http://127.0.0.1:$(setting MARGINALIA_PORT)"
   echo "Login password file: $PWD/auth/password"
@@ -181,6 +195,7 @@ switch() { # .env names the new image only once it is healthy; .pending marks ev
 
 recover() { # finish what an interrupted command left behind
   rm -rf -- backups/.partial-*
+  [[ -d gpu || ! -d gpu.old ]] || mv gpu.old gpu
   [[ -z "$container" || "$(state .State.Status)" != paused ]] || docker unpause "$container" >/dev/null
   if [[ -f .pending && "$1" != stop ]]; then
     echo "An update was interrupted; returning to $(setting MARGINALIA_IMAGE)" >&2
@@ -265,7 +280,7 @@ case "$command" in
 esac
 case "$command" in
   setup) setup "$2" ;;
-  update) adopt "$2"; fetch_model; backup; switch "$candidate"; remove_old_images ;;
+  update) adopt "$2"; fetch_gpu_libraries; fetch_models; backup; switch "$candidate"; remove_old_images ;;
   rollback) [[ -n "$(setting MARGINALIA_PREVIOUS)" ]] || die "There is no previous image."; switch "$(setting MARGINALIA_PREVIOUS)" ;;
   start) up ;;
   stop) compose stop ;;

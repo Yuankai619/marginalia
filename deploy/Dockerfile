@@ -31,7 +31,7 @@ RUN ln -s /app/server/.venv/lib/python3.12/site-packages/claude_agent_sdk/_bundl
 # Our own code comes last, so keeping the previous version for a rollback costs a few MB, not a second image.
 COPY --from=web /src/apps/web/dist /app/web
 COPY --from=web /src/apps/web/dist-static /app/web-static
-COPY deploy/healthcheck.py deploy/fetch_model.py /app/
+COPY deploy/healthcheck.py deploy/fetch_models.py /app/
 COPY server/marginalia /app/server/marginalia
 ENV PATH=/app/server/.venv/bin:$PATH \
     PYTHONPATH=/app/server \

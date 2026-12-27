@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install an image the way a server does (CPU only, no speech model, throwaway data) and check the login, crash
+# Install an image the way a server does (CPU only, no models, throwaway data) and check the login, crash
 # recovery, a password change, an update, a rollback and a failed update. Removes only what it made.
 # Usage: deploy/smoke.sh <image>
 set -euo pipefail
@@ -49,6 +49,16 @@ sign_in 303 auth/password
 expect 200 --cookie cookies "$base/"
 expect 200 --cookie cookies --header "Origin: $base" --header 'Content-Type: application/json' --data '{"title":"smoke"}' "$base/api/courses"
 [[ "$(stat -c %a auth/password auth/sessions.json | sort -u)" == 600 ]]
+recording="$(curl --silent --cookie cookies --header "Origin: $base" --header "X-Recording-Writer: $(printf 'd%.0s' {1..32})" \
+  --json '{"kind":"audio","format":"webm"}' "$base/api/recordings" | sed 's/.*"id":"\([0-9a-f]*\)".*/\1/')"
+part() { # expected-status index curl-arguments...
+  expect "$1" --request PUT --header "Origin: $base" --header "X-Recording-Writer: $(printf 'd%.0s' {1..32})" \
+    --header 'Content-Type: application/octet-stream' --data-binary part "${@:3}" "$base/api/recordings/$recording/chunks/$2"
+}
+part 200 0 --cookie cookies
+part 401 1
+expect 401 "$base/api/recordings"
+expect 401 "$base/api/voiceprints"
 docker exec "$(container)" python -c '
 import pathlib, tempfile
 from marginalia import reader
@@ -70,10 +80,14 @@ expect 200 --cookie cookies "$base/api/courses/smoke"
 [[ "$(docker inspect --format '{{.RestartCount}}' "$(container)")" == 1 ]]
 
 cp auth/password old-password
+cp cookies cookies.old
 ./marginalia.sh new-password
 expect 401 --cookie cookies "$base/api/courses/smoke"
 sign_in 401 old-password
+part 401 1 --cookie cookies.old
 sign_in 303 auth/password
+part 200 1 --cookie cookies # the same part goes through after signing in again
+expect 409 --cookie cookies --request PUT --header "Origin: $base" --data-binary part "$base/api/recordings/$recording/chunks/2"
 
 first="${image##*:}"
 ./marginalia.sh update "marginalia:$project-next"
@@ -85,4 +99,5 @@ if ./marginalia.sh update "marginalia:$project-broken"; then echo "A broken imag
 running "$first"
 expect 200 --cookie cookies "$base/api/courses/smoke"
 [[ "$(find backups -mindepth 1 -maxdepth 1 | wc -l)" == 2 ]]
+[[ "$(find backups/*/media/courses/.recordings -name 1 -perm 600 | wc -l)" == 2 ]]
 echo "Smoke test passed"

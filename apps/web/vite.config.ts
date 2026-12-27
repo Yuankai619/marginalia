@@ -40,6 +40,8 @@ export default defineConfig({
   preview: { proxy: {} },
   server: {
     port: 5173,
+    // Retain Vite's default deny list and keep private capture data out of /@fs.
+    fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/.recordings/**"] },
     headers: { "Content-Security-Policy": DEV_CSP },
     proxy: {
       "/api": { target: api, changeOrigin: true },

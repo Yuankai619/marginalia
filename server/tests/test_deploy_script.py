@@ -142,9 +142,8 @@ def test_setup_gives_each_directory_its_own_project(tmp_path):
     names = []
     for name in ("one", "two"):
         install = Install(tmp_path, name)
-        (install.dir / ".env").unlink()
+        (install.dir / ".env").write_text("MARGINALIA_GPU=0\n")
         (install.dir / "images").unlink()
-        (install.dir / "gpu-requirements.txt").touch()
         result = install.run("setup", "marginalia:a")
         assert result.returncode == 0, result.stderr
         names.append(install.env("COMPOSE_PROJECT_NAME"))
@@ -283,3 +282,17 @@ def test_failed_backup_stops_the_update_and_leaves_nothing_behind(install):
     assert install.running() == "a"
     assert list((install.dir / "backups").iterdir()) == [unrelated]
     assert install.state()["containers"][0]["status"] == "running"
+
+
+def test_gpu_libraries_are_fetched_again_only_when_the_list_changes(install):
+    install.write_env(
+        COMPOSE_PROJECT_NAME=PROJECT, MARGINALIA_IMAGE=f"{PROJECT}:a", MARGINALIA_GPU=1, MARGINALIA_MIN_FREE_GB=0
+    )
+    (install.dir / "gpu-requirements.txt").write_text("cublas==1\n")
+    (install.dir / "gpu" / "old-library").touch()
+    assert install.run("update", "marginalia:b").returncode == 0
+    assert (install.dir / "gpu" / "installed.txt").read_text() == "cublas==1\n"
+    assert not (install.dir / "gpu" / "old-library").exists()
+    downloads = (install.docker / "log").read_text().count("-m pip install")
+    assert install.run("update", "marginalia:z").returncode == 0
+    assert downloads == (install.docker / "log").read_text().count("-m pip install") == 1

@@ -4,7 +4,7 @@ One container runs the web app, the backend and speech recognition for a single 
 
 The login protects against other accounts, not against people who control Docker. Everyone in the `docker` group can act as root: read this directory, the recordings and the Claude login, or enter the container. Check who is in it with `getent group docker` before you install. If you do not trust all of them, use a separate machine or your own rootless Docker daemon.
 
-Requirements on the server: x86-64 Linux, Docker with Compose v2, membership of the `docker` group, about 3 GB on the Docker disk and 3 GB in the install directory. An NVIDIA GPU with a CUDA 12 driver is optional. The NVIDIA container runtime is not needed.
+Requirements on the server: x86-64 Linux, Docker with Compose v2, membership of the `docker` group, about 3 GB on the Docker disk and 6 GB in the install directory (2 GB without a GPU). An NVIDIA GPU with a CUDA 12 driver is optional. The NVIDIA container runtime is not needed.
 
 ## Install
 
@@ -26,7 +26,7 @@ cd ~/marginalia
 ./marginalia.sh setup marginalia.tar
 ```
 
-`setup` picks a free port, writes a random password to `auth/password` (mode 600, never printed), downloads the CUDA library and the speech model into this directory, checks both against known hashes, and starts the container. The server itself never downloads a model.
+`setup` picks a free port, writes a random password to `auth/password` (mode 600, never printed), downloads the CUDA libraries, the speech model and the speaker models into this directory, checks them against known hashes, and starts the container. The server itself never downloads a model.
 
 Each installation gets its own random name, `marginalia-<8 characters>`, stored in `.env`. Its container, network and image tags start with that name, and the script manages nothing else. A second installation only needs another empty directory; a copied directory is refused as long as the original is installed.
 
@@ -67,13 +67,13 @@ Open the printed address, approve, and paste the code back. The login is stored 
 | `MARGINALIA_MIN_FREE_GB` | 20 | Uploads and recordings that would leave less free space are refused |
 | `MARGINALIA_TZ` | Asia/Taipei | Time zone |
 
-The speech model is loaded for each transcription and its GPU memory is returned as soon as that ends. One GPU job runs at a time. If the card is full, the job waits and retries for about two minutes, then uses the CPU.
+The speech and speaker models are loaded for each job and their GPU memory is returned as soon as that ends. One GPU job runs at a time. If the card is full, the job waits and retries for about two minutes, then uses the CPU.
 
 On a full disk you can still sign in, edit notes, delete files and answer questions: JSON requests up to 1 MB are always accepted. Jobs that have already started are not stopped.
 
 ## Update and roll back
 
-Build and copy the new image as in Install, and copy the files from `deploy/` again. While the old `marginalia.tar` is still on the server, `rsync` sends only what changed. Then:
+Build and copy the new image as in Install, and copy the files from `deploy/` again. If the list of CUDA libraries changed, `update` downloads them again and needs 6 GB for a moment. While the old `marginalia.tar` is still on the server, `rsync` sends only what changed. Then:
 
 ```sh
 ./marginalia.sh update marginalia.tar

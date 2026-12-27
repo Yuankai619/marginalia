@@ -4,7 +4,10 @@ services:
   app:
     environment:
       MARGINALIA_GPU: "1"
-      LD_LIBRARY_PATH: /opt/nvidia/driver:/opt/nvidia/lib/nvidia/cublas/lib
+      LD_LIBRARY_PATH: "/opt/nvidia/driver:\
+        /opt/nvidia/lib/nvidia/cublas/lib:/opt/nvidia/lib/nvidia/cuda_runtime/lib:/opt/nvidia/lib/nvidia/cudnn/lib:\
+        /opt/nvidia/lib/nvidia/cufft/lib:/opt/nvidia/lib/nvidia/curand/lib"
+      PYTHONPATH: /opt/nvidia/lib:/app/server # the ONNX Runtime with CUDA comes before the one in the image
     devices:
       - /dev/nvidia0
       - /dev/nvidiactl

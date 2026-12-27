@@ -7,6 +7,8 @@ titles go into the initial prompt to bias the decoder toward the right terms.
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import time
 from collections.abc import Callable, Iterator
 
@@ -26,15 +28,40 @@ def _vocabulary(course: Course, limit: int = 600) -> str:
     return text[:limit]
 
 
-def _decode(device: str, wav: str, model_name: str, threads: int, prompt: str) -> Iterator[tuple]:
-    """Yield ("info", language, duration), then ("segment", start, end, text) as Whisper produces them."""
+def initial_prompt(course: Course) -> str:
+    return f"{course.info()['title']} lecture. 課程以英文為主，穿插中文。{_vocabulary(course)}"
+
+
+def _device() -> str:
+    # A visible driver alone makes CTranslate2 select CUDA. Some containers
+    # lack its runtime libraries and fail only on the first encoder call.
+    if sys.platform == "linux":
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count():
+            try:
+                ctypes.CDLL("libcublas.so.12")
+                ctypes.CDLL("libcudnn.so.9")
+            except OSError:
+                return "cpu"
+    return "auto"
+
+
+def load_model(name: str, device: str = "auto"):
+    """`device` is "cuda" or "cpu" inside gpu.run, which handles a card that does not work."""
     from faster_whisper import WhisperModel
 
-    compute_type = "int8_float16" if device == "cuda" else "int8"
-    # A pinned revision was downloaded and verified beforehand (deploy/fetch_model.py); never swap it at run time.
+    # A pinned revision was downloaded and verified beforehand (deploy/fetch_models.py); never swap it at run time.
     pinned = {"revision": config.WHISPER_REVISION, "local_files_only": True} if config.WHISPER_REVISION else {}
-    model = WhisperModel(model_name, device=device, compute_type=compute_type, cpu_threads=threads, **pinned)
-    segments, info = model.transcribe(
+    return WhisperModel(
+        name, device=_device() if device == "auto" else device, cpu_threads=config.WHISPER_THREADS,
+        compute_type="int8_float16" if device == "cuda" else "int8", **pinned,
+    )  # fmt: skip
+
+
+def _decode(device: str, wav: str, model_name: str, prompt: str) -> Iterator[tuple]:
+    """Yield ("info", language, duration), then ("segment", start, end, text) as Whisper produces them."""
+    segments, info = load_model(model_name, device).transcribe(
         wav,
         multilingual=True,
         vad_filter=True,
@@ -64,8 +91,7 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
         write_json(wav_meta, fingerprint)
 
     model_name = model_name or config.WHISPER_MODEL
-    prompt = f"{course.info()['title']} lecture. 課程以英文為主，穿插中文。{_vocabulary(course)}"
-    args = (str(wav), model_name, config.WHISPER_THREADS, prompt)
+    args = (str(wav), model_name, initial_prompt(course))
     language, total = None, v.get("duration") or 1
     segs = []
     started = time.time()

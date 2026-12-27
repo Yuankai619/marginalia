@@ -143,10 +143,11 @@ def render_deck(course: Course, deck_id: str, progress=lambda f, m: None) -> lis
         slides.append({"index": i, "title": title, "text": text, "speakerNotes": m.get("speakerNotes", "")})
     write_json(course.deck_path(deck_id, "slides.json"), slides)
 
-    man = course.manifest()
-    for d in man["decks"]:
-        if d["id"] == deck_id:
-            d.update(slideCount=n, width=w, height=h, rendered=True)
-    course.save_manifest(man)
+    with course.manifest_lock:
+        man = course.manifest()
+        for d in man["decks"]:
+            if d["id"] == deck_id:
+                d.update(slideCount=n, width=w, height=h, rendered=True)
+        course.save_manifest(man)
     progress(1.0, f"完成：{n} 張")
     return slides

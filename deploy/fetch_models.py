@@ -1,4 +1,4 @@
-"""Download the pinned speech model and check every file against its known SHA-256.
+"""Download the pinned speech and speaker models and check every file against its known SHA-256.
 
 Runs in a one-off container during setup and before an update; the server itself never downloads a model. When the
 files are already there this needs no network, only the time to read them.
@@ -11,6 +11,7 @@ from faster_whisper import utils
 from huggingface_hub import snapshot_download
 
 from marginalia import config
+from marginalia.recordings import models
 
 # Of config.WHISPER_REVISION (set in the Dockerfile). Change both together.
 FILES = {
@@ -45,4 +46,6 @@ for name, expected in FILES.items():
         path.resolve().unlink()  # so that the next attempt downloads it again
         path.unlink(missing_ok=True)
         raise SystemExit(f"{name} is not the expected file and was removed; run the command again")
-print(f"Speech model verified: {config.WHISPER_MODEL} at {config.WHISPER_REVISION[:12]}")
+for name in models._MODELS:
+    models.weights(name)  # downloads a missing or damaged file, and refuses a wrong one
+print(f"Models verified: speaker recognition; {config.WHISPER_MODEL} at {config.WHISPER_REVISION[:12]}")

@@ -18,7 +18,7 @@ from .store import Course, list_courses, read_json, write_json
 
 Job = dict[str, Any]
 Listener = Callable[[Job], Awaitable[None] | None]
-CPU_KINDS = {"render", "align", "transcribe", "pipeline"}
+CPU_KINDS = {"recording", "render", "align", "transcribe", "pipeline"}
 
 
 class JobError(RuntimeError):
@@ -102,7 +102,7 @@ class JobRunner:
             "generate",
             "review",
             "exam",
-        }:
+        } and not (kind == "recording" and "recording" in params):
             raise ValueError("不支援的工作種類")
         job: Job = {
             "id": uuid.uuid4().hex,
@@ -219,6 +219,10 @@ class JobRunner:
 
         if kind == "scan":
             await asyncio.to_thread(ingest.scan, course)
+        elif kind == "recording":
+            from .recordings.analyze import process
+
+            await asyncio.to_thread(process, course, params["recording"], checked)
         elif kind == "exam":
             from .exam import run
             from .exam.context import Engine

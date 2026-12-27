@@ -27,7 +27,7 @@ log = logging.getLogger("uvicorn.error")
 RETRIES = 4  # attempts on the GPU before giving up on it
 RETRY_SECONDS = 30.0
 POLL_SECONDS = 0.5  # how often waiting work looks for a cancelled job
-MEMORY_ERRORS = ("out of memory", "cublas_status_alloc_failed", "memory allocation")
+MEMORY_ERRORS = ("out of memory", "cublas_status_alloc_failed", "memory allocation", "failed to allocate memory")
 
 
 class WorkFailed(RuntimeError):
