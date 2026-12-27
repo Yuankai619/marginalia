@@ -716,7 +716,11 @@ def test_channel_compensation_preserves_a_strong_direct_match(root):
     store.private().mkdir(parents=True)
     library.enroll("A", np.array([1.0, 0.0]), channel=np.array([0.0, 1.0]))
     speaker = {"id": "s1"}
-    library.recognize([speaker], {"s1": np.array([0.81, np.sqrt(1 - 0.81**2)])})
+    library.recognize(
+        [speaker],
+        {"s1": np.array([0.86, np.sqrt(1 - 0.86**2)])},
+        {"s1": np.array([0.0, 1.0])},
+    )
     assert speaker["match"] == "automatic"
 
 
@@ -821,3 +825,46 @@ def test_disappearing_recording_is_not_counted_as_damaged(root, monkeypatch):
         res = c.get("/api/recordings")
         assert res.json() == []
         assert res.headers["X-Damaged-Recordings"] == "0"
+
+
+@pytest.mark.parametrize("simulated", [False, True])
+@pytest.mark.parametrize("score", [0.793, 0.80, 0.83721, 0.849, 0.85])
+def test_near_threshold_voice_needs_confirmation(root, simulated, score):
+    store.private().mkdir(parents=True)
+    axis = np.array([1.0, 0.0])
+    pid = library.enroll(
+        "A", -axis if simulated else axis, channel=axis if simulated else -axis
+    )
+    speaker = {"id": "s1"}
+    probe = np.array([score, np.sqrt(1 - score**2)])
+    library.recognize([speaker], {"s1": probe}, {"s1": np.array([0.0, -1.0])})
+    if score < 0.85:
+        assert speaker == {"id": "s1", "match": "uncertain", "suggestion": pid}
+    else:
+        assert speaker["match"] == "automatic" and speaker["voiceprint"] == pid
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("score", [0.88076, 0.899, 0.90])
+def test_similar_or_missing_channel_variants_need_more_evidence(root, score, legacy):
+    store.private().mkdir(parents=True)
+    axis = np.array([1.0, 0.0])
+    probe = np.array([score, np.sqrt(1 - score**2)])
+    pid = library.enroll("A", axis, channel=None if legacy else axis)
+    speaker = {"id": "s1"}
+    library.recognize([speaker], {"s1": probe}, {"s1": probe})
+    if score < 0.90:
+        assert speaker == {"id": "s1", "match": "uncertain", "suggestion": pid}
+    else:
+        assert speaker["match"] == "automatic" and speaker["voiceprint"] == pid
+
+
+def test_partially_upgraded_library_keeps_stricter_cutoff(root):
+    store.private().mkdir(parents=True)
+    axis = np.array([1.0, 0.0])
+    pid = library.enroll("A", axis)
+    library.enroll("A", axis, channel=-axis, add_to=pid)
+    speaker = {"id": "s1"}
+    probe = np.array([0.88, np.sqrt(1 - 0.88**2)])
+    library.recognize([speaker], {"s1": probe}, {"s1": np.array([0.0, -1.0])})
+    assert speaker == {"id": "s1", "match": "uncertain", "suggestion": pid}
