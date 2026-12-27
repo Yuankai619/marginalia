@@ -26,6 +26,7 @@ from .course_access import check_course, confined
 from .exam import routes as exam_routes
 from .jobs import JobRunner, runner
 from .llm.accounts import accounts
+from .recordings import routes as recording_routes
 from .store import (
     Course,
     exclusive_output,
@@ -256,6 +257,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
 
     app.state.jobs = job_runner
     app.include_router(exam_routes.router(_course))
+    app.include_router(recording_routes.router(job_runner))
 
     @app.get("/api/health")
     async def health():
@@ -504,7 +506,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
             headers["Content-Security-Policy"] = SVG_CSP
         return (
             _range_response(file, request)
-            if file.suffix.lower() in {".mp4", ".mkv", ".mov", ".webm", ".m4v"}
+            if file.suffix.lower() in {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".m4a"}
             else FileResponse(
                 file,
                 headers={

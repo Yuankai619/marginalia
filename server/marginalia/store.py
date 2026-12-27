@@ -165,7 +165,10 @@ class Course:
 
     @property
     def dir(self) -> Path:
-        return confined_path(config.COURSES_DIR, self._dir)
+        path = confined_path(config.COURSES_DIR, self._dir)
+        if path.is_relative_to(config.COURSES_DIR.resolve() / ".recordings"):
+            raise ValueError("Private recording data is not a course")
+        return path
 
     def path(self, *parts: str) -> Path:
         root = self.dir

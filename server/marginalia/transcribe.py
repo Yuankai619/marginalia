@@ -7,6 +7,8 @@ titles go into the initial prompt to bias the decoder toward the right terms.
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import time
 from collections.abc import Callable
 
@@ -26,6 +28,27 @@ def _vocabulary(course: Course, limit: int = 600) -> str:
     return text[:limit]
 
 
+def _device() -> str:
+    # A visible driver alone makes CTranslate2 select CUDA. Some containers
+    # lack its runtime libraries and fail only on the first encoder call.
+    if sys.platform == "linux":
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count():
+            try:
+                ctypes.CDLL("libcublas.so.12")
+                ctypes.CDLL("libcudnn.so.9")
+            except OSError:
+                return "cpu"
+    return "auto"
+
+
+def load_model(name: str):
+    from faster_whisper import WhisperModel
+
+    return WhisperModel(name, device=_device(), compute_type="int8", cpu_threads=config.WHISPER_THREADS)
+
+
 def transcribe_video(course: Course, video_id: str, progress: Progress | None = None, model_name: str | None = None) -> dict:
     progress = progress or (lambda f, m: None)
     v = course.video(video_id)
@@ -41,11 +64,9 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
         media.extract_audio(course.source_path(v["source"]), wav, root=course.gen)
         write_json(wav_meta, fingerprint)
 
-    from faster_whisper import WhisperModel
-
     model_name = model_name or config.WHISPER_MODEL
     progress(0.01, f"載入 Whisper 模型 {model_name}")
-    model = WhisperModel(model_name, device="auto", compute_type="int8", cpu_threads=config.WHISPER_THREADS)
+    model = load_model(model_name)
     prompt = f"{course.info()['title']} lecture. 課程以英文為主，穿插中文。{_vocabulary(course)}"
     segments_iter, info = model.transcribe(
         str(wav),
