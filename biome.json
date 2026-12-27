@@ -14,5 +14,14 @@
     }
   },
   "formatter": { "enabled": true, "indentStyle": "space" },
-  "files": { "includes": ["apps/web/src/**/*.ts", "apps/web/src/**/*.tsx"] }
+  "files": {
+    "includes": [
+      "apps/web/src/**/*.ts",
+      "apps/web/src/**/*.tsx",
+      "apps/site/*.mjs",
+      "apps/site/package.json",
+      "apps/site/assets/*.js",
+      "apps/site/assets/*.css"
+    ]
+  }
 }
