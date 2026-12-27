@@ -1,0 +1,181 @@
+# Builds the desktop app for Linux, macOS and Windows (docs/desktop.md, Releases).
+#
+# - By hand (workflow_dispatch): builds and keeps the files as artifacts. Nothing is released.
+# - On a tag vX.Y.Z, which must equal the version in Cargo.toml: also signs the update manifest and makes a *draft*
+#   release. Installed apps see it once a person publishes the draft as the latest release.
+name: Desktop release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          UPDATE_KEY: ${{ vars.MARGINALIA_UPDATE_KEY }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+            [ -n "$UPDATE_KEY" ] || { echo "::error::the variable MARGINALIA_UPDATE_KEY is not set"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  reader:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: node apps/desktop/scripts/build-reader.mjs
+      - uses: actions/upload-artifact@v5
+        with:
+          name: reader
+          path: apps/web/dist-reader
+          if-no-files-found: error
+
+  build:
+    needs: [version, reader]
+    strategy:
+      matrix:
+        # The oldest Linux still offered, so that the app also runs on older distributions. No Intel Macs: the speech
+        # recognition's onnxruntime has no build for them.
+        os: [ubuntu-22.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MARGINALIA_UPDATE_KEY: ${{ vars.MARGINALIA_UPDATE_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
+            libasound2-dev libzstd-dev
+      - run: rustup toolchain install
+        shell: bash
+      - uses: actions/download-artifact@v5
+        with:
+          name: reader
+          path: apps/web/dist-reader
+      - run: cargo build --release --locked -p marginalia-desktop -p marginalia-update
+      - name: Load the macOS certificate
+        if: runner.os == 'macOS'
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          [ -n "$CERTIFICATE" ] || { echo "::warning::no certificate: the app is signed ad hoc"; exit 0; }
+          keychain="$RUNNER_TEMP/sign.keychain-db"
+          keychain_password=$(uuidgen)
+          echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 5400 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          echo "MACOS_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+      - name: Load the Windows certificate
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+        run: |
+          [ -n "$CERTIFICATE" ] || { echo "::warning::no certificate: the programs are not signed"; exit 0; }
+          echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.pfx"
+          echo "WINDOWS_CERTIFICATE_FILE=$RUNNER_TEMP\\certificate.pfx" >> "$GITHUB_ENV"
+      - name: Pack
+        env:
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: uv run --no-project --python 3.12 apps/desktop/release/package.py --out dist
+      - name: Notarize
+        if: runner.os == 'macOS' && env.MACOS_SIGN_IDENTITY != ''
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          name=marginalia-desktop-macos-aarch64
+          xcrun notarytool submit "dist/$name.zip" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --wait
+          # Staple the ticket to the app, then pack both files again.
+          ditto -x -k "dist/$name.zip" stapled
+          xcrun stapler staple stapled/Marginalia.app
+          rm "dist/$name.zip" "dist/$name.tar.gz"
+          ditto -c -k --keepParent stapled/Marginalia.app "dist/$name.zip"
+          COPYFILE_DISABLE=1 tar -C stapled -czf "dist/$name.tar.gz" Marginalia.app
+      - uses: actions/upload-artifact@v5
+        with:
+          name: desktop-${{ runner.os }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+      - name: Sign the update manifest
+        env:
+          SECRET_KEY: ${{ secrets.MARGINALIA_UPDATE_SECRET_KEY }}
+          PUBLIC_KEY: ${{ vars.MARGINALIA_UPDATE_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sudo apt-get update && sudo apt-get install --yes minisign
+          python3 apps/desktop/release/manifest.py "$VERSION" dist
+          umask 077
+          printf '%s\n' "$SECRET_KEY" > "$RUNNER_TEMP/update.key"
+          minisign -S -s "$RUNNER_TEMP/update.key" -m dist/marginalia-update.json
+          rm "$RUNNER_TEMP/update.key"
+          # The app only takes what this key verifies: a wrong pair must stop here.
+          minisign -V -P "$PUBLIC_KEY" -m dist/marginalia-update.json
+          (cd dist && sha256sum ./*.tar.gz ./*.zip > SHA256SUMS.txt)
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: gh release create "v$VERSION" --verify-tag --draft --generate-notes --title "Marginalia $VERSION" dist/*

@@ -1,0 +1,9 @@
+Marginalia includes software by others.
+
+- Python and its standard library: backend/python (PSF licence, backend/python/lib/python3.12/LICENSE.txt), built by
+  https://github.com/astral-sh/python-build-standalone
+- Python packages: backend/packages. Each one's licence is in its *.dist-info folder. The av package contains FFmpeg
+  libraries, some of them under the GPL; their source is linked from https://github.com/PyAV-Org/pyav-ffmpeg
+- The web reader used for exports: reader (React, KaTeX, Mermaid, Lucide and others, MIT, ISC or Apache-2.0; the Geist
+  font, SIL OFL 1.1)
+- The Rust crates below.
