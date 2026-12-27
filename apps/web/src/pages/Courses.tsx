@@ -2,6 +2,7 @@ import {
   BookOpen,
   Film,
   Library,
+  Mic,
   Plus,
   Presentation,
   Search,
@@ -111,9 +112,16 @@ export function Courses() {
             </p>
           </div>
           {data.editable && (
-            <Button onClick={() => setCreating(true)}>
-              <Plus /> 新增課程
-            </Button>
+            <div className="flex gap-2">
+              {data.mode === "local" && (
+                <Button variant="outline" render={<Link to="/record" />}>
+                  <Mic /> 錄製
+                </Button>
+              )}
+              <Button onClick={() => setCreating(true)}>
+                <Plus /> 新增課程
+              </Button>
+            </div>
           )}
         </div>
         {courses && courses.length > 3 && (

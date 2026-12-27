@@ -1,0 +1,265 @@
+import { Pencil } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { data } from "@/lib/data";
+import type { Course } from "@/lib/types";
+import { errorMessage } from "@/lib/utils";
+import {
+  type Recording,
+  type Result,
+  request,
+  type Speaker,
+  sessionPath,
+  type Voiceprint,
+} from "./api";
+import { field } from "./Recorder";
+
+export function EditRecording({
+  recording,
+  reload,
+}: {
+  recording: Recording;
+  reload: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [title, setTitle] = useState(recording.title);
+  const [course, setCourse] = useState(recording.course);
+  const [courses, setCourses] = useState<Course[]>([]);
+  const original = courses.find((c) => c.id === recording.course)?.title ?? "";
+  const [courseName, setCourseName] = useState(original);
+  const moving = course !== recording.course;
+  async function edit() {
+    setBusy(true);
+    try {
+      const list = await data.courses();
+      setCourses(list);
+      setTitle(recording.title);
+      setCourse(recording.course);
+      setCourseName(list.find((c) => c.id === recording.course)?.title ?? "");
+      setOpen(true);
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await request(sessionPath(recording.id), "PATCH", {
+        title: title.trim(),
+        course,
+      });
+      if (!moving && courseName.trim() !== original)
+        await request(`/courses/${encodeURIComponent(course)}`, "PUT", {
+          title: courseName.trim(),
+        });
+      setOpen(false);
+      reload();
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <Button size="sm" variant="outline" disabled={busy} onClick={edit}>
+        <Pencil />
+        改名或移動
+      </Button>
+      <DialogContent>
+        <DialogTitle>編輯錄製</DialogTitle>
+        <form onSubmit={save} className="grid gap-4 text-sm">
+          <label className="grid gap-1.5">
+            錄製名稱
+            <input
+              maxLength={120}
+              className={field}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </label>
+          <label className="grid gap-1.5">
+            所屬課程
+            <select
+              className={field}
+              value={course}
+              onChange={(e) => setCourse(e.target.value)}
+            >
+              {recording.originalCourse &&
+                !courses.some(
+                  (c) => c.id === recording.originalCourse?.course,
+                ) && (
+                  <option value={recording.originalCourse.course}>
+                    {recording.originalCourse.title}（重建原課程）
+                  </option>
+                )}
+              {courses.map((c) => (
+                <option value={c.id} key={c.id}>
+                  {c.title}
+                </option>
+              ))}
+            </select>
+          </label>
+          {!moving && (
+            <label className="grid gap-1.5">
+              課程名稱
+              <input
+                maxLength={120}
+                className={field}
+                value={courseName}
+                onChange={(e) => setCourseName(e.target.value)}
+              />
+            </label>
+          )}
+          <Button
+            disabled={busy || !title.trim() || (!moving && !courseName.trim())}
+            type="submit"
+          >
+            {moving ? "移動並儲存" : "儲存"}
+          </Button>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function EditSpeaker({
+  recording,
+  speaker,
+  update,
+}: {
+  recording: string;
+  speaker: Speaker;
+  update: (result: Result) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState(speaker.name);
+  const [role, setRole] = useState(speaker.role);
+  const [enroll, setEnroll] = useState(false);
+  const [busy, setBusy] = useState(false);
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      let addTo: string | undefined;
+      if (enroll) {
+        const library = await request<Voiceprint[]>("/voiceprints");
+        const known = library.find((p) => p.name === name.trim());
+        if (known) {
+          if (
+            !window.confirm(
+              `聲紋庫已有「${known.name}」。確認是同一人，將這次的聲音加入既有樣本？`,
+            )
+          )
+            return;
+          addTo = known.id;
+        }
+      }
+      update(
+        await request<Result>(
+          `${sessionPath(recording)}/speakers/${speaker.id}`,
+          "PATCH",
+          {
+            name:
+              enroll || name.trim() !== speaker.name ? name.trim() : undefined,
+            role: role.trim() !== speaker.role ? role.trim() : undefined,
+            enroll,
+            addTo,
+          },
+        ),
+      );
+      setOpen(false);
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(v) => {
+        setOpen(v);
+        setName(speaker.name);
+        setRole(speaker.role);
+        setEnroll(false);
+      }}
+    >
+      <Button
+        size="icon-sm"
+        variant="ghost"
+        aria-label={`編輯${speaker.name}`}
+        onClick={() => setOpen(true)}
+      >
+        <Pencil />
+      </Button>
+      <DialogContent>
+        <DialogTitle>編輯說話者</DialogTitle>
+        <form onSubmit={save} className="grid gap-4 text-sm">
+          <label className="grid gap-1.5">
+            姓名
+            <input
+              autoFocus
+              value={name}
+              maxLength={120}
+              onChange={(e) => setName(e.target.value)}
+              className={field}
+            />
+          </label>
+          <label className="grid gap-1.5">
+            角色{speaker.roleInferred ? "（推測）" : ""}
+            <input
+              placeholder="老師、學生或主持人"
+              value={role}
+              maxLength={40}
+              onChange={(e) => setRole(e.target.value)}
+              className={field}
+            />
+          </label>
+          {speaker.suggestion && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setName(speaker.suggestion ?? "")}
+            >
+              填入建議姓名「{speaker.suggestion}」
+            </Button>
+          )}
+          {speaker.canEnroll ? (
+            <label className="flex items-start gap-2 leading-6">
+              <input
+                className="mt-1.5"
+                type="checkbox"
+                checked={enroll}
+                onChange={(e) => setEnroll(e.target.checked)}
+              />
+              已取得本人同意，將聲紋存到本機，供下次錄製辨識
+            </label>
+          ) : (
+            <p>
+              {speaker.voiceprint
+                ? "改名只套用到這次錄製。"
+                : "單人語音太短或聲音不一致，無法儲存聲紋。"}
+            </p>
+          )}
+          <Button
+            type="submit"
+            disabled={
+              busy ||
+              !name.trim() ||
+              (enroll && /^說話者 \d+$/.test(name.trim()))
+            }
+          >
+            {busy ? "儲存中…" : "儲存"}
+          </Button>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

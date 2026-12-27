@@ -28,7 +28,9 @@ import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from threading import RLock
 from typing import Any, BinaryIO
+from weakref import WeakValueDictionary
 
 from . import config
 
@@ -176,6 +178,15 @@ def confined_path(root: Path, path: Path) -> Path:
     return resolved
 
 
+_locks = WeakValueDictionary()
+_locks_guard = RLock()
+
+
+def path_lock(directory: Path):
+    with _locks_guard:
+        return _locks.setdefault(directory, RLock())
+
+
 class Course:
     def __init__(self, course_id: str):
         if not re.fullmatch(r"[\w.-]+", course_id) or course_id.startswith("."):
@@ -185,7 +196,10 @@ class Course:
 
     @property
     def dir(self) -> Path:
-        return confined_path(config.COURSES_DIR, self._dir)
+        path = confined_path(config.COURSES_DIR, self._dir)
+        if path.is_relative_to(config.COURSES_DIR.resolve() / ".recordings"):
+            raise ValueError("Private recording data is not a course")
+        return path
 
     def path(self, *parts: str) -> Path:
         root = self.dir
@@ -265,6 +279,11 @@ class Course:
     def save_info(self, data: dict) -> None:
         data = {k: v for k, v in data.items() if k != "id"}
         write_json(self.path("course.json"), data)
+
+    @property
+    def manifest_lock(self):
+        """Serialize read-modify-write across Course instances in the local server."""
+        return path_lock(self.dir)
 
     def manifest(self) -> dict:
         return self._validate_manifest(read_json(self.path(config.GENERATED, "manifest.json"), {"decks": [], "videos": []}))
