@@ -112,7 +112,7 @@ flowchart TD
 ````
 
 - Status: a note without a `status` (a hand-written file) counts as `edited`. Generation never overwrites `edited`
-  notes unless the user forces it, and every generated/reviewed write is a compare-and-swap on the file content.
+  notes unless the CLI's `--force` is given (jobs created over HTTP drop `force`), and every generated/reviewed write is a compare-and-swap on the file content.
 - Slides in an aligned deck with no video ranges are written from the slide image, text and speaker notes,
   with neighbouring titles/outline as context. They keep `status: generated` (then `reviewed`), add
   `untaught: true` and an `inputs` fingerprint, and start with an IMPORTANT callout:
@@ -206,19 +206,20 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | GET | `/api/health` | | `{mode:"local", version}` |
 | GET | `/api/courses` | | `[{id,title,subtitle,deckCount,videoCount,updatedAt}]` |
 | POST | `/api/courses` | `{id?, title}` | course; 409 when another course has this title. Without `id`, a taken slug gets a number |
-| GET | `/api/courses/{c}` | | `{info, decks:[deck], videos:[video], status}`; each deck adds `noteCount`, each video `transcriptStatus: "done"|"pending"` |
-| PUT | `/api/courses/{c}` | partial `course.json` | `info` |
-| POST | `/api/courses/{c}/upload` | multipart `files`, optional `folder` | `{saved:[path], rejected:[{name,reason}], manifest}` (runs a scan). Unsupported types and broken ZIPs are rejected one by one; the rest are kept |
+| GET | `/api/courses/{c}` | | `{info, decks:[deck], videos:[video], status}`; each deck adds `noteCount` and `stale` (its pictures are from an older file), each video `transcriptStatus: "done"|"pending"` |
+| PUT | `/api/courses/{c}` | partial `course.json` | `info`; 409 when another course has this title |
+| POST | `/api/courses/{c}/upload` | multipart `files`, optional `folder` | `{saved:[path], rejected:[{name,reason}], unchanged:[name], manifest, scanFailed?}` (runs a scan). Unsupported types and broken ZIPs are rejected one by one; the rest are kept. A file the course already has byte for byte is `unchanged`, so sending again after a lost answer adds nothing. `scanFailed`: the files are saved, only the scan has to be repeated |
 | POST | `/api/courses/{c}/scan` | | manifest |
 | DELETE | `/api/courses/{c}` | | `{trash: token}`; see Trash |
 | PUT | `/api/courses/{c}/decks/{d}`, `/videos/{v}` | `{title}` | the manifest entry; only the shown name changes, a rescan keeps it |
 | DELETE | `/api/courses/{c}/decks/{d}`, `/videos/{v}` | | `{trash: token}` |
-| GET | `/api/trash` | | `[{token,kind,title,course,deletedAt}]`, newest first |
+| GET | `/api/trash` | | `[{token,kind,title,course,courseTitle,deletedAt}]`, newest first, then `{token,damaged:true}` entries |
 | POST | `/api/trash/{token}/restore` | | `{kind,title,course}`; 409 when something took its place |
-| GET | `/api/courses/{c}/export` | | the ZIP of the last `export` job; 404 before the first one |
+| GET | `/api/courses/{c}/export` | | `{contents, latest:{job,createdAt,base,size}|null}`: what an export would publish now, and the finished one that can still be downloaded |
+| GET | `/api/courses/{c}/export/{job}` | | that job's ZIP; 410 once something it published was hidden, deleted or replaced |
 | GET | `/api/courses/{c}/decks/{d}` | | `{deck, slides:[{index,title,text,speakerNotes,image,thumb,ranges:[{video,start,end}],note:{status,updatedAt}|null}]}` |
-| GET | `/api/courses/{c}/decks/{d}/notes/{i}` | | `{markdown, meta, review|null}` |
-| PUT | `/api/courses/{c}/decks/{d}/notes/{i}` | `{markdown}` | `{meta}`; sets `status: edited` |
+| GET | `/api/courses/{c}/decks/{d}/notes/{i}` | | `{markdown, meta, review|null, version}` |
+| PUT | `/api/courses/{c}/decks/{d}/notes/{i}` | `{markdown, version}` | `{meta, version}`; sets `status: edited`; 409 see Versions |
 | POST | `/api/courses/{c}/decks/{d}/assets` | multipart `file` (png/jpg/webp/svg, ≤ 10 MB; content must match the extension; SVG is parsed and must be a plain drawing: allowlisted elements, no event handlers, no references outside the file, no DOCTYPE other than the W3C SVG ones, no entities or processing instructions, CSS checked after unescaping) | `{path:"assets/<name>-<sha256[:10]>.<ext>"}`, saved to `notes/<d>/assets/`; 422 for a rejected file |
 | GET | `/api/courses/{c}/videos/{v}/transcript` | `?from=&to=` seconds | `{segments:[{start,end,text}], partial:bool}` |
 | GET | `/api/courses/{c}/alignment` | | alignment.json |
@@ -238,18 +239,38 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 steps:[{name,state,progress,message}], createdAt, startedAt?, finishedAt?, error?}`.
 Job kinds: `pipeline` (everything for the given decks; `options.review: true` runs the note checks at the end),
 `scan`, `render`, `align`, `transcribe`, `generate`, `review`, `exam` (see Exam prep), `export` (`options.base`,
-default `/`: builds the static reader for this course with that base path into `generated/export/site.zip`; it needs
-Node.js and the installed web packages, and never touches `apps/web/dist`).
+default `/`, and `options.exclude: {transcripts, speakerNotes, edited, exams:[id]}`: builds the static reader for this
+course into one ZIP per job; it needs Node.js and the installed web packages, and never touches `apps/web/dist`).
 `error` is written for the user: `errors.JobError` messages pass through, anything else becomes a generic sentence
-and the traceback goes to the server log.
+and the traceback goes to the server log. A full disk is a 507 on any route.
 
 ### Trash
 
-Deleting from the UI moves things to `courses/.trash/<token>/` (`meta.json` plus the moved file or folder as `item`),
-so it can be undone. Course, deck, video, exam and exam upload are covered. A deleted deck or video leaves its
-`generated/` and `notes/` in place, so restoring it brings the notes back. All but the exam upload return 409 while a
-job of that course is queued or running. Entries older than 30 days are removed at the next deletion. `.trash` is not
-a course and is never exported.
+Deleting from the UI moves things to `courses/.trash/<token>/` so it can be undone: courses, decks, videos, exams and
+exam uploads. `.trash` is not a course and is never exported.
+
+- An entry holds everything that belongs to the item: for a deck or video the source file, `generated/`, `notes/`,
+  review records, its manifest entry and its alignment. Nothing stays behind for a new file of the same name to pick up.
+- While an entry exists its id is reserved (manifest `retired` keeps removed ids for good), so new material never gets
+  the id of something that can come back. Restoring puts things back under the course they came from (`uid` in
+  `course.json`), and answers 409 with what to restore first when the parent is itself in the trash.
+- `meta.json` names what the entry is; where its parts go is derived from that, never read from a path in the record.
+  Moves are journaled: a full disk or a crash in the middle leaves the item either deleted or in place.
+- Entries older than 30 days are removed at startup and at the next deletion. Unreadable ones are left alone and
+  listed as `{token, damaged:true}`.
+- 409 while a job of that course is queued or running, or while something is being written to it. Every POST/PUT below
+  `/api/courses/{c}/` holds the course through a middleware, chat for the whole reply. **A new writer that does not go
+  through those routes (a recorder, for example) must wrap its work in `activity.hold(course_id)`.**
+
+### Versions
+
+A note or handout section is read with a `version` naming its exact text. The editor sends it back when saving; when
+the saved text is another one by then, the server writes nothing and answers 409 with
+`{detail, current:{markdown, meta, version}|null}` (`null`: it was deleted). The UI shows both texts and lets the user
+choose. `version: null` means "there was nothing yet"; leaving the field out skips the check (scripts only). Saving
+the very same text again always succeeds.
+
+Unsaved text lives in the browser per tab (`apps/web/src/lib/keep.ts`), with the version it was written on.
 
 Chat request:
 
@@ -369,7 +390,8 @@ courses/<c>/exams/<exam>/
   only visible decks resolve, others render as caption text) and `![說明](assets/<name>)` resolves to
   `handout/assets/`. Video timestamp links `[mm:ss](video:<id>?t=<s>)` are allowed exactly as in notes.
   The user's edits are protected like notes: generation never overwrites an `edited` section; if any section is
-  `edited`, handout generation keeps the whole handout (result `kept`) unless `force`. A regenerated handout
+  `edited`, handout generation keeps the whole handout (result `kept`) unless `force`. Each generated section and the
+  quiz record `decks`, the decks they were written from (`[]` for a section written by hand). A regenerated handout
   replaces every section file atomically per file and removes surplus non-edited `NNN.md` beyond the new count.
 - `quiz.json`:
 
@@ -433,9 +455,9 @@ Same conventions as the main API (JSON, `{"detail": "<繁中>"}` errors, Origin 
 | POST | `/api/courses/{c}/exams/{e}/uploads` | multipart `files[]` | `{uploads:[upload]}`; 413/422 per rule below |
 | POST | `/api/courses/{c}/exams/{e}/uploads/text` | `{text}` (1–200,000 chars) | `upload` |
 | DELETE | `/api/courses/{c}/exams/{e}/uploads/{name}` | | `{uploads, trash: token}` |
-| GET | `/api/courses/{c}/exams/{e}/handout` | | `[{section,title,status,updatedAt,sources,markdown}]` in reading order |
-| GET | `/api/courses/{c}/exams/{e}/handout/{n}` | | `{markdown, meta}` |
-| PUT | `/api/courses/{c}/exams/{e}/handout/{n}` | `{markdown}` | `{meta}`; sets `status: edited` (also creates section n = count+1) |
+| GET | `/api/courses/{c}/exams/{e}/handout` | | `[{section,title,status,updatedAt,sources,markdown,version}]` in reading order |
+| GET | `/api/courses/{c}/exams/{e}/handout/{n}` | | `{markdown, meta, version}` |
+| PUT | `/api/courses/{c}/exams/{e}/handout/{n}` | `{markdown, version}` | `{meta, version}`; sets `status: edited`; 409 see Versions (also creates section n = count+1) |
 | POST | `/api/courses/{c}/exams/{e}/assets` | multipart `file` | `{path:"assets/<name>"}`; note-asset rules |
 | GET | `/api/courses/{c}/exams/{e}/quiz` | | `quiz.json` (answers included: hiding them is the UI's job, as in static mode) |
 | GET | `/api/courses/{c}/exams/{e}/attempts` | | `[{id,submittedAt,score,maxScore}]`, newest first |
@@ -451,7 +473,8 @@ offers to load the new questions and start again (answers are not carried over, 
 
 `upload` = `{name, kind:"image"|"text", size, url}` (`url` is `/files/<c>/exams/<e>/uploads/<name>`).
 `answer` in a grade request defaults to the attempt's answer for that question; only `short`, `essay`, `calc`
-can be agent-graded (422 otherwise). `scope.decks` may name only visible decks (not `hiddenDecks`/`hidden`). `account`/`model`/`effort` are validated against `GET /api/agents/accounts`
+can be agent-graded (422 otherwise). `scope.decks` may name only visible decks (not `hiddenDecks`/`hidden`), plus ids already in the saved scope that were
+hidden or deleted since: they stay until the user takes them out. `account`/`model`/`effort` are validated against `GET /api/agents/accounts`
 like chat. Gradings of one attempt are serialized.
 
 Generation is a job: `POST /api/courses/{c}/jobs` with
@@ -550,7 +573,8 @@ dist/files/<c>/exams/<e>/handout/assets/*   referenced handout images, revalidat
 - Exported: exams not `hidden` whose effective scope (`scope.decks`, or every visible deck when empty) is entirely
   among the exported decks, so `--deck` or a later `hiddenDecks` change never publishes text written from
   unpublished slides. Within such an exam, sections whose `sources` or questions whose `sources` cite an unexported
-  deck are left out. Sections of any status (missing = edited) and questions with `pastRef` removed; assets referenced
+  deck are left out, and so is material whose recorded `decks` are not all exported, whatever the scope says today.
+  Without that record (older exams) it is exported only when the course has no hidden or deleted deck. Sections of any status (missing = edited) and questions with `pastRef` removed; assets referenced
   by sections or by quiz prompts, options and solutions.
 - Past-paper questions are exported as transcribed text (only the original upload files are not). Mark the exam
   `hidden` to keep a privately obtained paper off a public site.
