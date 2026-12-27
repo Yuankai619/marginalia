@@ -8,7 +8,19 @@ const project = "Yuankai619/marginalia";
 const repo = `https://github.com/${project}`;
 const out = join(import.meta.dirname, "dist");
 const orbit = await readFile(new URL("./orbit.svg", import.meta.url), "utf8");
-const small = "(max-width: 40rem)";
+const variants = ["", "-dark", "-mobile", "-dark-mobile"];
+const readme = await readFile(
+  new URL("../../README.md", import.meta.url),
+  "utf8",
+);
+
+// Catch renamed README sections in the regular pre-push build, without Chromium.
+function section(title) {
+  if (!readme.split(/\r?\n/).includes(`## ${title}`)) {
+    throw new Error(`Missing README section: ${title}`);
+  }
+  return `${repo}#${title.toLowerCase().replaceAll(" ", "-")}`;
+}
 
 function head(page, other) {
   const image = `${url}assets/share-${page.lang}.jpg`;
@@ -41,14 +53,29 @@ function head(page, other) {
   <meta name="twitter:image" content="${image}">
   <meta name="twitter:image:alt" content="${page.views.reader.alt}">
   <link rel="icon" href="${base}assets/mark.svg">
+  <script src="${base}assets/theme.js"></script>
   <link rel="stylesheet" href="${base}assets/site.css">
   <script src="${base}assets/site.js" defer></script>
 </head>`;
 }
 
+// Keep the image and its new-tab target together, even without JavaScript.
+function screenshot(page, id, variant, first) {
+  const src = `${base}assets/${id}${variant}.webp`;
+  const dark = variant.includes("dark");
+  const mobile = variant.includes("mobile");
+  return `<a class="zoom ${dark ? "dark" : "light"} ${mobile ? "mobile" : "desktop"}" href="${src}">
+          <img src="${src}" width="${mobile ? 390 : 1176}" height="${mobile ? 710 : 646}"
+            alt="${page.views[id].alt}" loading="lazy" ${first ? 'fetchpriority="high"' : ""}>
+          <span>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg>
+            ${page.expand}
+          </span>
+        </a>`;
+}
+
 function view(page, id, index) {
-  const { title, text, alt } = page.views[id];
-  const src = `${base}assets/${id}`;
+  const { title, text } = page.views[id];
   return `<input class="sr-only" type="radio" name="view" id="${id}" ${index === 0 ? "checked" : ""}>
       <label for="${id}">
         <span class="index" aria-hidden="true">0${index + 1}</span>
@@ -57,18 +84,7 @@ function view(page, id, index) {
       </label>
       <figure>
         <p class="detail">${text}</p>
-        <a class="zoom" href="${src}.webp">
-          <picture>
-            <source data-dark="${small}" media="${small} and (prefers-color-scheme: dark)" srcset="${src}-dark-mobile.webp" width="390" height="710">
-            <source media="${small}" srcset="${src}-mobile.webp" width="390" height="710">
-            <source data-dark="all" media="(prefers-color-scheme: dark)" srcset="${src}-dark.webp">
-            <img src="${src}.webp" width="1176" height="646" alt="${alt}" ${index === 0 ? 'fetchpriority="high"' : 'loading="lazy"'}>
-          </picture>
-          <span>
-            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8V3H8M12 3H17V8M17 12V17H12M8 17H3V12"/></svg>
-            ${page.expand}
-          </span>
-        </a>
+        ${variants.map((variant) => screenshot(page, id, variant, index === 0)).join("\n        ")}
         <figcaption>${page.caption}</figcaption>
       </figure>`;
 }
@@ -120,7 +136,7 @@ ${head(page, other)}
     <section id="install">
       <div>
         <h2>${page.install}</h2>
-        <a href="${repo}#requirements">${page.guide} ${external}</a>
+        <a href="${section("Requirements")}">${page.guide} ${external}</a>
       </div>
       <div>
         <p>${page.tools}</p>
@@ -139,11 +155,12 @@ pnpm dev</code></pre>
   <footer class="wrap">
     ${github}
     <a href="${repo}/blob/main/LICENSE">${page.license} ${external}</a>
-    <a href="${repo}#deploying-a-static-reader">${page.share} ${external}</a>
+    <a href="${section("Deploying a static reader")}">${page.share} ${external}</a>
     <a href="#top">${page.top} ${arrow}</a>
   </footer>
   <dialog aria-label="${page.expand}">
     <form method="dialog"><button aria-label="${page.close}" autofocus>×</button></form>
+    <div class="pan" tabindex="0"></div>
   </dialog>
 </body>
 </html>
@@ -153,7 +170,7 @@ pnpm dev</code></pre>
 // Only ship the landing pages and their own assets. Never run the course export here.
 await rm(out, { recursive: true, force: true });
 await mkdir(join(out, "assets"), { recursive: true });
-const files = ["mark.svg", "site.css", "site.js"];
+const files = ["mark.svg", "site.css", "site.js", "theme.js"];
 for (const [page, other] of [
   [zh, en],
   [en, zh],
@@ -163,12 +180,15 @@ for (const [page, other] of [
   files.push(`share-${page.lang}.jpg`);
 }
 for (const id of Object.keys(zh.views)) {
-  for (const suffix of ["", "-dark", "-mobile", "-dark-mobile"]) {
+  for (const suffix of variants) {
     files.push(`${id}${suffix}.webp`);
   }
 }
 for (const file of files) {
-  await copyFile(join(import.meta.dirname, "assets", file), join(out, "assets", file));
+  await copyFile(
+    join(import.meta.dirname, "assets", file),
+    join(out, "assets", file),
+  );
 }
 const geist = "@fontsource-variable/geist/";
 await copyFile(

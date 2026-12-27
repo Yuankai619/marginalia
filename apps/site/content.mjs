@@ -30,7 +30,7 @@ export const zh = {
       alt: "月相筆記的 Markdown 編輯器，可以編輯文字、標記重點和插入時間連結。",
     },
   },
-  caption: "實際操作畫面，教材為自製的天文學範例。",
+  caption: "實際操作截圖。範例使用自製教材、合成逐字稿和手動撰寫的筆記。",
   expand: "放大畫面",
   close: "關閉大圖",
   before: "開始之前",
@@ -41,11 +41,11 @@ export const zh = {
     ],
     [
       "哪些工作在本機完成？",
-      "你需要在自己的電腦上安裝 Marginalia。投影片比對和語音轉錄都在本機執行，首次轉錄會下載 Whisper 模型。課程和 Markdown 筆記存在你的電腦上。",
+      "你需要自行安裝 Marginalia。投影片比對和語音轉錄都在本機執行，課程和筆記也存放在本機。首次轉錄會下載 Whisper 模型。轉錄長錄影較耗時，也會占用較多 CPU 資源。",
     ],
     [
       "哪些內容會送出去？",
-      "產生筆記需要你自己的 Claude 訂閱。Claude Code 會把相關投影片圖片、文字和逐字稿片段送到 Claude，並使用你的訂閱額度。框選投影片或選取筆記向 AI 助教提問時，相關課程內容也會送到你選用的 Claude 或 Codex 服務。",
+      "產生筆記會使用你自己的 Claude 訂閱額度，將投影片圖文和逐字稿片段送到 Claude。AI 助教和考前複習會將相關課程內容送到你選用的 Claude 或 Codex。產生模擬考時也會送出已上傳的考古題，請 AI 批改時則會送出該題作答。",
     ],
   ],
   install: "在本機安裝",
@@ -54,9 +54,9 @@ export const zh = {
   copied: "已複製",
   selected: "已選取指令",
   tools:
-    "準備好 Git、Node.js 22、pnpm 10.17.0、Python 3.12、uv、Poppler 和 FFmpeg。使用 PowerPoint 另需 LibreOffice。安裝 Claude Code 並登入訂閱帳號後，在終端機執行下列指令。",
+    "請在 Linux 或 macOS 上安裝，目前不支援直接在 Windows 上執行。準備好 Git、Node.js 22、pnpm 10.17.0、Python 3.12、uv、Poppler 和 FFmpeg。使用 PowerPoint 另需 LibreOffice。安裝 Claude Code 並登入訂閱帳號後，在終端機執行下列指令。",
   first:
-    "打開 <code>http://localhost:5173</code>，按「新增課程」。先拖入一份有權交給 Claude 處理的簡報和課堂錄影，按「產生筆記」，選好簡報後按「開始」。",
+    "打開 <code>http://localhost:5173</code>，按「新增課程」，輸入名稱後按「建立課程」。把有權交給 Claude 處理的簡報和錄影拖到課程頁，按「產生筆記」，選好簡報後按「開始」。",
   share: "匯出唯讀課程",
   license: "MIT 授權",
   top: "回到頁首",
@@ -94,7 +94,8 @@ export const en = {
       alt: "The Markdown editor for the moon phases slide, with tools for highlights and time links.",
     },
   },
-  caption: "Actual screenshots from a fictional astronomy course.",
+  caption:
+    "Actual screenshots with slides, a transcript and manually written notes created for this demo.",
   expand: "Enlarge",
   close: "Close image",
   before: "Before you start",
@@ -105,11 +106,11 @@ export const en = {
     ],
     [
       "What runs locally?",
-      "You install Marginalia on your computer. Slide matching and transcription run locally. The first transcription downloads a Whisper model. Your course files and Markdown notes stay on disk.",
+      "You install Marginalia on your computer. Slide matching, transcription and file storage are local. The first transcription downloads a Whisper model. Long recordings can take time and use a lot of CPU.",
     ],
     [
       "What gets sent out?",
-      "Generating notes requires your own Claude subscription. Claude Code sends relevant slide images, text and transcript excerpts to Claude and uses your allowance. You can also select a slide region or a passage to ask the study assistant about it. This sends course context to the service you select, Claude or Codex.",
+      "Generating notes uses your own Claude subscription and sends slide images, text and transcript excerpts to Claude. The study assistant and exam prep send course context to your chosen service, Claude or Codex. Quiz generation also sends any past papers you uploaded. AI grading sends the answer you ask it to grade.",
     ],
   ],
   install: "Install locally",
@@ -118,9 +119,9 @@ export const en = {
   copied: "Copied",
   selected: "Selected",
   tools:
-    "You’ll need Git, Node.js 22, pnpm 10.17.0, Python 3.12, uv, Poppler and FFmpeg. For PowerPoint, add LibreOffice. Install Claude Code, sign in with your subscription, then run these commands in a terminal.",
+    "Use Linux or macOS. Running directly on Windows is currently unsupported. You’ll need Git, Node.js 22, pnpm 10.17.0, Python 3.12, uv, Poppler and FFmpeg. For PowerPoint, add LibreOffice. Install Claude Code, sign in with your subscription, then run these commands in a terminal.",
   first:
-    "Open <code>http://localhost:5173</code> and choose 新增課程 (New course). Drag in a deck and a recording you have permission to share with Claude. Click 產生筆記 (Generate notes), select the deck and click 開始 (Start).",
+    "Open <code>http://localhost:5173</code>, click 新增課程 (New course), enter a name and click 建立課程 (Create course). Drag a deck and a recording you have permission to share with Claude onto the course page. Click 產生筆記 (Generate notes), select the deck and click 開始 (Start).",
   share: "Export a read-only course",
   license: "MIT license",
   top: "Back to top",

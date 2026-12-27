@@ -4,9 +4,11 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "check": "node --test site.test.mjs"
+    "lint": "biome check .",
+    "check": "pnpm lint && node --test site.test.mjs"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.1.2",
     "@fontsource-variable/geist": "5.3.0",
     "axe-core": "4.14.1",
     "playwright": "1.66.1"
