@@ -51,12 +51,15 @@ type Draft = {
   timerAt?: string;
 };
 
-const draftKey = (c: string, e: string) => `marginalia:exam-draft:${c}:${e}`;
-function loadDraft(c: string, e: string, hash: string): Draft {
-  try {
-    const value = JSON.parse(localStorage.getItem(draftKey(c, e)) ?? "null");
-    if (value?.hash === hash && value.answers) return value;
-  } catch {}
+/** By the exam's own id: another exam made later under the same name must not find these answers. */
+const draftKey = (exam: string) => `marginalia:exam-draft:${exam}`;
+function loadDraft(exam: string, oldName: string, hash: string): Draft {
+  // Answers from before exams had ids of their own are under the name; they are moved with the first change.
+  for (const key of [draftKey(exam), draftKey(oldName)])
+    try {
+      const value = JSON.parse(localStorage.getItem(key) ?? "null");
+      if (value?.hash === hash && value.answers) return value;
+    } catch {}
   return {
     hash,
     answers: {},
@@ -113,6 +116,8 @@ export function QuizView({
 }) {
   const { t } = useT();
   const examId = detail.exam.id;
+  const oldName = `${courseId}:${examId}`;
+  const examKey = detail.exam.uid ?? oldName;
   const [quiz, setQuiz] = useState<Quiz | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -142,12 +147,12 @@ export function QuizView({
     data.quiz(courseId, examId).then(
       (value) => {
         setQuiz(value);
-        if (value) setDraft(loadDraft(courseId, examId, value.hash));
+        if (value) setDraft(loadDraft(examKey, oldName, value.hash));
       },
       (reason) => setError(errorMessage(reason)),
     );
     data.attempts(courseId, examId).then(setHistory, () => setHistory([]));
-  }, [courseId, examId]);
+  }, [courseId, examId, examKey, oldName]);
   useEffect(load, [load]);
   useEffect(() => {
     if (!attemptId) {
@@ -181,9 +186,10 @@ export function QuizView({
   useEffect(() => {
     if (!draft) return;
     try {
-      localStorage.setItem(draftKey(courseId, examId), JSON.stringify(draft));
+      localStorage.setItem(draftKey(examKey), JSON.stringify(draft));
+      if (examKey !== oldName) localStorage.removeItem(draftKey(oldName));
     } catch {}
-  }, [draft, courseId, examId]);
+  }, [draft, examKey, oldName]);
 
   if (error)
     return (

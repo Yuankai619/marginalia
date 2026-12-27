@@ -1,38 +1,27 @@
 import { BookOpen, Check, CircleAlert, PenLine, Plus } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBlocker, useLocation } from "react-router-dom";
-import { toast } from "sonner";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Markdown } from "@/components/Markdown";
-import {
-  bothVersions,
-  ConflictDialog,
-} from "@/components/notes/ConflictDialog";
+import { ConflictDialog } from "@/components/notes/ConflictDialog";
 import { NoteEditor, type SlidePick } from "@/components/notes/NoteEditor";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
-import { ConflictError, type Saved } from "@/lib/adapter";
-import { type ImageSource, UPLOAD_PLACEHOLDER } from "@/lib/assets";
+import type { Saved } from "@/lib/adapter";
+import type { ImageSource } from "@/lib/assets";
 import { data } from "@/lib/data";
+import type { DraftSession, Target } from "@/lib/drafts";
 import type { ExamDetail, Section, SectionMeta } from "@/lib/exam-types";
 import { useT } from "@/lib/i18n";
-import {
-  adoptDraft,
-  keepDraft,
-  keptDraft,
-  places,
-  rememberPlace,
-} from "@/lib/keep";
+import { places, rememberPlace } from "@/lib/keep";
 import type { CourseDetail } from "@/lib/types";
+import { answered, useDrafts } from "@/lib/use-drafts";
 import { cn, errorMessage } from "@/lib/utils";
 
-/** An open section; `version` is the text it was opened on, and the server refuses to replace anything newer. */
-type Draft = {
-  section: number;
-  markdown: string;
-  saved: string;
-  version: string | null;
-};
+/** A section as it is saved now. */
+type SavedSection = Omit<Saved, "meta"> & { meta: SectionMeta };
+
+const sectionOf = (target: Target<SavedSection>) => Number(target.parts[2]);
 
 /** The cram handout: a table of contents beside every section in reading order, each editable like a note. */
 export function Handout({
@@ -52,18 +41,32 @@ export function Handout({
   setupPath: string;
 }) {
   const { t } = useT();
-  const { hash } = useLocation();
+  const { hash, pathname } = useLocation();
+  const navigate = useNavigate();
   const examId = detail.exam.id;
+  const examKey = detail.exam.uid ?? `${courseId}:${examId}`;
   const [sections, setSections] = useState<Section[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [attempt, setAttempt] = useState(0); // bumped to look for unsaved text again
+  const {
+    session,
+    open: draft,
+    dirty,
+    saving,
+    unkept,
+    conflict,
+    blocker,
+    start,
+    reopen,
+    save,
+    resolve,
+  } = useDrafts<SavedSection>(t, () => {
+    navigate(pathname);
+    setAttempt((old) => old + 1);
+  });
+  const editingSection = draft && sectionOf(draft.target);
   const [active, setActive] = useState<number | null>(null);
   const [slides, setSlides] = useState<SlidePick[]>([]);
-  const [conflict, setConflict] = useState<Saved | null>();
-  const [unkept, setUnkept] = useState(false); // the browser would not store the draft
-  const draftRef = useRef(draft); // what is typed right now, for replies that come back later
-  draftRef.current = draft;
   const main = useRef<HTMLDivElement>(null);
 
   /** What to do once the reader agrees to drop the open draft. */
@@ -77,56 +80,52 @@ export function Handout({
   // biome-ignore lint/correctness/useExhaustiveDependencies: version asks for a fresh handout
   useEffect(load, [load, version]);
 
-  // Once, when the handout first appears: go back to the section being read, and to an edit a reload cut off.
+  /** One section, for the editor. */
+  const target = (section: number): Target<SavedSection> => ({
+    parts: ["handout", examKey, section],
+    write: (markdown, base) =>
+      answered(
+        data
+          .saveSection(courseId, examId, section, markdown, base)
+          .then((saved) => ({ ...saved, markdown })),
+      ),
+    show: (saved) => showSaved(section, saved),
+  });
+  // Once, when the handout first appears: go back to the section being read.
   const placed = useRef(false);
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
   useEffect(() => {
     if (!sections || placed.current) return;
     placed.current = true;
-    const place = `exam:${examId}`;
     const wanted =
       Number(/^#section-(\d+)$/.exec(hash)?.[1]) ||
-      places(courseId)[place] ||
+      places(courseId)[`exam:${examId}`] ||
       0;
     if (hash || wanted !== sections[0]?.section)
       document.getElementById(`section-${wanted}`)?.scrollIntoView();
-    if (!data.editable) return;
-    const next = (sections.at(-1)?.section ?? 0) + 1;
+  }, [sections, courseId, examId, hash]);
+  // And to unsaved text, the first section that has any.
+  const ready = sections !== null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once per visit; `attempt` asks again
+  useEffect(() => {
+    if (!sections || !data.editable) return;
+    let active = true;
     (async () => {
+      const next = (sections.at(-1)?.section ?? 0) + 1;
       for (const n of [...sections.map((s) => s.section), next]) {
-        const parts = [courseId, place, n];
-        const kept = keptDraft(parts) ?? (await adoptDraft(parts));
+        const saved = sections.find((s) => s.section === n);
+        const text = {
+          markdown: saved?.markdown ?? "",
+          version: saved?.version ?? null,
+        };
+        if (await reopen(target(n), text, () => active)) return;
         // Someone who already opened a section keeps it; this one waits for the next visit.
-        if (!alive.current || draftRef.current) return;
-        if (!kept) continue;
-        const section = sections.find((s) => s.section === n);
-        const saved = section?.markdown ?? "";
-        if (kept.markdown === saved) {
-          keepDraft(parts, null);
-          continue;
-        }
-        setDraft({
-          section: n,
-          markdown: kept.markdown,
-          saved,
-          version: kept.version,
-        });
-        toast(t.restored, {
-          description:
-            kept.version === (section?.version ?? null)
-              ? undefined
-              : t.draftChanged,
-        });
-        return;
+        if (!active || session.state.open) return;
       }
     })();
-  }, [sections, courseId, examId, hash, t]);
+    return () => {
+      active = false;
+    };
+  }, [ready, examKey, attempt]);
 
   // Slide thumbnails for the editor's「插入投影片截圖」, loaded the first time someone edits.
   const editing = draft !== null;
@@ -177,71 +176,8 @@ export function Handout({
     return () => observer.disconnect();
   }, [sections, courseId, examId]);
 
-  const dirty = draft !== null && draft.markdown !== draft.saved;
-  // Switching tabs or leaving the exam is an in-app navigation, which beforeunload does not see.
-  const blocker = useBlocker(dirty || saving);
-  const keep = (value: Draft | null) => {
-    const now = value ?? draft;
-    if (now)
-      setUnkept(
-        !keepDraft(
-          [courseId, `exam:${examId}`, now.section],
-          value && value.markdown !== value.saved
-            ? {
-                markdown: value.markdown,
-                base: value.saved,
-                version: value.version,
-              }
-            : null,
-        ),
-      );
-    draftRef.current = value;
-    setDraft(value);
-  };
-  useEffect(() => {
-    if (!dirty) return;
-    const unload = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", unload);
-    return () => window.removeEventListener("beforeunload", unload);
-  }, [dirty]);
-
-  const save = async (close: boolean) => {
-    if (!draft || saving) return;
-    if (UPLOAD_PLACEHOLDER.test(draft.markdown)) {
-      toast.error(t.saveFailed, { description: t.uploadPending });
-      return;
-    }
-    setSaving(true);
-    const { section, markdown } = draft;
-    try {
-      const result = await data.saveSection(
-        courseId,
-        examId,
-        section,
-        markdown,
-        draft.version,
-      );
-      showSaved(section, { ...result, markdown });
-      const now = draftRef.current;
-      if (now?.section !== section) return;
-      // Keep whatever was typed while the request was on its way.
-      keep(
-        close && now.markdown === markdown
-          ? null
-          : { ...now, saved: markdown, version: result.version },
-      );
-    } catch (reason) {
-      if (reason instanceof ConflictError) setConflict(reason.current);
-      else toast.error(t.saveFailed, { description: errorMessage(reason) });
-    } finally {
-      setSaving(false);
-    }
-  };
   /** Takes over what is saved now; null when the section is gone. */
-  const showSaved = (
-    section: number,
-    saved: (Omit<Saved, "meta"> & { meta: SectionMeta }) | null,
-  ) =>
+  const showSaved = (section: number, saved: SavedSection | null) =>
     setSections((old) => {
       const next = (old ?? []).filter((s) => s.section !== section);
       if (saved)
@@ -255,80 +191,33 @@ export function Handout({
         });
       return next.sort((a, b) => a.section - b.section);
     });
-  const resolveConflict = (choice: "mine" | "theirs" | "both") => {
-    if (!draft || conflict === undefined) return;
-    const mine = draft.markdown;
-    const base: Draft = {
-      section: draft.section,
-      markdown: conflict?.markdown ?? "",
-      saved: conflict?.markdown ?? "",
-      version: conflict?.version ?? null,
-    };
-    setConflict(undefined);
-    showSaved(
-      draft.section,
-      conflict && {
-        ...conflict,
-        meta: conflict.meta as unknown as SectionMeta,
-      },
-    );
-    if (choice === "theirs") {
-      keep(null);
-      toast(t.conflict.replaced, {
-        duration: 10_000,
-        action: {
-          label: t.conflict.undo,
-          onClick: () => draftRef.current ?? keep({ ...base, markdown: mine }),
-        },
-      });
-    } else
-      keep({
-        ...base,
-        markdown:
-          choice === "mine"
-            ? mine
-            : bothVersions(mine, base.markdown, t.conflict.otherVersion),
-      });
-    if (choice === "mine") setSaveNow(true);
-  };
-  // 「用我的」 saves on top of the version just shown, once that is the draft's own.
-  const [saveNow, setSaveNow] = useState(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `save` is this render's
-  useEffect(() => {
-    if (!saveNow) return;
-    setSaveNow(false);
-    void save(false);
-  }, [saveNow]);
   const open = (section: number, markdown: string, version: string | null) => {
-    const start = () => {
-      if (draft) keepDraft([courseId, `exam:${examId}`, draft.section], null);
-      setUnkept(false);
-      setDraft({ section, markdown, saved: markdown, version });
-    };
-    if (dirty) setDiscarding(() => start);
-    else start();
+    const begin = () => start(target(section), { markdown, version });
+    if (dirty) setDiscarding(() => begin);
+    else begin();
   };
   const cancel = () =>
-    dirty ? setDiscarding(() => () => keep(null)) : keep(null);
+    dirty ? setDiscarding(() => () => session.discard()) : session.discard();
+  const done = async () => {
+    // Whatever was typed while it was being saved keeps the editor open.
+    if ((await save()) && !session.state.dirty) session.discard();
+  };
 
   const editor = draft && (
     <SectionEditor
-      draft={draft}
+      markdown={draft.markdown}
+      pending={session.pending}
       saving={saving}
       source={source}
       slides={slides}
       unkept={unkept}
-      onChange={(markdown) => {
-        // The editor also reports once more while it closes; that must not open the draft again.
-        if (draftRef.current?.section === draft.section)
-          keep({ ...draftRef.current, markdown });
-      }}
+      onChange={session.change}
       dirty={dirty}
-      onSave={() => void save(false)}
-      onDone={() => void save(true)}
+      onSave={() => void save()}
+      onDone={() => void done()}
       onCancel={cancel}
       upload={(file, signal) =>
-        data.uploadExamAsset(courseId, examId, file, signal)
+        session.track(data.uploadExamAsset(courseId, examId, file, signal))
       }
     />
   );
@@ -417,7 +306,7 @@ export function Handout({
                 </span>
                 {section.title}
               </h2>
-              {data.editable && draft?.section !== section.section && (
+              {data.editable && editingSection !== section.section && (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -433,7 +322,7 @@ export function Handout({
                 </Button>
               )}
             </header>
-            {draft?.section === section.section ? (
+            {editingSection === section.section ? (
               editor
             ) : (
               <Markdown markdown={section.markdown} source={source} />
@@ -441,7 +330,7 @@ export function Handout({
           </section>
         ))}
         {data.editable &&
-          (draft && !sections.some((s) => s.section === draft.section) ? (
+          (draft && !sections.some((s) => s.section === editingSection) ? (
             <section className="pt-4">{editor}</section>
           ) : (
             <div className="pt-4">
@@ -466,10 +355,10 @@ export function Handout({
         theirs={conflict}
         busy={saving}
         labels={t.conflict}
-        onMine={() => resolveConflict("mine")}
-        onTheirs={() => resolveConflict("theirs")}
-        onBoth={() => resolveConflict("both")}
-        onClose={() => setConflict(undefined)}
+        onMine={() => resolve("mine")}
+        onTheirs={() => resolve("theirs")}
+        onBoth={() => resolve("both")}
+        onClose={() => session.postpone()}
       />
       <ConfirmDialog
         open={blocker.state === "blocked" || discarding !== null}
@@ -484,7 +373,7 @@ export function Handout({
         danger
         onConfirm={() => {
           if (blocker.state === "blocked") {
-            keep(null);
+            session.discard();
             blocker.proceed();
           } else discarding?.();
         }}
@@ -494,7 +383,8 @@ export function Handout({
 }
 
 function SectionEditor({
-  draft,
+  markdown,
+  pending,
   saving,
   source,
   slides,
@@ -506,7 +396,8 @@ function SectionEditor({
   onCancel,
   upload,
 }: {
-  draft: Draft;
+  markdown: string;
+  pending: DraftSession<SavedSection>["pending"];
   saving: boolean;
   source: ImageSource;
   slides: SlidePick[];
@@ -523,7 +414,8 @@ function SectionEditor({
     <div className="overflow-hidden rounded-[10px] border border-border bg-card shadow-edge">
       <div className="flex h-[min(42rem,75dvh)] flex-col">
         <NoteEditor
-          value={draft.markdown}
+          value={markdown}
+          pending={pending}
           onChange={onChange}
           onSave={onSave}
           source={source}

@@ -6,6 +6,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { slideTitle } from "@/lib/slide-title";
 import type { Slide } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -66,7 +67,7 @@ export function PagePicker({
                   />
                 )}
                 <span className="line-clamp-2 min-w-0 flex-1">
-                  {slide.title || "沒有標題"}
+                  {slideTitle(slide) || "沒有標題"}
                 </span>
               </button>
             </li>

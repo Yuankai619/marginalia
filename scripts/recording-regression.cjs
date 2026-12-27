@@ -124,12 +124,10 @@ async function capture(file, recover, video) {
       );
       assert.ok(done.mediaUrl.endsWith(".webm"));
       await page.goto(url + "/record");
-      page.once("dialog", (dialog) => dialog.accept());
+      await page.getByRole("button", { name: /^刪除「/ }).first().click();
       await page
-        .getByRole("listitem")
-        .filter({ has: button(page, "刪除") })
-        .first()
-        .getByRole("button", { name: "刪除" })
+        .getByRole("dialog")
+        .getByRole("button", { name: "刪除", exact: true })
         .click();
       await page.waitForFunction(
         async (path) => (await fetch(path)).status === 404,
@@ -186,11 +184,9 @@ async function capture(file, recover, video) {
         await button(page, "編輯待確認").click();
         await page.getByLabel("姓名", { exact: true }).fill("測試講師");
         await page.getByRole("checkbox").check();
-        page.once("dialog", async (dialog) => {
-          assert.match(dialog.message(), /加入既有樣本/);
-          await dialog.accept();
-        });
         await button(page, "儲存").click();
+        await page.getByText("這次的聲音會加入既有樣本。").waitFor();
+        await button(page, "是同一人，加入").click();
         await page.getByText("已儲存聲紋").waitFor();
         const updated = await (
           await context.request.get(url + "/api/voiceprints")

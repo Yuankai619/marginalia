@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { slideName, slideTitle } from "@/lib/slide-title";
 import type { Slide } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -45,7 +46,7 @@ export function Filmstrip({
                 tabIndex={active ? 0 : -1}
                 onClick={() => onSelect(slide.index)}
                 aria-current={active ? "page" : undefined}
-                title={`${slide.index}. ${slide.title}`}
+                title={slideName(slide)}
                 className={cn(
                   "group block w-[104px] rounded-[6px] p-1 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/40",
                   active ? "bg-brand-soft" : "hover:bg-muted",
@@ -78,7 +79,7 @@ export function Filmstrip({
                     {slide.index}
                   </span>
                   <span className="min-w-0 truncate text-muted-foreground">
-                    {slide.title}
+                    {slideTitle(slide)}
                   </span>
                 </span>
               </button>

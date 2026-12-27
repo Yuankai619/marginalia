@@ -2,6 +2,8 @@ export type NoteStatus = "generated" | "reviewed" | "edited" | "skipped";
 
 export type Course = {
   id: string;
+  /** Stays with it when it is renamed; another one made later under the same id has its own. */
+  uid?: string;
   title: string;
   subtitle?: string;
   deckCount: number;
@@ -43,7 +45,7 @@ export type Slide = {
   note: { status: NoteStatus; updatedAt: string } | null;
 };
 export type CourseDetail = {
-  info: Pick<Course, "id" | "title" | "subtitle" | "updatedAt"> & {
+  info: Pick<Course, "id" | "uid" | "title" | "subtitle" | "updatedAt"> & {
     videoUrls?: Record<string, string>;
     hiddenDecks?: string[];
   };
@@ -89,6 +91,7 @@ export type Job = {
     decks?: string[] | null;
     videos?: string[] | null;
     slides?: number[] | null;
+    recording?: string;
     options?: Record<string, unknown>;
   };
 };
@@ -120,6 +123,8 @@ export type ExportContents = {
     id: string;
     title: string;
     sections: number;
+    /** Of those, the ones the user wrote or changed. */
+    editedSections: number;
     questions: number;
     /** How many sections and questions are left out for using something that is not public. */
     withheld: number;
@@ -128,6 +133,8 @@ export type ExportContents = {
 };
 export type ExportInfo = {
   contents: ExportContents;
+  /** Of `contents` and everything behind it; an export is accepted only for the version the user was shown. */
+  version: string;
   latest: { job: string; createdAt: string; base: string; size: number } | null;
 };
 /** Something deleted from the UI that can still be put back. */

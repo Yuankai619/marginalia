@@ -185,7 +185,9 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
 
     @api.get("/{exam_id}")
     def get_exam(course_id: str, exam_id: str):
-        return detail(exam_of(course_id, exam_id))
+        exam = exam_of(course_id, exam_id)
+        exam.uid()  # the browser files unsaved work under it
+        return detail(exam)
 
     @api.put("/{exam_id}")
     def update_exam(course_id: str, exam_id: str, body: ExamUpdate):

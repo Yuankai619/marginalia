@@ -42,6 +42,7 @@ import { useStored } from "@/lib/use-stored";
 import { useTitle } from "@/lib/use-title";
 import { errorMessage } from "@/lib/utils";
 import { videoSource } from "@/lib/video";
+import { processAgain } from "@/recordings/api";
 
 type Material = { kind: MaterialKind; id: string; title: string };
 const NO_CAPTIONS: never[] = [];
@@ -109,7 +110,9 @@ function CoursePage({ courseId }: { courseId: string }) {
   );
 
   const retry = async (job: Job) => {
-    await start(jobRequest(job));
+    if (job.kind === "export") return setExporting(true); // what it would publish has to be confirmed again
+    if (job.params?.recording) await processAgain(job.params.recording);
+    else await start(jobRequest(job));
     setDismissed((old) => [...old.slice(-50), job.id]);
   };
   const act = async (action: () => Promise<unknown>, failed: string) => {
@@ -275,7 +278,13 @@ function CoursePage({ courseId }: { courseId: string }) {
                   key={job.id}
                   job={job}
                   onCancel={() => cancel(job.id)}
-                  onRetry={jobRetryable(job) ? () => retry(job) : undefined}
+                  onRetry={
+                    jobRetryable(job) ||
+                    job.kind === "export" ||
+                    job.params?.recording
+                      ? () => retry(job)
+                      : undefined
+                  }
                   onDismiss={() =>
                     setDismissed((old) => [...old.slice(-50), job.id])
                   }
@@ -507,6 +516,17 @@ function JobResult({
   if (job.kind === "export")
     return (
       <DownloadSite courseId={courseId} job={job.id} className="mt-3 ml-6.5" />
+    );
+  if (job.params?.recording)
+    return (
+      <ButtonLink
+        variant="outline"
+        size="sm"
+        className="mt-3 ml-6.5"
+        to={`/record/${encodeURIComponent(job.params.recording)}`}
+      >
+        看逐字稿 <ArrowRight />
+      </ButtonLink>
     );
   const to =
     job.kind === "exam" && typeof exam === "string"

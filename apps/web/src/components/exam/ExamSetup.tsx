@@ -70,7 +70,8 @@ export function ExamSetup({
   // Only what the user changed here, and not yet saved. Looking at this tab must never save anything: the scope on disk
   // can hold decks that are hidden or deleted now, and they decide what an exported site may show.
   // Kept for this tab until it is saved: a quick reload can read the exam before the last change has arrived.
-  const editKey = `marginalia:exam-edit:${courseId}:${examId}`;
+  const examKey = detail.exam.uid ?? `${courseId}:${examId}`;
+  const editKey = `marginalia:exam-edit:${examKey}`;
   const [edit, setEdit] = useState<Edit | null>(() => {
     try {
       return JSON.parse(sessionStorage.getItem(editKey) ?? "null");
@@ -103,7 +104,7 @@ export function ExamSetup({
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [text, setText] = useStored(
-    `marginalia:paste:${courseId}:${examId}`,
+    `marginalia:paste:${examKey}`,
     "",
     (value) => typeof value === "string",
   );

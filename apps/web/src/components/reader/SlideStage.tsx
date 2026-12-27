@@ -1,5 +1,6 @@
 import { ImageOff } from "lucide-react";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { slideName } from "@/lib/slide-title";
 import type { Region, Slide } from "@/lib/types";
 import { clamp, cn } from "@/lib/utils";
 
@@ -136,7 +137,7 @@ export function SlideStage({
           {slide.image && !failed ? (
             <img
               src={slide.image}
-              alt={`第 ${slide.index} 頁：${slide.title}`}
+              alt={slideName(slide)}
               draggable={false}
               onError={() => setFailed(true)}
               className="size-full object-contain"

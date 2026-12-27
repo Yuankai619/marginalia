@@ -52,6 +52,7 @@ import {
 import { Segmented } from "@/components/ui/segmented";
 import { Hint } from "@/components/ui/tooltip";
 import { IMAGE_FORMATS, uploadPlaceholder } from "@/lib/assets";
+import { withoutUploads } from "@/lib/drafts";
 import { ALERTS, type AlertKind } from "@/lib/remark-notes";
 import type { VideoTime } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
@@ -220,6 +221,7 @@ function SlidePicker({
 /** Markdown source editor with a live preview rendered by the same component the reader uses. */
 export function NoteEditor({
   value,
+  pending,
   onChange,
   onSave,
   source,
@@ -232,6 +234,9 @@ export function NoteEditor({
   placeholderText = "用 Markdown 寫這一頁的筆記…",
 }: {
   value: string;
+  /** Placeholders of uploads still running, with the text each one replaced (a paste can replace a selection). Filled
+   * in here before the placeholder is reported, so a draft is never stored with one. */
+  pending: Map<string, string>;
   onChange: (value: string) => void;
   onSave: () => void;
   source: NoteSource;
@@ -252,8 +257,6 @@ export function NoteEditor({
   // Uploads belong to one editor instance: destroying it aborts them, so a late reply never edits another note.
   // Made in the mount effect: StrictMode mounts twice, and the first cleanup's aborted controller must not stay.
   const uploads = useRef<AbortController | null>(null);
-  // Placeholders of uploads still running, with the text each one replaced (a paste can replace a selection).
-  const pending = useRef(new Map<string, string>());
   const latest = useRef({ onChange, onSave, uploadImage });
   latest.current = { onChange, onSave, uploadImage };
   const [wide, setWide] = useState(false);
@@ -293,13 +296,13 @@ export function NoteEditor({
         });
       };
       const { from, to } = editor.state.selection.main;
-      pending.current.set(marker, editor.state.sliceDoc(from, to));
+      pending.set(marker, editor.state.sliceDoc(from, to));
       editor.dispatch({ changes: { from, to, insert: marker } });
       try {
         const signal = uploads.current?.signal ?? AbortSignal.abort();
         const path = await latest.current.uploadImage(file, signal);
         if (view.current !== editor) return; // cleanup already put the original text back
-        pending.current.delete(marker);
+        pending.delete(marker);
         // Brackets, parentheses and newlines in a file name would break the inserted ![caption](path).
         const caption =
           file.name
@@ -309,8 +312,8 @@ export function NoteEditor({
         replaceMarker(`![${caption}](${path})`, caption.length);
       } catch (error) {
         if (view.current !== editor) return;
-        replaceMarker(pending.current.get(marker) ?? "");
-        pending.current.delete(marker);
+        replaceMarker(pending.get(marker) ?? "");
+        pending.delete(marker);
         toast.error("圖片上傳失敗", { description: errorMessage(error) });
       }
     }
@@ -390,11 +393,9 @@ export function NoteEditor({
     return () => {
       // The editor goes away (pane collapsed, layout change, leaving the note) while images upload: those uploads
       // are cancelled, so put back what each placeholder replaced and hand the cleaned draft to the reader.
-      if (pending.current.size) {
-        let doc = editor.state.doc.toString();
-        for (const [marker, original] of pending.current)
-          doc = doc.replace(marker, original);
-        pending.current.clear();
+      if (pending.size) {
+        const doc = withoutUploads(editor.state.doc.toString(), pending);
+        pending.clear();
         latest.current.onChange(doc);
         toast("圖片上傳已取消", {
           description: "編輯畫面關掉了，請重新貼上圖片。",

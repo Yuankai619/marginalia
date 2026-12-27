@@ -25,16 +25,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { Navigate, useBlocker, useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
 import { AgentPanel } from "@/components/agent/AgentPanel";
 import { JobCard } from "@/components/course/JobCard";
 import { Markdown } from "@/components/Markdown";
-import {
-  bothVersions,
-  ConflictDialog,
-} from "@/components/notes/ConflictDialog";
+import { ConflictDialog } from "@/components/notes/ConflictDialog";
 import { Lightbox } from "@/components/notes/Lightbox";
 import { AskSelection } from "@/components/reader/AskSelection";
 import { Filmstrip } from "@/components/reader/Filmstrip";
@@ -56,13 +53,14 @@ import { ResizeHandle } from "@/components/ui/resize-handle";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { Hint } from "@/components/ui/tooltip";
 import { type PlayerState, VideoPlayer } from "@/components/VideoPlayer";
-import { ConflictError, emptyNote, type Saved } from "@/lib/adapter";
-import { UPLOAD_PLACEHOLDER } from "@/lib/assets";
+import { emptyNote, type Saved } from "@/lib/adapter";
 import { data } from "@/lib/data";
+import type { Target } from "@/lib/drafts";
 import { STRINGS } from "@/lib/i18n";
 import { jobFinished } from "@/lib/job-view";
-import { adoptDraft, keepDraft, keptDraft, rememberPlace } from "@/lib/keep";
+import { rememberPlace } from "@/lib/keep";
 import { checkSummary, noteDigest, reviewView } from "@/lib/review";
+import { slideName, slideTitle } from "@/lib/slide-title";
 import { tabKeys } from "@/lib/tab-keys";
 import type {
   ChatContext,
@@ -73,6 +71,7 @@ import type {
   Transcript,
   VideoTime,
 } from "@/lib/types";
+import { answered, useDrafts } from "@/lib/use-drafts";
 import { useJobs } from "@/lib/use-jobs";
 import { useMediaQuery, useStored, useViewportWidth } from "@/lib/use-stored";
 import { useTitle } from "@/lib/use-title";
@@ -137,13 +136,6 @@ function lectureTranscript(courseId: string, video: string) {
   return request;
 }
 
-/** Kept apart from the note so a crash or a reload cannot take unsaved text with it. */
-const draftOf = (courseId: string, deckId: string, slide: number) => [
-  courseId,
-  deckId,
-  slide,
-];
-
 const SLIDE_MIN = 360;
 const EDIT_W = 760;
 const NOTE_W = { min: 340, max: 860, default: 480 };
@@ -179,26 +171,32 @@ export function Reader() {
   const [transcriptFailed, setTranscriptFailed] = useState(false);
   const [attempt, setAttempt] = useState(0); // bumped to read the note and transcript again
   const [picking, setPicking] = useState(false);
+  // Unsaved text; reading the page again opens what was brought back.
+  const {
+    session,
+    open,
+    dirty,
+    saving,
+    uploading,
+    unkept,
+    conflict,
+    blocker,
+    start: edit,
+    reopen,
+    save,
+    resolve,
+  } = useDrafts<Saved>(STRINGS["zh-TW"], () => {
+    go(slideIndex);
+    setAttempt((old) => old + 1);
+  });
+  const editing = open !== null;
   const [zoomed, setZoomed] = useState(false);
   const [slideOpen, setSlideOpen] = useState(false); // portrait phones, while editing
   const [regenerating, setRegenerating] = useState(false);
   const editButton = useRef<HTMLButtonElement>(null);
   const agentToggle = useRef<HTMLButtonElement>(null);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraftState] = useState("");
-  // save() may wait for uploads; it reads the draft as it is then, not as it was when save started.
-  const draftRef = useRef("");
-  const setDraft = useCallback((value: string) => {
-    draftRef.current = value;
-    setDraftState(value);
-  }, []);
-  const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [discarding, setDiscarding] = useState(false);
-  // The version the draft is written on top of; the server refuses to replace anything newer.
-  const onto = useRef<string | null>(null);
-  const [conflict, setConflict] = useState<Saved | null>();
-  const [unkept, setUnkept] = useState(false); // the browser would not store the draft
   const [tab, setTab] = useState<Tab>("note");
   const [player, setPlayer] = useState<VideoTime | null>(null);
   const playerState = useRef<PlayerState | null>(null);
@@ -258,19 +256,15 @@ export function Reader() {
   );
   const setNoteShown = editing && desktop ? setEditWidth : setNoteWidth;
 
-  const dirty = editing && !!note && draft !== note.markdown;
-  const blocker = useBlocker(dirty || saving);
-
-  useEffect(() => {
-    if (!dirty && !saving) return;
-    const unload = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", unload);
-    return () => window.removeEventListener("beforeunload", unload);
-  }, [dirty, saving]);
-
+  // Drafts are filed under the course's own id, so the note waits for it.
+  const courseInfo = useRef<Promise<CourseDetail> | null>(null);
   const loadDeck = useCallback(() => {
     setError(null);
-    data.course(courseId).then(setCourse, () => setCourse(null));
+    courseInfo.current = data.course(courseId);
+    courseInfo.current.then(setCourse, () => {
+      courseInfo.current = null;
+      setCourse(null);
+    });
     data
       .deck(courseId, deckId)
       .then(setDeck, (reason) => setError(errorMessage(reason)));
@@ -278,12 +272,10 @@ export function Reader() {
   useEffect(loadDeck, [loadDeck]);
 
   // A finished job may have written this page's note, its check or the slides themselves.
-  const editingRef = useRef(false);
-  editingRef.current = editing;
   const { jobs, start, cancel } = useJobs(courseId, (done) => {
     loadDeck();
     transcripts.clear();
-    if (!editingRef.current) setAttempt((old) => old + 1);
+    if (!session.state.open) setAttempt((old) => old + 1);
     if (done.state === "failed" && done.params?.slides)
       toast.error("沒有完成", { description: done.error || done.message });
   });
@@ -328,67 +320,39 @@ export function Reader() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: another page starts clean
   useEffect(() => {
     setNote(null);
-    setEditing(false);
+    session.leave();
     setSavedAt(null);
     setSelection(undefined);
     setRegion(undefined);
     setPicking(false);
     setTranscript(null);
-    setConflict(undefined);
-    setUnkept(false);
   }, [courseId, deckId, slideIndex]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` asks for the note again
+  // biome-ignore lint/correctness/useExhaustiveDependencies: per page; `attempt` asks for the note again
   useEffect(() => {
     let active = true;
     setNoteError(null);
     const load = async () => {
-      const value = await data.note(courseId, deckId, slideIndex);
-      const parts = draftOf(courseId, deckId, slideIndex);
-      const kept = data.editable
-        ? (keptDraft(parts) ?? (await adoptDraft(parts)))
-        : null;
+      const [value, key] = await Promise.all([
+        data.note(courseId, deckId, slideIndex),
+        data.editable
+          ? (courseInfo.current ?? data.course(courseId)).then(
+              ({ info }) => info.uid ?? info.id,
+            )
+          : "",
+      ]);
       // Someone who is already typing keeps their text.
-      if (!active || editingRef.current) return;
+      if (!active || session.state.open) return;
+      courseKey.current = key;
       setNote(value);
-      setDraft(value.markdown);
-      onto.current = value.version;
-      if (!kept) return;
-      if (kept.markdown === value.markdown) {
-        keepDraft(parts, null);
-        return;
-      }
-      setDraft(kept.markdown);
-      // Still the version it was written on: if the note changed since, saving asks which one to keep.
-      onto.current = kept.version;
-      setTab("note");
-      setEditing(true);
-      toast("已還原上次沒儲存的修改", {
-        description:
-          kept.version === value.version
-            ? undefined
-            : STRINGS["zh-TW"].draftChanged,
-      });
+      if (!data.editable) return;
+      const free = () => active;
+      await reopen(page(key), value, free, () => setTab("note"));
     };
     load().catch((reason) => active && setNoteError(errorMessage(reason)));
     return () => {
       active = false;
     };
-  }, [courseId, deckId, slideIndex, setDraft, attempt]);
-
-  /** Backs the draft up on every change, so not even the last keystroke before a reload is lost. */
-  const backUp = (markdown: string, base: string) =>
-    setUnkept(
-      !keepDraft(
-        draftOf(courseId, deckId, slideIndex),
-        markdown === base ? null : { markdown, base, version: onto.current },
-      ),
-    );
-  const change = (markdown: string) => {
-    setDraft(markdown);
-    if (editingRef.current && note) backUp(markdown, note.markdown);
-  };
-  const dropDraft = () =>
-    keepDraft(draftOf(courseId, deckId, slideIndex), null);
+  }, [courseId, deckId, slideIndex, attempt]);
 
   const digest = useMemo(() => note && noteDigest(note.markdown), [note]);
 
@@ -465,46 +429,8 @@ export function Reader() {
   const openAgent = () => setAgent(true);
   const source = useMemo(() => ({ courseId, deckId }), [courseId, deckId]);
 
-  const save = async () => {
-    if (!editing || saving || !data.editable) return false;
-    setSaving(true);
-    try {
-      // A pasted image is a placeholder until its upload finishes; saving it would lose the image.
-      while (uploads.current.size)
-        await Promise.allSettled([...uploads.current]);
-      const markdown = draftRef.current;
-      if (UPLOAD_PLACEHOLDER.test(markdown)) {
-        toast.error("筆記裡還有沒上傳完成的圖片", {
-          description: "刪掉「上傳中」那一行，或重新貼上圖片後再儲存。",
-        });
-        return false;
-      }
-      // Saving marks the note `edited` (generation never overwrites it again), so only save real changes.
-      if (markdown === note?.markdown) return true;
-      const { meta, version } = await data.saveNote(
-        courseId,
-        deckId,
-        slideIndex,
-        markdown,
-        onto.current,
-      );
-      showSaved({ markdown, meta, version });
-      // Anything typed while the request was on its way is still unsaved.
-      if (draftRef.current === markdown) dropDraft();
-      else backUp(draftRef.current, markdown);
-      setSavedAt(new Date());
-      return true;
-    } catch (reason) {
-      if (reason instanceof ConflictError) setConflict(reason.current);
-      else toast.error("儲存失敗", { description: errorMessage(reason) });
-      return false;
-    } finally {
-      setSaving(false);
-    }
-  };
   /** Takes over what is saved now, here and in the page list. */
   const showSaved = (saved: Saved | null) => {
-    onto.current = saved?.version ?? null;
     setNote((old) => ({ ...(old ?? emptyNote()), ...(saved ?? emptyNote()) }));
     setDeck(
       (old) =>
@@ -524,71 +450,44 @@ export function Reader() {
         },
     );
   };
-  const resolveConflict = (choice: "mine" | "theirs" | "both") => {
-    if (conflict === undefined) return;
-    const mine = draftRef.current;
-    setConflict(undefined);
-    if (choice === "mine") {
-      onto.current = conflict?.version ?? null;
-      void save();
-      return;
-    }
-    showSaved(conflict);
-    const saved = conflict?.markdown ?? "";
-    if (choice === "both") {
-      const both = bothVersions(mine, saved);
-      setDraft(both);
-      backUp(both, saved);
-      return;
-    }
-    dropDraft();
-    setDraft(saved);
-    closeEditor();
-    const { replaced, undo } = STRINGS["zh-TW"].conflict;
-    toast(replaced, {
-      duration: 10_000,
-      action: {
-        label: undo,
-        onClick: () => {
-          const parts = draftOf(courseId, deckId, slideIndex);
-          keepDraft(parts, {
-            markdown: mine,
-            base: saved,
-            version: conflict?.version ?? null,
-          });
-          // Reading the page again opens the draft in the editor.
-          go(slideIndex);
-          setAttempt((old) => old + 1);
-        },
-      },
-    });
+  const pageNow = useRef("");
+  pageNow.current = `${courseId}/${deckId}/${slideIndex}`;
+  const courseKey = useRef("");
+  /** This page's note, for the editor. */
+  const page = (key: string): Target<Saved> => {
+    const shown = pageNow.current;
+    return {
+      parts: ["note", key, deckId, slideIndex],
+      write: (markdown, version) =>
+        answered(
+          data
+            .saveNote(courseId, deckId, slideIndex, markdown, version)
+            .then((saved) => {
+              if (pageNow.current === shown) setSavedAt(new Date());
+              return { ...saved, markdown };
+            }),
+        ),
+      show: (saved) => pageNow.current === shown && showSaved(saved),
+    };
   };
   const saveRef = useRef(save);
-  const startEditing = (markdown: string) => {
-    setDraft(markdown);
-    onto.current = note?.version ?? null;
+  const startEditing = (now: Note) => {
     setSlideOpen(false);
-    setEditing(true);
+    edit(page(courseKey.current), {
+      markdown: now.markdown,
+      version: now.version ?? null,
+    });
   };
-  const closeEditor = () => {
-    setEditing(false);
-    // The button that opened the editor comes back once the header has rendered.
+  // The button that opened the editor comes back once the header has rendered.
+  const focusEdit = () =>
     requestAnimationFrame(() => editButton.current?.focus());
+  const closeEditor = () => {
+    session.discard();
+    focusEdit();
   };
 
-  const uploads = useRef(new Set<Promise<unknown>>());
-  const [uploading, setUploading] = useState(0);
-  const uploadImage = (file: File, signal: AbortSignal) => {
-    const request = data.uploadAsset(courseId, deckId, file, signal);
-    uploads.current.add(request);
-    setUploading(uploads.current.size);
-    const settle = () => {
-      uploads.current.delete(request);
-      setUploading(uploads.current.size);
-    };
-    request.then(settle, settle);
-    return request;
-  };
+  const uploadImage = (file: File, signal: AbortSignal) =>
+    session.track(data.uploadAsset(courseId, deckId, file, signal));
   saveRef.current = save;
 
   const closeAgent = () => {
@@ -716,6 +615,8 @@ export function Reader() {
         )}
       </AppShell>
     );
+  const title = slideTitle(current);
+  const pageName = slideName(current);
 
   if (slideIndex !== current.index)
     return (
@@ -769,10 +670,10 @@ export function Reader() {
             pinned && (editing ? "max-[374px]:invisible" : "invisible"),
           )}
         >
-          <span className="nums mr-1.5 text-muted-foreground">
+          <span className={cn("nums mr-1.5", title && "text-muted-foreground")}>
             第 {slideIndex} 頁
           </span>
-          <span className="font-medium">{current.title}</span>
+          <span className="font-medium">{title}</span>
         </p>
         <div className="flex shrink-0 items-center gap-0.5">
           {pinned && editing && !videoPlayer && (
@@ -955,11 +856,13 @@ export function Reader() {
           )}
         >
           <div className="min-w-0 flex-1">
-            <p className="nums text-[0.75rem] text-muted-foreground">
-              第 {slideIndex} 頁
-            </p>
+            {title && (
+              <p className="nums text-[0.75rem] text-muted-foreground">
+                第 {slideIndex} 頁
+              </p>
+            )}
             <h1 className="mt-0.5 text-[1.0625rem] leading-snug font-semibold text-pretty">
-              {current.title}
+              {title || pageName}
             </h1>
           </div>
           {status && (hasNote || editing) && (
@@ -976,7 +879,7 @@ export function Reader() {
               size="sm"
               className="mt-0.5"
               onClick={() => {
-                startEditing(note.markdown);
+                startEditing(note);
                 setTab("note");
               }}
             >
@@ -1127,11 +1030,12 @@ export function Reader() {
           </div>
         )}
       </header>
-      {editing && note ? (
+      {open && note ? (
         <Suspense fallback={<LoadingState label="開啟編輯器" />}>
           <NoteEditor
-            value={draft}
-            onChange={change}
+            value={open.markdown}
+            pending={session.pending}
+            onChange={session.change}
             onSave={() => void saveRef.current()}
             source={source}
             playback={playback}
@@ -1221,7 +1125,7 @@ export function Reader() {
                         <Button
                           variant="outline"
                           onClick={() => {
-                            startEditing(note.markdown);
+                            startEditing(note);
                           }}
                         >
                           <Pencil /> 自己寫
@@ -1273,7 +1177,7 @@ export function Reader() {
       data={data}
       courseId={courseId}
       source={source}
-      slideLabel={`第 ${slideIndex} 頁 ${current.title}`}
+      slideLabel={pageName}
       context={{
         deck: deckId,
         slide: slideIndex,
@@ -1360,7 +1264,7 @@ export function Reader() {
         </div>
       )}
       {mobile && mobilePane === "agent" && (
-        <h1 className="sr-only">{current.title}</h1>
+        <h1 className="sr-only">{title || pageName}</h1>
       )}
       <div className="flex min-h-0 flex-1">
         {mobile ? (
@@ -1430,11 +1334,11 @@ export function Reader() {
           open={zoomed}
           onOpenChange={setZoomed}
           label={`第 ${slideIndex} 頁`}
-          caption={`第 ${slideIndex} 頁 ${current.title}`}
+          caption={pageName}
         >
           <img
             src={current.image}
-            alt={current.title}
+            alt={pageName}
             className="mx-auto max-h-full max-w-full object-contain"
           />
         </Lightbox>
@@ -1448,13 +1352,16 @@ export function Reader() {
         onConfirm={regenerate}
       />
       <ConflictDialog
-        mine={draft}
+        mine={open?.markdown ?? ""}
         theirs={conflict}
         busy={saving}
-        onMine={() => resolveConflict("mine")}
-        onTheirs={() => resolveConflict("theirs")}
-        onBoth={() => resolveConflict("both")}
-        onClose={() => setConflict(undefined)}
+        onMine={() => resolve("mine")}
+        onTheirs={() => {
+          resolve("theirs");
+          focusEdit();
+        }}
+        onBoth={() => resolve("both")}
+        onClose={() => session.postpone()}
       />
       <Dialog open={discarding} onOpenChange={setDiscarding}>
         <DialogContent showClose={false}>
@@ -1469,8 +1376,6 @@ export function Reader() {
             <Button
               variant="destructive"
               onClick={() => {
-                dropDraft();
-                setDraft(note?.markdown ?? "");
                 setDiscarding(false);
                 closeEditor();
               }}
@@ -1501,9 +1406,7 @@ export function Reader() {
               variant="outline"
               disabled={saving}
               onClick={() => {
-                dropDraft();
-                // Stops the pending backup from writing the draft again.
-                setEditing(false);
+                session.discard();
                 blocker.proceed?.();
               }}
             >

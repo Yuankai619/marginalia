@@ -6,17 +6,10 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
-import type { Saved } from "@/lib/adapter";
 import { commonLines } from "@/lib/diff";
+import type { Text } from "@/lib/drafts";
 import { STRINGS, type Strings } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-
-/** Both texts one after the other, for when the user wants to combine them by hand. */
-export const bothVersions = (
-  mine: string,
-  theirs: string,
-  heading = STRINGS["zh-TW"].conflict.otherVersion,
-) => `${mine.trimEnd()}\n\n---\n\n## ${heading}\n\n${theirs}`;
 
 /** The text was saved somewhere else since this edit began: show both and let the user choose. Closing keeps editing. */
 export function ConflictDialog({
@@ -31,7 +24,7 @@ export function ConflictDialog({
 }: {
   mine: string;
   /** What is saved now; null when it was deleted, undefined when there is no conflict. */
-  theirs: Saved | null | undefined;
+  theirs: Text | null | undefined;
   busy: boolean;
   labels?: Strings["conflict"];
   onMine: () => void;

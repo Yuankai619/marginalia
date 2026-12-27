@@ -72,9 +72,12 @@ const NAMES: Record<string, string> = {
   review: "檢查筆記",
   exam: "產生講義與模擬考",
   export: "匯出網站",
+  recording: "處理錄製",
 };
-/** Whether asking for the same job again is enough. Kinds this page does not know bring their own way to retry. */
-export const jobRetryable = (job: Job) => job.kind in NAMES;
+/** Whether asking for the same job again is enough. An export has to be confirmed again, a recording is retried from
+ * its own page, and kinds this page does not know bring their own way. */
+export const jobRetryable = (job: Job) =>
+  job.kind in NAMES && !["export", "recording"].includes(job.kind);
 /** The request that repeats a job. */
 export function jobRequest(job: Job): JobRequest {
   const { decks, videos, slides, options } = job.params ?? {};

@@ -658,6 +658,7 @@ const mock: DataAdapter = {
       exams: [],
       videos: [],
     },
+    version: "mock",
     latest: null,
   }),
   transcript: async () => ({

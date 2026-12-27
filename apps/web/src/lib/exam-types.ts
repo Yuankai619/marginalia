@@ -76,6 +76,8 @@ export type ExamOptions = {
 };
 export type ExamInfo = {
   id: string;
+  /** Stays with it when it is renamed; another one made later under the same id has its own. */
+  uid?: string;
   title: string;
   createdAt?: string;
   updatedAt?: string;

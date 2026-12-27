@@ -8,6 +8,7 @@ import {
 } from "@/components/ui/dialog";
 import { Field } from "@/components/ui/input";
 import { RetryButton } from "@/components/ui/states";
+import { HttpError } from "@/lib/adapter";
 import { data } from "@/lib/data";
 import type { CourseDetail, ExportInfo, JobRequest } from "@/lib/types";
 import { errorMessage } from "@/lib/utils";
@@ -36,7 +37,7 @@ export function ExportDialog({
   const [urls, setUrls] = useState<Record<string, string>>({});
   const [info, setInfo] = useState<ExportInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
-  /** What the user took out: "transcripts", "speakerNotes", "edited" or an exam's id as "exam:<id>". */
+  /** What the user took out: "transcripts", "speakerNotes", "edited", "editedSections" or an exam as "exam:<id>". */
   const [without, setWithout] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,14 +76,18 @@ export function ExportDialog({
           .filter(([, url]) => url),
       );
       await data.updateCourse(courseId, { videoUrls });
+      // The version is of the list shown here: the server refuses to publish anything else.
       await onStart({
         kind: "export",
         options: {
+          version: info.version,
+          videoUrls,
           base: folder(base),
           exclude: {
             transcripts: without.includes("transcripts"),
             speakerNotes: without.includes("speakerNotes"),
             edited: without.includes("edited"),
+            editedSections: without.includes("editedSections"),
             exams: without
               .filter((key) => key.startsWith("exam:"))
               .map((key) => key.slice(5)),
@@ -91,12 +96,19 @@ export function ExportDialog({
       });
       onClose();
     } catch (reason) {
-      setError(errorMessage(reason));
+      if (reason instanceof HttpError && reason.status === 409) {
+        setError("課程內容剛剛有變動，上面已經更新。請看過再開始匯出。");
+        setInfo(null);
+        look();
+      } else setError(`無法開始：${errorMessage(reason)}`);
     } finally {
       setBusy(false);
     }
   };
   const contents = info?.contents;
+  const ownSections = contents?.exams
+    .filter((exam) => !without.includes(`exam:${exam.id}`))
+    .reduce((sum, exam) => sum + exam.editedSections, 0);
   const choices: [key: string, label: string][] = contents
     ? [
         ...(contents.transcripts
@@ -113,17 +125,24 @@ export function ExportDialog({
         ...(contents.editedNotes
           ? [["edited", `你自己編輯過的筆記（${contents.editedNotes} 頁）`]]
           : []),
+        ...(ownSections
+          ? [["editedSections", `你自己編輯過的講義（${ownSections} 節）`]]
+          : []),
         ...contents.exams
           .filter((exam) => exam.sections || exam.questions)
-          .map((exam) => [
-            `exam:${exam.id}`,
-            `考前複習「${exam.title}」（${[
-              exam.sections && `${exam.sections} 節講義`,
+          .map((exam) => {
+            const sections =
+              exam.sections -
+              (without.includes("editedSections") ? exam.editedSections : 0);
+            const parts = [
+              sections && `${sections} 節講義`,
               exam.questions && `${exam.questions} 題和解答`,
-            ]
-              .filter(Boolean)
-              .join("、")}）`,
-          ]),
+            ].filter(Boolean);
+            return [
+              `exam:${exam.id}`,
+              `考前複習「${exam.title}」（${parts.join("、") || "只剩你編輯過的講義，不會放上去"}）`,
+            ];
+          }),
       ].map(([key, label]) => [key, label])
     : [];
   const withheld = contents?.exams.filter((exam) => exam.withheld) ?? [];
@@ -172,6 +191,8 @@ export function ExportDialog({
                   <p>
                     {contents.decks} 份投影片（{contents.slides} 頁）和{" "}
                     {contents.notes} 頁筆記
+                    {contents.videos.length > 0 &&
+                      `，以及 ${contents.videos.length} 部錄影的名稱、日期和對應的頁面`}
                   </p>
                   {choices.map(([key, label]) => (
                     <label key={key} className="flex items-start gap-2.5">
@@ -245,7 +266,7 @@ export function ExportDialog({
           )}
           {error && (
             <p role="alert" className="text-[0.8125rem] text-destructive">
-              無法開始：{error}
+              {error}
             </p>
           )}
           <div className="flex justify-end gap-2">
