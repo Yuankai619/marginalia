@@ -1,0 +1,3 @@
+[env]
+# fontconfig is loaded at runtime, so building needs no libfontconfig headers.
+RUST_FONTCONFIG_DLOPEN = "1"

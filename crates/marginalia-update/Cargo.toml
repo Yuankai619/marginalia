@@ -1,0 +1,34 @@
+[package]
+name = "marginalia-update"
+description = "Finds, verifies and installs new versions of the desktop app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "marginalia-updater"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+log.workspace = true
+minisign-verify = "0.3"
+reqwest = { workspace = true, features = ["stream", "system-proxy"] }
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+minisign = "0.11"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
