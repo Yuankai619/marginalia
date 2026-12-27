@@ -26,13 +26,14 @@ import json
 import os
 import re
 import secrets
-import threading
 import unicodedata
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from threading import RLock
 from typing import Any, BinaryIO
+from weakref import WeakValueDictionary
 
 from . import config
 
@@ -152,9 +153,6 @@ def move_output(source: Path, target: Path) -> None:
             raise FileExistsError(target.name)
 
 
-_course_locks: dict[str, threading.RLock] = {}
-_course_locks_guard = threading.Lock()
-
 
 def slide_name(index: int) -> str:
     if not isinstance(index, int) or index < 1:
@@ -175,6 +173,15 @@ def confined_path(root: Path, path: Path) -> Path:
     return resolved
 
 
+_locks = WeakValueDictionary()
+_locks_guard = RLock()
+
+
+def path_lock(directory: Path):
+    with _locks_guard:
+        return _locks.setdefault(directory, RLock())
+
+
 class Course:
     def __init__(self, course_id: str):
         if not re.fullmatch(r"[\w.-]+", course_id) or course_id.startswith("."):
@@ -184,7 +191,10 @@ class Course:
 
     @property
     def dir(self) -> Path:
-        return confined_path(config.COURSES_DIR, self._dir)
+        path = confined_path(config.COURSES_DIR, self._dir)
+        if path.is_relative_to(config.COURSES_DIR.resolve() / ".recordings"):
+            raise ValueError("Private recording data is not a course")
+        return path
 
     def path(self, *parts: str) -> Path:
         root = self.dir
@@ -248,10 +258,9 @@ class Course:
     def review_path(self, deck: str, index: int) -> Path:
         return self.path(config.GENERATED, "reviews", validate_id(deck), f"{slide_name(index)}.json")
 
-    def locked(self) -> threading.RLock:
+    def locked(self) -> RLock:
         """Held around every read-modify-write of course.json, manifest.json and alignment.json in this process."""
-        with _course_locks_guard:
-            return _course_locks.setdefault(str(self.dir), threading.RLock())
+        return path_lock(self.dir)
 
     # metadata
     def exists(self) -> bool:

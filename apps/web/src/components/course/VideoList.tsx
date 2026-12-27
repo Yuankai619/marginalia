@@ -1,6 +1,8 @@
 import { AudioLines, Film, Play } from "lucide-react";
+import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { type MenuAction, MoreMenu } from "@/components/ui/menu";
+import { data } from "@/lib/data";
 import type { Video } from "@/lib/types";
 
 const duration = (seconds: number) => {
@@ -36,7 +38,17 @@ export function VideoList({
             />
             <div className="min-w-0 flex-1">
               <p className="text-[0.84375rem] font-medium [overflow-wrap:anywhere]">
-                {video.title}
+                {data.mode === "local" &&
+                /^rec-[a-f0-9]{32}$/.test(video.id) ? (
+                  <Link
+                    className="rounded-[4px] text-brand outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring/40"
+                    to={`/record/${video.id.slice(4)}`}
+                  >
+                    {video.title}
+                  </Link>
+                ) : (
+                  video.title
+                )}
               </p>
               <p className="nums flex flex-wrap gap-x-3 text-[0.75rem] text-muted-foreground">
                 {video.date && <span>{video.date.replaceAll("-", "/")}</span>}

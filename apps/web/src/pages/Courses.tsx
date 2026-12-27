@@ -2,6 +2,7 @@ import {
   BookOpen,
   Film,
   Library,
+  Mic,
   Plus,
   Presentation,
   Search,
@@ -10,7 +11,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { AppShell } from "@/components/AppShell";
 import { TrashList } from "@/components/course/TrashList";
-import { Button } from "@/components/ui/button";
+import { Button, ButtonLink } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Field } from "@/components/ui/input";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
@@ -111,11 +112,20 @@ export function Courses() {
               投影片、錄影和筆記放在一起讀
             </p>
           </div>
-          {/* The empty page has its own, in the middle of it. */}
-          {data.editable && (!!courses?.length || error) && (
-            <Button onClick={() => setCreating(true)}>
-              <Plus /> 新增課程
-            </Button>
+          {data.editable && (
+            <div className="flex flex-wrap gap-2">
+              {data.mode === "local" && (
+                <ButtonLink variant="outline" to="/record">
+                  <Mic /> 錄製
+                </ButtonLink>
+              )}
+              {/* The empty page has its own, in the middle of it. */}
+              {(!!courses?.length || error) && (
+                <Button onClick={() => setCreating(true)}>
+                  <Plus /> 新增課程
+                </Button>
+              )}
+            </div>
           )}
         </div>
         {courses && courses.length > 3 && (

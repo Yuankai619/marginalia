@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { LoadingState } from "./components/ui/states";
+import { data } from "./lib/data";
 import { CourseHome } from "./pages/CourseHome";
 import { Courses } from "./pages/Courses";
 
@@ -12,10 +13,42 @@ const Exam = lazy(() =>
   import("./pages/Exam").then((m) => ({ default: m.Exam })),
 );
 
+const Recordings = lazy(() => import("./recordings/Recordings"));
+const Results = lazy(() => import("./recordings/Results"));
+const Library = lazy(() => import("./recordings/Library"));
+
 export function App() {
   return (
     <Routes>
       <Route path="/" element={<Courses />} />
+      {data.mode === "local" && (
+        <>
+          <Route
+            path="/record"
+            element={
+              <Suspense fallback={<LoadingState />}>
+                <Recordings />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/record/:id"
+            element={
+              <Suspense fallback={<LoadingState />}>
+                <Results />
+              </Suspense>
+            }
+          />
+          <Route
+            path="/voiceprints"
+            element={
+              <Suspense fallback={<LoadingState />}>
+                <Library />
+              </Suspense>
+            }
+          />
+        </>
+      )}
       <Route path="/c/:courseId" element={<CourseHome />} />
       <Route
         path="/c/:courseId/d/:deckId/:slide"

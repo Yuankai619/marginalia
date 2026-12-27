@@ -20,7 +20,7 @@ from .store import Course, list_courses, read_json, write_json
 Job = dict[str, Any]
 Listener = Callable[[Job], Awaitable[None] | None]
 log = logging.getLogger(__name__)
-CPU_KINDS = {"render", "align", "transcribe", "pipeline"}
+CPU_KINDS = {"recording", "render", "align", "transcribe", "pipeline"}
 
 
 def _now() -> str:
@@ -106,7 +106,7 @@ class JobRunner:
             "review",
             "exam",
             "export",
-        }:
+        } and not (kind == "recording" and "recording" in params):
             raise ValueError("不支援的工作種類")
         job: Job = {
             "id": uuid.uuid4().hex,
@@ -228,6 +228,10 @@ class JobRunner:
 
             options = params.get("options") or {}
             await asyncio.to_thread(site_export.build_site, course, job["id"], options, checked)
+        elif kind == "recording":
+            from .recordings.analyze import process
+
+            await asyncio.to_thread(process, course, params["recording"], checked)
         elif kind == "exam":
             from .exam import run
             from .exam.context import Engine

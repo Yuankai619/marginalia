@@ -179,6 +179,8 @@ def _scan(course: Course, titles: dict[str, str]) -> dict:
                 **extra,
             }
             taken.add(entry["id"])
+            if re.fullmatch(r"rec-[0-9a-f]{32}", p.stem):
+                entry["date"] = prev.get("date") or guess_date("", p.stat().st_mtime)
             unchanged = all(prev.get(key) == entry[key] for key in ("size", "mtimeNs"))
             entry["duration"] = prev.get("duration") if unchanged and prev.get("duration") else _duration(p)
             videos.append(entry)

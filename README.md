@@ -8,6 +8,7 @@ Marginalia turns lecture slides and recordings into study notes, with each expla
 
 ![Reader with synthetic demo content: slides, highlighted notes, Mermaid, and the study assistant](docs/images/reader.png)
 
+- Record a microphone or a shared screen with sound. Recover interrupted captures and identify speakers locally.
 - Read slides and editable notes side by side.
 - Click timestamps in notes to jump to the lecture video.
 - Match slides across recordings: one video can cover several decks, and one deck can span several videos.
@@ -126,6 +127,25 @@ uv run marginalia process operating-system --deck l1-operating-systems-a-recap
 
 That deck ID is an example: replace it with one in your manifest. Rendering is reused when current. `process` reuses completed transcripts only when their recorded source path, size, and modification time match the source file; changed sources and legacy transcripts without a fingerprint are transcribed again. Rerunning also fills in missing notes. It aligns against all course videos even when a single deck is selected. The pipeline includes the note writer; automated review is not invoked by the CLI `process` command.
 
+### Record a class or meeting
+
+In the local web app, open **錄製**. Choose **只錄麥克風** for an in-person class or **畫面與聲音**
+for a meeting. Share the meeting tab with tab audio enabled, speak and play audio to check
+both meters. Availability depends on the browser and OS. Use localhost or a secure origin.
+Get participants' consent before recording or saving a voiceprint.
+
+Leave the course selector at its default to create a course on start. After stopping, review
+playback and the speaker transcript, correct roles, or opt in to saving a named voiceprint
+for future matching. **聲紋庫** manages names, merges and deletion. **改名或移動** lets you
+move a recording before aligning slides. Add the deck and use the normal note pipeline.
+
+For an interrupted capture, return to **錄製** in the same browser profile and select
+**復原並儲存**. Unsent chunks live in IndexedDB until acknowledged. The last unflushed
+seconds may be lost. Keep enough disk space for the recording and remux. See the
+[recording contract](docs/architecture.md#local-recording-and-speakers-v1) for recovery,
+local model downloads, privacy and recognition limits. The usual static export **includes
+transcript text**. Check your selected courses before publishing.
+
 ### Access from another device
 
 Bind Vite to this computer's Tailscale IP, replacing the example with your own:
@@ -226,6 +246,7 @@ Set environment variables before starting the backend or a CLI command. Backend 
 | --- | --- | --- |
 | `MARGINALIA_ROOT` | Repository root, derived from `config.py` | Base directory used to choose the default courses directory. |
 | `MARGINALIA_COURSES` | `<MARGINALIA_ROOT>/courses` | Directory containing course folders. Prefer an absolute path. |
+| `MARGINALIA_SPEAKER_MODELS` | `~/.cache/marginalia/speakers` | Cache of public, checksum-verified segmentation and voice encoder weights. |
 | `MARGINALIA_WHISPER_MODEL` | `large-v3-turbo` | faster-whisper model name. |
 | `MARGINALIA_WHISPER_THREADS` | `max(1, (os.cpu_count() or 4) - 2)` | CPU threads for Whisper. Use a positive integer. |
 | `MARGINALIA_WRITER_MODEL` | `opus` | Claude model alias for note writing and revision. |
@@ -414,7 +435,7 @@ Once you choose a deck, an agent can run `uv run marginalia process operating-sy
 | `pdftoppm`, `pdfinfo`, or `pdftotext` not found | Install `poppler-utils` on Ubuntu/Debian or `poppler` with Homebrew, then reopen your terminal. |
 | Browser requests return 403 / “不允許此請求來源” | Set `MARGINALIA_ALLOWED_ORIGINS` to include the browser's full origin (scheme, host, and port), then restart the dev server. Use the Tailscale example above for another device. |
 | Claude login/model calls fail | Run `claude auth status`, then `claude auth login` if needed. Check subscription allowance and that the selected model is available to your account. |
-| CUDA unavailable / transcription uses CPU | A GPU is optional. With no usable CUDA device, automatic device selection uses CPU; slower processing is expected. If CUDA libraries are detected but incompatible and startup fails, fix the CTranslate2/CUDA installation; the application does not implement its own retry-on-CPU loop. |
+| CUDA unavailable / transcription uses CPU | A GPU is optional. Linux uses CPU if the CUDA 12 cuBLAS or cuDNN 9 runtime is missing. Incompatible libraries may still require fixing the CUDA installation. See [GPU verification](docs/recording-tests.md#gpu-verification) for ONNX and Whisper. |
 | CPU is saturated | Lower `MARGINALIA_WHISPER_THREADS` before starting a job. Avoid simultaneous transcription runs, including jobs in another checkout. |
 | Port 8765 or 5173 is occupied | Check existing local dev servers. Stop only a server you started, or reuse it. The launcher starts the backend on 8765; Vite normally starts on 5173 but may report a different available port. For a second checkout, use the separate-port recipe below. |
 | Course or deck does not appear | Confirm `materials/` exists under the courses root, rerun `scan`, inspect `generated/manifest.json`, and check `MARGINALIA_COURSES`. |

@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Film,
+  Mic,
   Pencil,
   Presentation,
   Trash2,
@@ -190,6 +191,17 @@ function CoursePage({ courseId }: { courseId: string }) {
     <AppShell
       readOnly={!data.editable}
       crumbs={[{ label: course?.info.title ?? "課程" }]}
+      actions={
+        data.mode === "local" && (
+          <ButtonLink
+            size="sm"
+            variant="outline"
+            to={`/record?course=${encodeURIComponent(courseId)}`}
+          >
+            <Mic /> 錄製
+          </ButtonLink>
+        )
+      }
     >
       {error ? (
         <EmptyState
