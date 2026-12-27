@@ -100,28 +100,21 @@ Run `pnpm` commands from the repository root and `uv run marginalia ...` command
 
 ## Quick start
 
-1. From the repository root, create a course directory:
-
-   ```sh
-   mkdir -p courses/operating-system/materials
-   ```
-
-2. Put your `.pptx` / `.pdf` slides and `.mp4` lecture recordings there. Subfolders and `.zip` bundles work too. Use files you have permission to process.
-3. Scan the files so the course has a manifest:
-
-   ```sh
-   (cd server && uv run marginalia scan operating-system)
-   ```
-
-4. Start the local backend and web app:
+1. Start the local backend and web app from the repository root:
 
    ```sh
    pnpm dev
    ```
 
-5. Open <http://localhost:5173>, choose the course, click **產生筆記** (Generate notes), choose the decks, then click **開始** (Start) and follow the job progress. When processing finishes, open a deck to read its slides and notes.
+2. Open <http://localhost:5173>, click **新增課程** (New course) and name it.
+3. Drop your `.pptx` / `.pdf` slides and `.mp4` lecture recordings on the course page. `.zip` bundles work too. Use files you have permission to process.
+4. Click **產生筆記** (Generate notes), choose the decks, then click **開始產生** (Start). Progress stays visible after a reload, and you can leave the page while it runs. When it finishes, open a deck to read its slides and notes.
 
-The course page also supports drag-and-drop uploads and **重新掃描** (Rescan). The folder-and-scan route above works from the CLI too. Processing can start CPU-intensive transcription and consume your Claude subscription allowance.
+Processing can start CPU-intensive transcription and consume your Claude subscription allowance.
+
+Decks, recordings, exams and whole courses can be renamed or deleted from the **⋯** menus. Deleted items can be restored from the course list for 30 days (they are kept in `courses/.trash/`).
+
+You can also copy files straight into `courses/<course-id>/materials/`, subfolders included, then use **重新掃描資料夾** (Rescan folder) on the course page or `(cd server && uv run marginalia scan <course-id>)`.
 
 To process a deck from the CLI, first find its ID in `courses/operating-system/generated/manifest.json`, then run from `server/`:
 
@@ -129,7 +122,7 @@ To process a deck from the CLI, first find its ID in `courses/operating-system/g
 uv run marginalia process operating-system --deck l1-operating-systems-a-recap
 ```
 
-That deck ID is an example: replace it with one in your manifest. Rendering is reused when current. `process` reuses completed transcripts only when their recorded source path, size, and modification time match the source file; changed sources and legacy transcripts without a fingerprint are transcribed again. Rerunning also fills in missing notes. It aligns against all course videos even when a single deck is selected. The pipeline now includes the note writer; automated review is separate and is not invoked by `process`.
+That deck ID is an example: replace it with one in your manifest. Rendering is reused when current. `process` reuses completed transcripts only when their recorded source path, size, and modification time match the source file; changed sources and legacy transcripts without a fingerprint are transcribed again. Rerunning also fills in missing notes. It aligns against all course videos even when a single deck is selected. The pipeline includes the note writer; automated review is not invoked by the CLI `process` command.
 
 ### Access from another device
 
@@ -335,11 +328,11 @@ Note format v2 adds Mermaid diagrams, `==highlight==`, bold terms, GitHub alerts
 In local mode, click **編輯** (Edit) on a note to open the CodeMirror Markdown editor. Type Markdown directly or use the toolbar for bold text, highlights, headings, lists, callouts, tables, and Mermaid diagrams. Choose **編輯** / **預覽** (Edit / Preview); **並排** (Split) is available when the notes pane is wide enough. The preview uses the same renderer as the reader.
 
 - Save with **儲存** or Ctrl+S (Cmd+S on macOS). Ctrl+B adds bold; Ctrl+Shift+H wraps selected text in `==highlight==` (use Cmd instead of Ctrl on macOS).
-- Paste or drop a PNG/JPG/WebP/SVG, or use **插入圖片** (Insert image). The editor uploads it to the deck's `assets/` folder and inserts its Markdown path. Files must match their type and be at most 10 MB. Wait for uploads to finish before saving; leaving a page offers to save or discard the draft.
+- Paste or drop a PNG/JPG/WebP/SVG, or use **插入圖片** (Insert image). The editor uploads it to the deck's `assets/` folder and inserts its Markdown path. Files must match their type and be at most 10 MB. Wait for uploads to finish before saving; leaving a page offers to save or discard the draft. Unsaved text also survives a reload or a closed tab in the same browser.
 - While editing, keep a recording open and play or scrub it to update **插入目前時間** (Insert current time). The toolbar inserts a link to the player's reported position.
 - **完成** (Done) returns to reading. Unsaved changes trigger a confirmation when you leave; saved notes become `edited` and are protected from generation.
 
-Use the **筆記檢查** (Note checks) tab to read review findings as cards: issues that still need attention, automatically fixed findings, and small suggestions. The tab indicates incomplete checks and hides findings for an outdated note. Automatic review is a separate job; this tab displays its results.
+Use the **筆記檢查** (Note checks) tab to read review findings as cards: issues that still need attention, automatically fixed findings, and small suggestions. The tab indicates incomplete checks and hides findings for an outdated note. Tick **寫完後再檢查一遍** (Check after writing) when generating notes to run the checks; this tab displays their results.
 
 ## The agent panel
 
@@ -357,7 +350,9 @@ The backend supplies context from the current course: visible slides, speaker no
 
 ## Deploying a static reader
 
-From the repository root, install the dependencies described above, then build:
+To share one course, choose **匯出網站** (Export website) from the course page's **⋯** menu. It builds the read-only site as a ZIP; unzip it on any static host. The dialog asks for the hosting path and, optionally, public video URLs.
+
+To export several courses or script it, install the dependencies described above and build from the repository root:
 
 ```sh
 pnpm build
@@ -388,7 +383,7 @@ Omit course IDs to export all courses. The output must have no existing `data/` 
 
 The export includes visible decks, slide images and thumbnails, completed notes with their public status, referenced note images, final transcripts, and alignment ranges. It excludes `hiddenDecks`, unfinished/partial notes and transcripts, review records, chat history, local source paths, original `materials/`, and lecture video binaries. Note images are checked again during export, including SVG validation. Metadata is explicitly allowlisted; lesson text and authored note content remain as written, so inspect the snapshot and teaching-material rights before publishing.
 
-For playback, set `videoUrls` in `course.json`, mapping video IDs to directly playable public HTTPS URLs. Local/private IPs, local hostnames, Tailscale names, and URLs with embedded credentials are excluded. Without an accepted public URL, timestamps appear as text. The exporter never downloads media.
+For playback, set the public video URLs in the export dialog or `videoUrls` in `course.json`, mapping video IDs to directly playable public HTTPS URLs. Local/private IPs, local hostnames, Tailscale names, and URLs with embedded credentials are excluded. Without an accepted public URL, timestamps appear as text. The exporter never downloads media.
 
 To run the browser regression against actual exported synthetic courses:
 
@@ -421,7 +416,7 @@ Once you choose a deck, an agent can run `uv run marginalia process operating-sy
 | CPU is saturated | Lower `MARGINALIA_WHISPER_THREADS` before starting a job. Avoid simultaneous transcription runs, including jobs in another checkout. |
 | Port 8765 or 5173 is occupied | Check existing local dev servers. Stop only a server you started, or reuse it. The launcher starts the backend on 8765; Vite normally starts on 5173 but may report a different available port. For a second checkout, use the separate-port recipe below. |
 | Course or deck does not appear | Confirm `materials/` exists under the courses root, rerun `scan`, inspect `generated/manifest.json`, and check `MARGINALIA_COURSES`. |
-| Alignment points to the wrong page | In local mode, expand the course's **錄影與投影片的對應** (Recording/slide mapping) timeline, click the relevant segment, and enter the correct slide number. Saved manual segments survive reruns. The current editor changes the page within the existing deck; cross-deck correction is supported by the API contract but needs further UI integration. |
+| Alignment points to the wrong page | On the course page, open **錄影和投影片的對應** (Recording/slide mapping), choose **列出每一段** (List every segment), and use **修正** (Correct) to pick the right deck and page. Saved corrections survive reruns. |
 | Static site shows missing courses or broken video links | Run the root `pnpm build` and inspect `dist/data/courses.json`. Check `MARGINALIA_COURSES`, `VITE_BASE_PATH`, the host route fallback, and public HTTPS `videoUrls`. |
 
 ## Development
@@ -449,7 +444,7 @@ pnpm check
 (cd server && uv run ruff check . && uv run pytest -q)
 ```
 
-[CI](.github/workflows/ci.yml) runs on PRs and pushes to `main`: backend dependency sync, Ruff, and pytest; frontend install, check, and build on Node 22 when the web package exists. Backend lint failures fail CI. The frontend check runs Biome, TypeScript, and unit tests for video links and note formatting/review records. For fixture-based browser regression coverage, see [apps/web/README.md](apps/web/README.md); it uses an existing Playwright installation and does not call models or process real courses.
+[CI](.github/workflows/ci.yml) runs on PRs and pushes to `main`: backend dependency sync, Ruff, and pytest; frontend install, check, and build on Node 22 when the web package exists. Backend lint failures fail CI. The frontend check runs Biome, TypeScript, and unit tests for video links, note formatting/review records, job progress and kept drafts. For fixture-based browser regression coverage, see [apps/web/README.md](apps/web/README.md); it uses an existing Playwright installation and does not call models or process real courses.
 
 ## License
 

@@ -204,18 +204,24 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | --- | --- | --- | --- |
 | GET | `/api/health` | | `{mode:"local", version}` |
 | GET | `/api/courses` | | `[{id,title,subtitle,deckCount,videoCount,updatedAt}]` |
-| POST | `/api/courses` | `{id?, title}` | course |
-| GET | `/api/courses/{c}` | | `{info, decks:[deck], videos:[video], status}` |
+| POST | `/api/courses` | `{id?, title}` | course; 409 when another course has this title. Without `id`, a taken slug gets a number |
+| GET | `/api/courses/{c}` | | `{info, decks:[deck], videos:[video], status}`; each deck adds `noteCount`, each video `transcriptStatus: "done"|"pending"` |
 | PUT | `/api/courses/{c}` | partial `course.json` | `info` |
-| POST | `/api/courses/{c}/upload` | multipart `files[]`, optional `folder` | `{saved:[path], manifest}` (runs a scan) |
+| POST | `/api/courses/{c}/upload` | multipart `files`, optional `folder` | `{saved:[path], rejected:[{name,reason}], manifest}` (runs a scan). Unsupported types and broken ZIPs are rejected one by one; the rest are kept |
 | POST | `/api/courses/{c}/scan` | | manifest |
+| DELETE | `/api/courses/{c}` | | `{trash: token}`; see Trash |
+| PUT | `/api/courses/{c}/decks/{d}`, `/videos/{v}` | `{title}` | the manifest entry; only the shown name changes, a rescan keeps it |
+| DELETE | `/api/courses/{c}/decks/{d}`, `/videos/{v}` | | `{trash: token}` |
+| GET | `/api/trash` | | `[{token,kind,title,course,deletedAt}]`, newest first |
+| POST | `/api/trash/{token}/restore` | | `{kind,title,course}`; 409 when something took its place |
+| GET | `/api/courses/{c}/export` | | the ZIP of the last `export` job; 404 before the first one |
 | GET | `/api/courses/{c}/decks/{d}` | | `{deck, slides:[{index,title,text,speakerNotes,image,thumb,ranges:[{video,start,end}],note:{status,updatedAt}|null}]}` |
 | GET | `/api/courses/{c}/decks/{d}/notes/{i}` | | `{markdown, meta, review|null}` |
 | PUT | `/api/courses/{c}/decks/{d}/notes/{i}` | `{markdown}` | `{meta}`; sets `status: edited` |
 | POST | `/api/courses/{c}/decks/{d}/assets` | multipart `file` (png/jpg/webp/svg, ≤ 10 MB; content must match the extension; SVG is parsed and must be a plain drawing: allowlisted elements, no event handlers, no references outside the file, no DOCTYPE other than the W3C SVG ones, no entities or processing instructions, CSS checked after unescaping) | `{path:"assets/<name>-<sha256[:10]>.<ext>"}`, saved to `notes/<d>/assets/`; 422 for a rejected file |
 | GET | `/api/courses/{c}/videos/{v}/transcript` | `?from=&to=` seconds | `{segments:[{start,end,text}], partial:bool}` |
 | GET | `/api/courses/{c}/alignment` | | alignment.json |
-| PUT | `/api/courses/{c}/alignment/segments` | `{video,start,end,deck,slide}` | alignment.json (adds a manual segment) |
+| PUT | `/api/courses/{c}/alignment/segments` | `{video,start,end,deck,slide}` | alignment.json (adds a manual segment, replacing the automatic ones it covers) |
 | GET | `/files/{c}/{path}` | | file under the course dir; `materials/` videos support HTTP Range. Paths are confined to the course dir. |
 | POST | `/api/courses/{c}/jobs` | `{kind, decks?, videos?, slides?, options?}` | `{id}` |
 | GET | `/api/jobs` | `?course=` | `[job]` |
@@ -229,8 +235,20 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 
 `job` = `{id, course, kind, state:"queued"|"running"|"done"|"failed"|"cancelled", progress:0..1, message,
 steps:[{name,state,progress,message}], createdAt, startedAt?, finishedAt?, error?}`.
-Job kinds: `pipeline` (everything for the given decks), `scan`, `render`, `align`, `transcribe`, `generate`,
-`review`, `exam` (see Exam prep).
+Job kinds: `pipeline` (everything for the given decks; `options.review: true` runs the note checks at the end),
+`scan`, `render`, `align`, `transcribe`, `generate`, `review`, `exam` (see Exam prep), `export` (`options.base`,
+default `/`: builds the static reader for this course with that base path into `generated/export/site.zip`; it needs
+Node.js and the installed web packages, and never touches `apps/web/dist`).
+`error` is written for the user: `errors.JobError` messages pass through, anything else becomes a generic sentence
+and the traceback goes to the server log.
+
+### Trash
+
+Deleting from the UI moves things to `courses/.trash/<token>/` (`meta.json` plus the moved file or folder as `item`),
+so it can be undone. Course, deck, video, exam and exam upload are covered. A deleted deck or video leaves its
+`generated/` and `notes/` in place, so restoring it brings the notes back. All but the exam upload return 409 while a
+job of that course is queued or running. Entries older than 30 days are removed at the next deletion. `.trash` is not
+a course and is never exported.
 
 Chat request:
 
@@ -413,7 +431,7 @@ Same conventions as the main API (JSON, `{"detail": "<繁中>"}` errors, Origin 
 | PUT | `/api/courses/{c}/exams/{e}` | partial `{title, scope, options, hidden}` | `exam`; unknown deck/video ids → 422 |
 | POST | `/api/courses/{c}/exams/{e}/uploads` | multipart `files[]` | `{uploads:[upload]}`; 413/422 per rule below |
 | POST | `/api/courses/{c}/exams/{e}/uploads/text` | `{text}` (1–200,000 chars) | `upload` |
-| DELETE | `/api/courses/{c}/exams/{e}/uploads/{name}` | | `{uploads}` |
+| DELETE | `/api/courses/{c}/exams/{e}/uploads/{name}` | | `{uploads, trash: token}` |
 | GET | `/api/courses/{c}/exams/{e}/handout` | | `[{section,title,status,updatedAt,sources,markdown}]` in reading order |
 | GET | `/api/courses/{c}/exams/{e}/handout/{n}` | | `{markdown, meta}` |
 | PUT | `/api/courses/{c}/exams/{e}/handout/{n}` | `{markdown}` | `{meta}`; sets `status: edited` (also creates section n = count+1) |
