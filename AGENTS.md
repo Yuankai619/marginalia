@@ -35,8 +35,16 @@ worktree). Point a worktree at it with `MARGINALIA_COURSES=<main checkout>/cours
 ## Pre-push check
 
 ```
-pnpm check                         # biome + tsc for apps/web
+pnpm check                         # web checks, product site lint and build
 cd server && uv run ruff check . && uv run pytest -q
+```
+
+For changes to the product site or its README links, also run the browser checks:
+
+```
+pnpm --filter @marginalia/site exec playwright install --only-shell chromium  # once
+pnpm --filter @marginalia/site build
+pnpm --filter @marginalia/site check
 ```
 
 All green before push. Branches: `feat/<short-topic>`, `fix/<short-topic>`. PR title: Conventional Commits

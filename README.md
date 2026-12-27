@@ -4,6 +4,8 @@
 
 Marginalia turns lecture slides and recordings into study notes, with each explanation linked back to the moment the teacher said it.
 
+[Website](https://yuankai619.github.io/marginalia/)
+
 ![Reader with synthetic demo content: slides, highlighted notes, Mermaid, and the study assistant](docs/images/reader.png)
 
 - Record a microphone or a shared screen with sound. Recover interrupted captures and identify speakers locally.

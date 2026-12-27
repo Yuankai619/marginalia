@@ -21,6 +21,7 @@ The frontend picks its data adapter from `import.meta.env.VITE_MARGINALIA_MODE` 
 
 ```
 apps/web/                 Vite + React 19 + TS + Tailwind 4 + shadcn (same stack as open-slide)
+apps/site/                Static bilingual product site for GitHub Pages. Never exports courses.
 server/                   Python 3.12, uv
   marginalia/
     config.py store.py    paths, on-disk layout helpers (read store.py docstring first)
