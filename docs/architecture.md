@@ -283,7 +283,7 @@ Every editor (page notes, handout sections) goes through `apps/web/src/lib/draft
   (`course.json`, `exam.json`; written when created or first read), so another course or exam that takes over the name
   never sees it. Tabs do not write to each other's drafts.
 - **What is kept.** Every change on screen is stored at the same moment, with the version it was written on. An image
-  that is still uploading is stored as the text it replaced.
+  that is still uploading is stored as the text it replaced, also when it was put over another one still uploading.
 - **Moving to another tab.** Only when the first tab is certainly gone: each tab holds a Web Lock for as long as its
   page exists, however busy it is. No timeouts. Without Web Locks (plain http from another device) nobody can tell, so
   the text is offered as a copy; the original is removed once that copy is saved, unless it was typed on since.
@@ -322,8 +322,9 @@ what is explicitly listed there and nothing else, titles and metadata included.
 - A deck that is not converted yet publishes nothing: no page, title, notes or alignment. The dialog names it. An exam
   of which nothing can be published leaves no title either.
 - `version` covers the content of every file and the list the user is shown. Starting an export sends it back with
-  the video addresses; if the course would publish anything else by then, the answer is 409 and the dialog shows the
-  new list.
+  the addresses of the videos in `contents.videos` (`course.json` keeps those of deleted or moved videos for a
+  restore, and they play no part here); if the course would publish anything else by then, the answer is 409 and the
+  dialog shows the new list.
 - `freeze()` writes the course as it was at one moment: it reads everything again afterwards and starts over when
   something changed, then compares with what was confirmed. A change while the site is being built fails the job.
 - A finished ZIP is offered and downloadable only while the course would still publish the same content (410 after).

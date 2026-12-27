@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from marginalia import config, ingest
+from marginalia import config, ingest, site_export
 from marginalia.api import create_app
 from marginalia.export import export_courses
 from marginalia.jobs import JobRunner
@@ -356,6 +356,43 @@ def completed(root, monkeypatch):
         record = finish(c, path, 1)
         assert record["state"] == "ready"
         yield c, path, record, course
+
+
+def test_first_export_of_a_course_made_by_recording_is_not_refused(root):
+    """Saving the addresses, which the dialog does first, writes the course's defaults; that changes nothing published."""
+    with client() as c:
+        course = c.get(start(c, title="研究會")).json()["course"]
+        url = f"/api/courses/{course}"
+        shown = c.get(f"{url}/export").json()["version"]
+        c.put(url, json={"videoUrls": {}})
+        assert c.get(f"{url}/export").json()["version"] == shown
+
+
+def test_renaming_while_processing_is_kept(root, monkeypatch):
+    monkeypatch.setattr(analyze, "encode", lambda _: np.array([1.0, 0.0]))
+    monkeypatch.setattr(diarize, "windows", lambda *args: [Turn(0, 3.6, np.array([1.0, 0.0]))])
+    with client() as c:
+
+        def renamed_meanwhile(course, vid, *args):
+            assert c.put(f"/api/courses/{course.id}/videos/{vid}", json={"title": "After"}).status_code == 200
+            return fake_asr(course, vid, *args)
+
+        monkeypatch.setattr(analyze.speech, "decode", renamed_meanwhile)
+        path = start(c, title="Before")
+        c.put(f"{path}/chunks/0", content=audio())
+        record = finish(c, path, 1)
+        assert (record["state"], record["title"]) == ("ready", "After")
+        assert Course(record["course"]).video(record["video"])["title"] == "After"
+
+
+def test_moving_a_recording_with_a_public_address_leaves_the_old_course_exportable(completed):
+    c, path, record, course = completed
+    c.put(f"/api/courses/{course.id}", json={"videoUrls": {record["video"]: "https://example.com/r.mp4"}})
+    other = c.post("/api/courses", json={"title": "另一門"}).json()["id"]
+    assert c.patch(path, json={"course": other}).status_code == 200
+    shown = c.get(f"/api/courses/{course.id}/export").json()
+    assert shown["contents"]["videos"] == []
+    site_export.confirm(course, {"version": shown["version"], "videoUrls": {}})
 
 
 @pytest.mark.parametrize("operation", ["finish", "discard", "append"])

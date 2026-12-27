@@ -3,7 +3,8 @@
 // Whose it is. A draft belongs to one thing, named by ids that are never used again (a course or exam that takes over
 // a deleted one's name is another thing), and to the tab it was typed in. Tabs never write to each other's drafts.
 // What is kept. Every change on screen goes through `put`, which stores it at the same time, so the two never differ.
-// An image that is still uploading is stored as the text it replaced: after a reload the upload is gone.
+// An image that is still uploading is stored as the text it replaced: after a reload the upload is gone. That text is
+// remembered (`originals`) until editing ends and never holds another placeholder itself.
 // Moving to another tab. Only when the tab that typed it is certainly gone: each tab holds a browser lock for as long
 // as its page exists, however busy it is. Holding that lock, the draft is read again, stored here, and only then
 // removed there. Where the browser has no such locks (plain http from another device) nobody can tell, so the text is
@@ -140,17 +141,25 @@ export async function strayDraft(
   return unsure;
 }
 
-/** `markdown` with every running upload's placeholder replaced by what was there before. */
+/** For each upload placeholder, the text it was put in place of. */
+export type Originals = Map<string, string>;
+/** `markdown` with every upload placeholder replaced by what was there before. */
 export function withoutUploads(
   markdown: string,
-  pending: ReadonlyMap<string, string>,
+  originals: ReadonlyMap<string, string>,
 ) {
   let text = markdown;
   // A function: in a replacement string, `$$` (a formula) would mean something else.
-  for (const [marker, original] of pending)
-    text = text.replace(marker, () => original);
+  for (const [marker, original] of originals)
+    text = text.replaceAll(marker, () => original);
   return text;
 }
+/** Before `marker` takes the place of `selected`, which may hold placeholders of uploads still running. */
+export const rememberOriginal = (
+  originals: Originals,
+  marker: string,
+  selected: string,
+) => originals.set(marker, withoutUploads(selected, originals));
 
 /** Both texts one after the other, for when the user wants to combine them by hand. */
 export const bothVersions = (mine: string, theirs: string, heading: string) =>
@@ -198,8 +207,8 @@ export class DraftSession<S extends Text> {
     unkept: false,
     conflict: undefined,
   };
-  /** Placeholders of images still uploading, with the text each one replaced; filled in by the editor. */
-  readonly pending = new Map<string, string>();
+  /** Filled in by the editor. Kept after the upload ended, because undo can bring a placeholder back. */
+  readonly originals: Originals = new Map();
   /** Take back what is on offer: text just given up, and a copy of another tab's draft. Both are called as soon as
    * something newer is typed; the copy belongs to the page shown, so it also goes when that is left. */
   readonly withdraw: { givenUp?: () => void; copy?: () => void } = {};
@@ -220,7 +229,7 @@ export class DraftSession<S extends Text> {
   /** The only way text gets on the screen or into storage. */
   private put(open: Open<S>) {
     const { target, base, version, from } = open;
-    const markdown = withoutUploads(open.markdown, this.pending);
+    const markdown = withoutUploads(open.markdown, this.originals);
     const kept = keepDraft(
       target.parts,
       markdown === base ? null : { markdown, base, version, from },
@@ -314,7 +323,7 @@ export class DraftSession<S extends Text> {
   /** Stops editing; stored text waits for the next visit. */
   leave() {
     this.takeBack("copy");
-    this.pending.clear();
+    this.originals.clear();
     this.set({ open: null, dirty: false, unkept: false, conflict: undefined });
   }
 
@@ -345,7 +354,7 @@ export class DraftSession<S extends Text> {
     if (!open || conflict === undefined) return null;
     const { target } = open;
     const draft = {
-      markdown: withoutUploads(open.markdown, this.pending),
+      markdown: withoutUploads(open.markdown, this.originals),
       base: conflict?.markdown ?? "",
       version: conflict?.version ?? null,
     };

@@ -258,13 +258,13 @@ test("another course under the same name has its own drafts", async () => {
   assert.equal(keptDraft(["note", "uid-2", "l1", 3]), null);
 });
 test("an unfinished image is stored as the text it replaced", async () => {
-  const { editor, keptDraft } = await openTab();
+  const { editor, keptDraft, rememberOriginal } = await openTab();
   const { uploadPlaceholder } = await load("assets");
   const note = server("前 選取 $$x$$ 後");
   const session = editor();
   session.start(note.target("image"), note.now);
   const marker = uploadPlaceholder("a.png");
-  session.pending.set(marker, "選取 $$x$$");
+  rememberOriginal(session.originals, marker, "選取 $$x$$");
   let finish;
   const upload = session.track(
     new Promise((resolve) => {
@@ -281,12 +281,27 @@ test("an unfinished image is stored as the text it replaced", async () => {
   const saving = session.save();
   await settle();
   assert.equal(note.saves, 0);
-  session.pending.delete(marker);
   session.change("前 ![a](assets/a.png) 後，再打");
   finish();
   await upload;
   assert.equal(await saving, "saved");
   assert.equal(note.now.markdown, "前 ![a](assets/a.png) 後，再打");
+});
+test("images put over one another all give back the first text", async () => {
+  const { rememberOriginal, withoutUploads } = await openTab();
+  const { uploadPlaceholder } = await load("assets");
+  const [one, two, three] = ["1", "2", "3"].map((n) =>
+    uploadPlaceholder(`${n}.png`),
+  );
+  const originals = new Map();
+  rememberOriginal(originals, one, "第一行 $$x$$");
+  rememberOriginal(originals, two, `前 ${one}`);
+  rememberOriginal(originals, three, `${two} 後 ${two}`);
+  assert.equal(
+    withoutUploads(`${three}！`, originals),
+    "前 第一行 $$x$$ 後 前 第一行 $$x$$！",
+  );
+  assert.equal(originals.get(two), "前 第一行 $$x$$");
 });
 test("a placeholder that never became an image is not saved", async () => {
   const { editor } = await openTab();

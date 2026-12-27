@@ -288,7 +288,8 @@ def _export_course(course: Course, out: Output, only_decks: list[str] | None, sk
     if not course.exists():
         raise ValueError("找不到課程")
     info = _json(course, "course.json", default={})
-    info = {"title": course.id.replace("-", " ").title(), **info, "id": course.id}
+    # The same defaults as Course.info: writing them down later must not look like a change to what is published.
+    info = {"title": course.id.replace("-", " ").title(), "language": "en+zh-TW", **info, "id": course.id}
     manifest = _json(
         course, config.GENERATED, "manifest.json", default={"decks": [], "videos": []}
     )

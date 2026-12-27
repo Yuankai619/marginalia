@@ -84,6 +84,13 @@ def save(record: dict) -> None:
     persist(folder(record["id"]) / "session.json", record)
 
 
+def update(record: dict, **changes) -> None:
+    """Save only these changes, for a caller whose copy may be old: the title can be edited while a job runs."""
+    with lock:
+        record.update({**load(record["id"]), **changes})
+        save(record)
+
+
 def load(rid: str) -> dict:
     folder(rid)
     try:

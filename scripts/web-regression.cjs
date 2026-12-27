@@ -18,7 +18,7 @@ const deck = {deck:course.decks[0],slides,notes:{'1':{markdown},'2':{markdown:'�
 const account={id:'claude',provider:'claude',label:'測試帳號',loggedIn:true,models:[{id:'sonnet',label:'Sonnet'}],efforts:['medium']};
 const NOTES = 'section[aria-label="筆記"]';
 const json = (route,body)=>route.fulfill({contentType:'application/json',body:JSON.stringify(body)});
-const exportInfo={version:'list-1',contents:{decks:1,slides:2,notes:2,editedNotes:1,speakerNotes:1,transcripts:1,unconverted:['還沒轉換的簡報'],exams:[{id:'midterm',title:'期中考',sections:2,editedSections:1,questions:3,withheld:false},{id:'final',title:'期末考',sections:0,editedSections:0,questions:0,withheld:true}],videos:[]},latest:null};
+const exportInfo={version:'list-1',contents:{decks:1,slides:2,notes:2,editedNotes:1,speakerNotes:1,transcripts:1,unconverted:['還沒轉換的簡報'],exams:[{id:'midterm',title:'期中考',sections:2,editedSections:1,questions:3,withheld:false},{id:'final',title:'期末考',sections:0,editedSections:0,questions:0,withheld:true}],videos:[{id:'video-b',title:'測試影片'}]},latest:null};
 // `store` is what the server has for page 1; tabs of one scenario share it.
 const noteStore=()=>({note:{markdown,meta,review:null,version:'v1'},count:1,saves:0,delay:1000,export:exportInfo});
 async function fixture(page,store=noteStore()) {
@@ -843,6 +843,94 @@ async function draftRules(browser, base) {
  } finally {await plain.context.close();}
  console.log('PASS drafts: busy and closed tabs, a late read, an unfinished image, a newer text, a reused course name, no browser locks');
 }
+// Text an image was put in place of comes back whatever happens to the image: put over another one that is still
+// uploading, failing in any order, cut through, undone, or left behind with the tab.
+async function imageInserts(browser, base) {
+ const {context,errors,page:newPage}=await openPage(browser);
+ const original='沒存過的第一行\n第二行 $$x$$';
+ try {
+  const page=await newPage();const state=await fixture(page);state.store.delay=0;
+  let held=[];
+  await page.route('**/decks/deck/assets',route=>{held.push(ok=>ok?json(route,{path:`assets/${ok}-0123456789.png`}):route.fulfill({status:500,contentType:'application/json',body:JSON.stringify({detail:'合成的上傳失敗'})}));});
+  const content=page.locator('.cm-content');
+  const text=async()=>(await content.locator('.cm-line').allInnerTexts()).map(line=>line.replace(/\n$/,'')).join('\n');
+  const draft=()=>page.evaluate(()=>{const key=Object.keys(localStorage).find(name=>name.startsWith('marginalia:draft:'));return key?JSON.parse(localStorage.getItem(key)).markdown:null;});
+  const paste=(...names)=>content.evaluate((element,names)=>{
+   const data=new DataTransfer();for(const name of names)data.items.add(new File([new Uint8Array([137,80,78,71])],name,{type:'image/png'}));
+   element.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
+  },names);
+  const uploading=async count=>{for(const from=Date.now();held.length<count;){assert(Date.now()-from<5000,'upload did not start');await page.waitForTimeout(20);}};
+  const start=async(value=original)=>{held=[];await content.fill(value);await content.press('Control+a');await paste('first.png');await uploading(1);};
+  const over=async()=>{await content.press('Control+a');await paste('second.png');await uploading(2);};
+  const settled=async()=>{await page.getByText('圖片上傳中…').waitFor({state:'detached'});await page.waitForTimeout(50);assert(!(await text()).includes('上傳中'),await text());assert(!(await draft())?.includes('上傳中'));};
+  await page.goto(base+reader);await edit(page,'');
+  // Both fail, in either order; one of them arrives.
+  for(const order of [[0,1],[1,0]]){
+   await start();await over();assert.equal(await draft(),original);
+   for(const index of order){held[index](null);await page.waitForTimeout(80);assert(!(await draft())?.includes('上傳中'));}
+   await settled();assert.equal(await text(),original);assert.equal(await draft(),original);
+  }
+  await start();await over();held[1]('two');await page.waitForTimeout(80);held[0]('one');await settled();
+  assert.equal(await text(),'![second](assets/two-0123456789.png)');
+  // Selecting only a part of the placeholder and typing cannot break it apart.
+  await start();
+  await content.evaluate(element=>{const line=element.querySelector('.cm-line');const walk=document.createTreeWalker(line,NodeFilter.SHOW_TEXT);const node=walk.nextNode();getSelection().setBaseAndExtent(node,Math.min(3,node.length),line,line.childNodes.length);});
+  await page.waitForTimeout(100);await page.keyboard.type('X');
+  assert(!(await draft()).includes('上傳中')&&(await draft()).includes(original),await draft());
+  held[0](null);await settled();assert((await text()).includes(original));
+  // Undo after the image arrived goes back to the text, not to a placeholder nothing will ever fill; redo to the image.
+  await start();held[0]('one');await settled();
+  await page.waitForTimeout(600);await content.press('Control+z');await page.waitForTimeout(50);
+  assert.equal(await text(),original);assert.equal(await draft(),original);
+  await content.press('Control+Shift+Z');await page.waitForTimeout(50);
+  assert.equal(await text(),'![first](assets/one-0123456789.png)');
+  // Undone while uploading, redone after it arrived.
+  await start();await content.press('Control+z');assert.equal(await text(),original);
+  held[0]('one');await settled();await content.press('Control+Shift+Z');await page.waitForTimeout(50);
+  assert.equal(await text(),'![first](assets/one-0123456789.png)');
+  // Two files at once become two images.
+  held=[];await content.fill('兩張：');await content.press('End');await paste('a.png','b.png');
+  await uploading(1);held[0]('a');await uploading(2);held[1]('b');await settled();
+  assert.equal(await text(),'兩張：![a](assets/a-0123456789.png)![b](assets/b-0123456789.png)');
+  // The tab goes away.
+  await start();await over();await page.close();
+  const next=await newPage();await fixture(next,state.store);await next.goto(base+reader);
+  await next.getByText('已還原上次沒儲存的修改').waitFor();
+  assert.equal(await next.locator('.cm-content').innerText(),original);
+  assert.deepEqual(errors,[]);
+  console.log('PASS images: over one another, failing in any order, cut through, undone, two at once, a closed tab');
+ } finally {await context.close();}
+}
+// A recording that had a public address and was deleted (or moved) must not keep the course from being exported.
+async function exportWithoutVideo(browser, base) {
+ const {context,errors,page:newPage}=await openPage(browser);
+ try {
+  const page=await newPage();const state=await fixture(page);
+  const gone={'video-gone':'https://example.com/synthetic-02.mp4'},puts=[];
+  const videos=[{id:'video-b',title:'測試影片'}];
+  state.store.export={...exportInfo,contents:{...exportInfo.contents,videos}};
+  // As on the server: the address of a video the course does not have is not part of what is agreed to.
+  await page.route('**/fixture/jobs',route=>{
+   const {options}=JSON.parse(route.request().postData());
+   return Object.keys(options.videoUrls).every(id=>videos.some(video=>video.id===id))?route.fallback():route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({detail:'課程內容在確認之後有變動'})});
+  });
+  await page.route('**/api/courses/fixture',route=>{
+   if(route.request().method()==='PUT'){puts.push(JSON.parse(route.request().postData()));return json(route,info);}
+   return json(route,{...course,decks:[{...course.decks[0],rendered:true}],info:{...info,videoUrls:{...info.videoUrls,...gone}}});
+  });
+  await page.goto(base+'/c/fixture');
+  await page.getByRole('button',{name:'課程的更多動作'}).click();
+  await page.getByRole('menuitem',{name:'匯出網站'}).click();
+  const dialog=page.getByRole('dialog',{name:'匯出網站'});
+  await dialog.getByLabel('測試影片').fill('https://example.com/new.mp4');
+  await dialog.getByRole('button',{name:'開始匯出'}).click();
+  await dialog.waitFor({state:'hidden',timeout:5000});
+  assert.deepEqual(state.started.at(-1).options.videoUrls,{'video-b':'https://example.com/new.mp4'});
+  assert.deepEqual(puts,[{videoUrls:{'video-b':'https://example.com/new.mp4',...gone}}]); // for when it is restored
+  assert.deepEqual(errors,[]);
+  console.log('PASS export after a recording with a public address was deleted; its address is kept for a restore');
+ } finally {await context.close();}
+}
 // Recording pages: questions are asked in the page, everything works by keyboard and fits a phone.
 async function recordingPages(browser, base) {
  for(const options of [{},{viewport:{width:375,height:667},hasTouch:true,isMobile:true}]){
@@ -1202,7 +1290,7 @@ async function phones(browser, base) {
 // Scenarios have their own browser context, so they run side by side; every failure is reported.
 (async()=>{
  const browser=await chromium.launch({headless:true,executablePath:process.env.WEB_BROWSER_PATH||process.env.CHROME_PATH||'/usr/bin/google-chrome',args:['--no-sandbox']});
- const scenarios=process.env.WEB_STATIC_ONLY?[exportedStatic]:[readerAndCourse,exportedStatic,mermaidStaysLocal,uploadBeforeLeave,landscapeOverlays,uploadCancelledByLayout,unicodeVideoLinks,examFlow,examStaleQuiz,nothingLost,twoTabs,draftRules,recordingPages,lastKeystrokes,examScope,courseSteps,handoutAndConversion,phones];
+ const scenarios=process.env.WEB_STATIC_ONLY?[exportedStatic]:[readerAndCourse,exportedStatic,mermaidStaysLocal,uploadBeforeLeave,landscapeOverlays,uploadCancelledByLayout,unicodeVideoLinks,examFlow,examStaleQuiz,nothingLost,twoTabs,draftRules,imageInserts,exportWithoutVideo,recordingPages,lastKeystrokes,examScope,courseSteps,handoutAndConversion,phones];
  try {
   const results=await Promise.allSettled(scenarios.map(scenario=>scenario(browser,local)));
   results.forEach((result,index)=>{if(result.status==='rejected'){console.error(`FAIL ${scenarios[index].name}`,result.reason);process.exitCode=1;}});

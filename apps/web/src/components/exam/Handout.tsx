@@ -10,7 +10,7 @@ import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import type { Saved } from "@/lib/adapter";
 import type { ImageSource } from "@/lib/assets";
 import { data } from "@/lib/data";
-import type { DraftSession, Target } from "@/lib/drafts";
+import type { Originals, Target } from "@/lib/drafts";
 import type { ExamDetail, Section, SectionMeta } from "@/lib/exam-types";
 import { useT } from "@/lib/i18n";
 import { places, rememberPlace } from "@/lib/keep";
@@ -206,7 +206,7 @@ export function Handout({
   const editor = draft && (
     <SectionEditor
       markdown={draft.markdown}
-      pending={session.pending}
+      originals={session.originals}
       saving={saving}
       source={source}
       slides={slides}
@@ -384,7 +384,7 @@ export function Handout({
 
 function SectionEditor({
   markdown,
-  pending,
+  originals,
   saving,
   source,
   slides,
@@ -397,7 +397,7 @@ function SectionEditor({
   upload,
 }: {
   markdown: string;
-  pending: DraftSession<SavedSection>["pending"];
+  originals: Originals;
   saving: boolean;
   source: ImageSource;
   slides: SlidePick[];
@@ -415,7 +415,7 @@ function SectionEditor({
       <div className="flex h-[min(42rem,75dvh)] flex-col">
         <NoteEditor
           value={markdown}
-          pending={pending}
+          originals={originals}
           onChange={onChange}
           onSave={onSave}
           source={source}

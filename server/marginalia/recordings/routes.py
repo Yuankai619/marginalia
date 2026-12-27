@@ -164,8 +164,7 @@ def router(jobs) -> APIRouter:
                     record.update(state="processing", job=None)
                     store.save(record)
                 job = await jobs.create(course, "recording", recording=rid)
-                record["job"] = job["id"]
-                store.save(record)
+                store.update(record, job=job["id"])
             return record
 
     @api.patch("/recordings/{rid}")

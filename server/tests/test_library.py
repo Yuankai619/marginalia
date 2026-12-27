@@ -676,6 +676,26 @@ def test_nothing_added_after_confirming_is_published(client, runner, export_site
     assert export_site("demo")["state"] == "done"  # shown and agreed to
 
 
+def test_the_address_of_a_deleted_video_does_not_block_exporting(client, export_site):
+    """Third review 2: the address stays for a restore, but only videos the course has are shown and agreed to."""
+    course = lecture(client)
+    (course.materials / "v.wav").write_bytes(b"RIFF")
+    ingest.scan(course)
+    [video] = course.manifest()["videos"]
+    urls = {video["id"]: "https://example.com/v.mp4"}
+    client.put("/api/courses/demo", json={"videoUrls": urls})
+    assert export_site("demo")["state"] == "done"
+    token = client.delete(f"/api/courses/demo/videos/{video['id']}").json()["trash"]
+    shown = client.get("/api/courses/demo/export").json()
+    assert shown["contents"]["videos"] == []
+    assert export_site("demo", version=shown["version"], videoUrls={})["state"] == "done"
+    assert client.get("/api/courses/demo").json()["info"]["videoUrls"] == urls
+    assert client.post(f"/api/trash/{token}/restore").status_code == 200
+    shown = client.get("/api/courses/demo/export").json()
+    assert [v["id"] for v in shown["contents"]["videos"]] == [video["id"]]
+    assert export_site("demo", version=shown["version"], videoUrls=urls)["state"] == "done"
+
+
 def test_the_zip_is_what_was_frozen_not_what_the_course_became(client, export_site, monkeypatch):
     course = lecture(client)
     seen = {}

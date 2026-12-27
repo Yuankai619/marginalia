@@ -1034,7 +1034,7 @@ export function Reader() {
         <Suspense fallback={<LoadingState label="開啟編輯器" />}>
           <NoteEditor
             value={open.markdown}
-            pending={session.pending}
+            originals={session.originals}
             onChange={session.change}
             onSave={() => void saveRef.current()}
             source={source}

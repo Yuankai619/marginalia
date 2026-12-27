@@ -133,8 +133,7 @@ def publish(course: Course, record: dict) -> str:
                 **fingerprint,
             },
         )
-        record.update(video=vid, mediaUrl=f"/files/{course.id}/{source}")
-        store.save(record)
+        store.update(record, video=vid, mediaUrl=f"/files/{course.id}/{source}")
     reclaim(rid, staged)
     return vid
 

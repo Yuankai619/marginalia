@@ -61,21 +61,28 @@ export function ExportDialog({
     value?.trim() && !/^https:\/\/[^\s/]+\.[^\s]+$/i.test(value.trim())
       ? "請貼上 https:// 開頭的網址"
       : null;
+  // The course's settings can still hold the address of a video that was deleted or moved; only the ones listed count.
+  const videos = info?.contents.videos ?? [];
   const badBase = BASE.test(folder(base))
     ? null
     : "只能用英文字母、數字和 - _ . 組成的路徑";
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy || !info || badBase || Object.values(urls).some(badUrl)) return;
+    if (busy || !info || badBase || videos.some(({ id }) => badUrl(urls[id])))
+      return;
     setBusy(true);
     setError(null);
     try {
       const videoUrls = Object.fromEntries(
-        Object.entries(urls)
-          .map(([id, url]) => [id, url.trim()])
-          .filter(([, url]) => url),
+        videos.map(({ id }) => [id, urls[id]?.trim()]).filter(([, url]) => url),
       );
-      await data.updateCourse(courseId, { videoUrls });
+      // The other addresses stay in the settings, for when their video is restored.
+      const others = Object.entries(course.info.videoUrls ?? {}).filter(
+        ([id]) => !videos.some((video) => video.id === id),
+      );
+      await data.updateCourse(courseId, {
+        videoUrls: { ...Object.fromEntries(others), ...videoUrls },
+      });
       // The version is of the list shown here: the server refuses to publish anything else.
       await onStart({
         kind: "export",
@@ -239,7 +246,7 @@ export function ExportDialog({
             hint="放在網域最上層就留空；GitHub Pages 請填專案名稱，例如 /my-notes/"
             onChange={(event) => setBase(event.target.value)}
           />
-          {course.videos.length > 0 && (
+          {videos.length > 0 && (
             <fieldset className="grid min-w-0 gap-3">
               <legend className="mb-2 text-[0.78125rem] font-medium">
                 錄影的公開網址（選填）
@@ -248,7 +255,7 @@ export function ExportDialog({
                 </span>
               </legend>
               <div className="grid max-h-56 gap-3 overflow-y-auto p-0.5">
-                {course.videos.map((video) => (
+                {videos.map((video) => (
                   <Field
                     key={video.id}
                     type="url"
