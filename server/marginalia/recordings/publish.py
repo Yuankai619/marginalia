@@ -11,7 +11,7 @@ from pathlib import Path
 import av
 from fastapi import HTTPException
 
-from .. import config, media
+from .. import activity, config, media
 from ..store import Course, atomic_output, read_json, unlink_output, write_json
 from . import store
 
@@ -148,6 +148,7 @@ def editing(record, jobs, cid=None, *, deleting=False):
                 course = Course(course_id)
             else:
                 course = store.course(course_id)
+            stack.enter_context(activity.hold(course_id))
             lock = course.locked()
             if not lock.acquire(blocking=False):
                 raise HTTPException(409, "課程清單更新中，請稍後再試")
@@ -185,7 +186,7 @@ def clean_course(course, rid):
     if not marker or marker["course"] != course.id:
         return
     info = course.dir / "course.json"
-    if info.is_symlink() or read_json(info) != {"title": marker["title"]}:
+    if info.is_symlink() or {**(read_json(info) or {}), "uid": None} != {"title": marker["title"], "uid": None}:
         return
     if course.manifest() != {"decks": [], "videos": []}:
         return

@@ -10,6 +10,7 @@ import mimetypes
 import os
 import re
 import threading
+import uuid
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -382,6 +383,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
         course.save_info(
             {
                 "title": title,
+                "uid": uuid.uuid4().hex,
                 "language": "en+zh-TW",
                 "videoUrls": {},
                 "hiddenDecks": [],
@@ -394,6 +396,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
     async def course_detail(course_id: str):
         course = _course(course_id)
         manifest = course.manifest()
+        course.uid()  # browsers file their drafts under it, so an older course gets one now
         return {
             "info": course.info(),
             "decks": [

@@ -756,3 +756,101 @@ library.enroll("Interrupted", np.array([0., 1.]))
         assert list(library.read()) == [pid]
         assert c.delete(f"/api/voiceprints/{pid}").is_success
         assert library.read() == {}
+
+
+def test_managing_the_video_in_its_course_keeps_the_recording_in_step(completed):
+    c, path, record, course = completed
+    video = f"/api/courses/{course.id}/videos/{record['video']}"
+    assert c.patch(f"{path}/speakers/s1", json={"name": "講師甲"}).is_success
+
+    assert c.put(video, json={"title": "第三週"}).is_success
+    assert c.get(path).json()["title"] == "第三週"
+
+    token = c.delete(video).json()["trash"]
+    assert c.get(path).status_code == 404 and c.get("/api/recordings").json() == []
+    assert c.get("/api/recordings").headers["X-Damaged-Recordings"] == "0"
+    assert not store.folder(record["id"]).exists()
+
+    assert c.post(f"/api/trash/{token}/restore").is_success
+    assert c.get(path).json()["title"] == "第三週"
+    assert c.get(f"{path}/result").json()["speakers"][0]["name"] == "講師甲"
+    assert c.get(record["mediaUrl"]).status_code == 200
+
+
+def test_deleting_the_course_takes_its_recordings_along(completed):
+    c, path, record, course = completed
+    pid = library.enroll("Prof", np.array([1.0, 0.0]))
+    token = c.delete(f"/api/courses/{course.id}").json()["trash"]
+    assert c.get("/api/recordings").json() == []
+    assert pid in library.read()
+    assert c.post(f"/api/trash/{token}/restore").is_success
+    assert c.get(f"{path}/result").is_success
+    assert course.transcript_current(record["video"])
+
+
+def test_a_course_being_recorded_into_cannot_be_deleted(root, monkeypatch):
+    with client() as c:
+        course = Course("class")
+        course.materials.mkdir(parents=True)
+        path = start(c, course=course.id)
+        c.put(f"{path}/chunks/0", content=b"abc")
+        res = c.delete("/api/courses/class")
+        assert res.status_code == 409 and "正在錄製" in res.json()["detail"]
+        # An interrupted capture goes along and can be finished once the course is back.
+        monkeypatch.setattr(store, "ACTIVE_SECONDS", 0)
+        token = c.delete("/api/courses/class").json()["trash"]
+        assert c.get(path).status_code == 404
+        assert c.post(f"/api/trash/{token}/restore").is_success
+        assert c.get(path).json()["nextChunk"] == 1
+
+
+@pytest.mark.parametrize("step", ["create", "finish", "move", "delete"])
+def test_recordings_never_write_into_a_course_being_deleted(completed, step):
+    from marginalia import activity
+
+    c, path, _, course = completed
+    target = Course("target")
+    target.materials.mkdir(parents=True)
+    pending = start(c, course=course.id)
+    c.put(f"{pending}/chunks/0", content=audio())
+    with activity.exclusive(target.id if step == "move" else course.id):
+        res = {
+            "create": lambda: c.post(
+                "/api/recordings",
+                json={"kind": "audio", "format": "wav", "course": course.id},
+            ),
+            "finish": lambda: c.post(f"{pending}/finish", json={"chunks": 1}),
+            "move": lambda: c.patch(path, json={"course": target.id}),
+            "delete": lambda: c.delete(path),
+        }[step]()
+    assert res.status_code == 409
+    assert c.get(pending).json()["state"] == "recording"
+    assert c.get(path).json()["course"] == course.id
+
+
+def test_a_deleted_original_course_is_restored_not_recreated(completed):
+    c, _, _, dest = completed
+    path = start(c)
+    c.put(f"{path}/chunks/0", content=audio())
+    record = finish(c, path, 1)
+    source = Course(record["course"])
+    (source.dir / "own.txt").touch()  # so moving the recording out leaves the course
+    assert c.patch(path, json={"course": dest.id}).is_success
+    token = c.delete(f"/api/courses/{source.id}").json()["trash"]
+    assert "originalCourse" not in c.get(path).json()
+    assert c.patch(path, json={"course": source.id}).status_code == 404
+    assert c.post(f"/api/trash/{token}/restore").is_success
+    assert c.patch(path, json={"course": source.id}).is_success
+
+
+def test_export_has_no_voice_data(completed, tmp_path):
+    c, path, _, course = completed
+    body = {"name": "講師甲", "role": "助教", "enroll": True}
+    assert c.patch(f"{path}/speakers/s1", json=body).is_success
+    export_courses(tmp_path / "out", [course.id])
+    files = [p for p in (tmp_path / "out").rglob("*") if p.is_file()]
+    assert {p.suffix for p in files} == {".json"}
+    text = "".join(p.read_text() for p in files)
+    assert "大家打開課本" in text
+    for private in ("講師甲", "助教", "speaker", "voiceprint", "vectors", "ranges", "words", ".recordings", ".m4a"):
+        assert private not in text

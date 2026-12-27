@@ -1,7 +1,7 @@
 """Deleting from the UI moves things to `courses/.trash/<token>/`, so a wrong click can be undone for KEEP_DAYS.
 
 Everything that belongs to the deleted thing goes along (a deck takes its notes, note images, slides, reviews and
-alignment ranges), so nothing of it can turn up under a new file with the same name, and purging frees all of it.
+alignment ranges, a video its recording session under `.recordings/`), so nothing of it can turn up under a new file with the same name, and purging frees all of it.
 
 A move is a list of renames, written to `journal.json` first and undone in reverse if any of them fails. New versions
 of manifest.json and alignment.json are written into the token folder beforehand and renamed into place, so once the
@@ -159,18 +159,26 @@ def reserved_courses() -> set[str]:
     return {m["course"] for m in entries() if m["kind"] == "course"}
 
 
+def _recording(rid: str) -> Path:
+    if not _TOKEN.fullmatch(rid):
+        raise ValueError("bad recording id")
+    root = config.COURSES_DIR / ".recordings"
+    return confined_path(root, root / rid)
+
+
 def _slots(meta: dict) -> dict[str, Path]:
     """Where each part of an entry belongs, derived from what it is; a path in the record itself is never followed."""
     kind, course = meta["kind"], Course(meta["course"])
+    recordings = {f"recording-{r}": _recording(r) for r in meta.get("recordings") or []}
     if kind == "course":
-        return {"course": course.dir}
+        return {"course": course.dir, **recordings}
     item = meta["id"]
     if kind in {"deck", "video"}:
         if meta["entry"]["id"] != item:
             raise ValueError("entry does not match its id")
         source = {"source": course.source_path(meta["entry"]["source"])}
         if kind == "video":
-            return {**source, "generated": course.video_dir(item)}
+            return {**source, "generated": course.video_dir(item), **recordings}
         return {
             **source, "generated": course.deck_dir(item), "notes": course.path(config.NOTES, validate_id(item)),
             "reviews": course.path(config.GENERATED, "reviews", item),
@@ -197,7 +205,10 @@ def _raw_alignment(course: Course) -> dict | None:
 def discard(course: Course, kind: str, title: str, item: str | None = None, *, entry: dict | None = None,
             exam: str | None = None) -> str:  # fmt: skip
     """Move something of `course` (or the course itself) to the trash and return the token that restores it."""
-    with _lock, course.locked():
+    from .recordings import sync
+
+    recordings = sync.owned(course, item) if kind in {"course", "video"} else []
+    with _lock, course.locked(), sync.held(recordings):
         recover()
         purge()
         token = uuid.uuid4().hex
@@ -205,6 +216,7 @@ def discard(course: Course, kind: str, title: str, item: str | None = None, *, e
         meta = {
             "token": token, "kind": kind, "title": title, "id": item or course.id, "course": course.id,
             "courseUid": course.uid(), "courseTitle": course.info()["title"], "entry": entry, "exam": exam,
+            "recordings": recordings,
             "deletedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
         }  # fmt: skip
         if exam is not None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,8 @@ from marginalia.exam import context, grade, routes, run, schema
 from marginalia.exam.store import Exam
 from marginalia.export import export_courses
 from marginalia.jobs import JobRunner
-from marginalia.store import Course, write_json
+from marginalia.notes import notefile
+from marginalia.store import Course, write_json, write_text
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
 CASES = json.loads((Path(__file__).parent / "grade_cases.json").read_text("utf-8"))
@@ -272,6 +274,48 @@ def test_generate_keeps_past_papers_fixes_images_and_protects_edits(client, cour
     client.put("/api/courses/demo/exams/midterm/handout/1", json={"markdown": "我的版本"})
     assert "未覆寫" in run.generate_exam(course, "midterm", parts=["handout"])
     assert exam.section(1)[1] == "我的版本"
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("moment", ["while the model writes", "while the files are written"])
+def test_regenerating_a_shorter_handout_never_deletes_a_section_just_saved(client, course, monkeypatch, force, moment):
+    make_exam(client, scope={"decks": ["l2"]})
+    exam = Exam(course, "midterm")
+    for n in (1, 2, 3):
+        write_text(exam.section_path(n), notefile.dump({"section": n, "status": "generated"}, f"第 {n} 節"))
+    seen = notefile.digest("第 3 節")
+    outcome = []
+
+    def save():
+        try:
+            exam.save_section(3, "我的第三節", seen)
+            outcome.append("saved")
+        except notefile.Conflict:
+            outcome.append("told")  # the editor keeps the text and shows what is there now
+
+    saving = threading.Thread(target=save)
+    fix_images = run.fix_images
+
+    async def fake(engine, prompt, *, system="", images=(), model=None):
+        if moment == "while the model writes":
+            saving.start()
+            saving.join()
+        return "# 只剩一節\n<!-- sources: l2#1 -->\n內容"
+
+    def slow(*args):
+        if moment == "while the files are written" and not saving.ident:
+            saving.start()
+            saving.join(0.3)
+        return fix_images(*args)
+
+    monkeypatch.setattr(context, "call_model", fake)
+    monkeypatch.setattr(run, "fix_images", slow)
+    message = run.generate_exam(course, "midterm", parts=["handout"], force=force)
+    saving.join()
+    kept = exam.section(3)
+    assert outcome == (["told"] if kept is None else ["saved"])
+    if moment == "while the model writes":
+        assert kept[1] == "我的第三節" and exam.section(1)[1] == "第 1 節" and "已保留" in message
 
 
 def test_exam_job_validates_exam_and_parts(client):

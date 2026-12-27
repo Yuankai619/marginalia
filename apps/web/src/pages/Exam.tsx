@@ -165,6 +165,10 @@ export function Exam() {
                 }}
                 onDismiss={() => setDismissed((old) => [...old, job.id])}
               >
+                {/* Also says when the handout was left alone because of the user's own changes. */}
+                <p className="mt-0.5 ml-6.5 text-[0.78125rem] text-muted-foreground">
+                  {job.message}
+                </p>
                 <div className="mt-3 ml-6.5 flex flex-wrap gap-2">
                   {(["handout", "quiz"] as const)
                     .filter(

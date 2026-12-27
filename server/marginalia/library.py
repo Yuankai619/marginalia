@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from . import site_export, trash
 from .activity import CHAT, GRADE, exclusive
 from .exam.store import Exam
+from .recordings import sync
 from .store import Course, validate_id
 
 Kind = Literal["deck", "video"]
@@ -48,6 +49,8 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
                 raise HTTPException(422, "名稱不能是空的")
             entry["title"] = body.title.strip()
             course.save_manifest(manifest)
+            if kind == "video":
+                sync.rename(course, item, entry["title"])
         return entry
 
     def delete_material(kind: Kind, request: Request, course_id: str, item: str):
