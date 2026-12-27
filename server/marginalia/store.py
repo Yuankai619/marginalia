@@ -16,6 +16,8 @@ courses/<course>/
   notes/<deck>/001.md               the per-slide notes (the thing the user edits)
   chats/<id>.json                   saved agent conversations
   exams/<exam>/                     exam prep: exam.json, uploads/, handout/, quiz.json, attempts/ (exam/store.py)
+
+courses/.trash/<token>/             things deleted from the UI, restorable for 30 days (trash.py)
 """
 
 from __future__ import annotations

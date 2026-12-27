@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import re
+import zipfile
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import ingest, note_assets
+from . import config, ingest, library, note_assets, site_export
 from .agents import chat
 from .course_access import check_course, confined
 from .exam import routes as exam_routes
@@ -38,6 +39,7 @@ from .store import (
 )
 
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+MATERIAL_EXTS = config.DECK_EXTS | config.VIDEO_EXTS | config.AUDIO_EXTS | {".zip"}
 # Multipart routes capped by Content-Length before parsing: (path, max bytes, message when over).
 _BODY_LIMITS = (
     (re.compile(r"/api/courses/[^/]+/(?:decks|exams)/[^/]+/assets"), note_assets.MAX_BYTES + 64 * 1024, "圖片不能超過 10 MB"),
@@ -256,6 +258,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
 
     app.state.jobs = job_runner
     app.include_router(exam_routes.router(_course))
+    app.include_router(library.router(_course))
 
     @app.get("/api/health")
     async def health():
@@ -284,7 +287,18 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
 
     @app.post("/api/courses")
     async def create_course(body: CourseCreate):
-        course_id = body.id or slugify(body.title)
+        title = body.title.strip()
+        if not title:
+            raise _error(422, "課程名稱不能是空的")
+        course_id = body.id or slugify(title)
+        if not body.id:
+            taken = {course.id: course.info()["title"] for course in list_courses()}
+            if title in taken.values():
+                raise _error(409, "已經有同名的課程")
+            # Different names can share a slug ("C++" and "C#"), and that is not the user's problem.
+            base, n = course_id, 2
+            while course_id in taken:
+                course_id, n = f"{base}-{n}", n + 1
         try:
             course = Course(course_id)
             check_course(course)
@@ -295,7 +309,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
         course.materials.mkdir(parents=True)
         course.save_info(
             {
-                "title": body.title,
+                "title": title,
                 "language": "en+zh-TW",
                 "videoUrls": {},
                 "hiddenDecks": [],
@@ -310,8 +324,14 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
         manifest = course.manifest()
         return {
             "info": course.info(),
-            "decks": manifest["decks"],
-            "videos": manifest["videos"],
+            "decks": [
+                {**deck, "noteCount": sum(1 for _ in course.path(config.NOTES, deck["id"]).glob("[0-9][0-9][0-9].md"))}
+                for deck in manifest["decks"]
+            ],
+            "videos": [
+                {**video, "transcriptStatus": "done" if course.video_path(video["id"], "transcript.json").is_file() else "pending"}
+                for video in manifest["videos"]
+            ],
             "status": course.status(),
         }
 
@@ -319,6 +339,8 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
     async def update_course(course_id: str, body: dict[str, Any]):
         course = _course(course_id)
         allowed = {"title", "subtitle", "language", "videoUrls", "hiddenDecks"}
+        if "title" in body and not (isinstance(body["title"], str) and body["title"].strip()):
+            raise _error(422, "課程名稱不能是空的")
         info = course.info()
         info.update({key: value for key, value in body.items() if key in allowed})
         info["updatedAt"] = datetime.now(UTC).astimezone().isoformat(timespec="seconds")
@@ -344,9 +366,17 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
             confined(target, materials)
         except ValueError as exc:
             raise _error(422, "資料夾路徑不正確") from exc
-        saved = []
+        saved, rejected, titles = [], [], {}
         for upload_file in files:
             raw_name = Path(upload_file.filename or "upload").name
+            suffix = Path(raw_name).suffix.lower()
+            if suffix not in MATERIAL_EXTS:
+                rejected.append({"name": raw_name, "reason": "不支援這種檔案"})
+                continue
+            if suffix == ".zip" and not await asyncio.to_thread(zipfile.is_zipfile, upload_file.file):
+                rejected.append({"name": raw_name, "reason": "ZIP 檔打不開，可能沒有下載完整"})
+                continue
+            await upload_file.seek(0)
             name = slugify(Path(raw_name).stem) + Path(raw_name).suffix.lower()
             if name in {"", ".", ".."}:
                 raise _error(422, "檔名不正確")
@@ -365,9 +395,11 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
                 except (ValueError, OSError) as exc:
                     raise _error(422, "檔案路徑不正確") from exc
             saved.append(str(destination.relative_to(course.dir)))
+            titles[saved[-1]] = Path(raw_name).stem  # the file on disk is a slug; show the name the user gave it
         return {
             "saved": saved,
-            "manifest": await asyncio.to_thread(ingest.scan, course),
+            "rejected": rejected,
+            "manifest": await asyncio.to_thread(ingest.scan, course, titles),
         }
 
     @app.post("/api/courses/{course_id}/decks/{deck}/assets")
@@ -396,6 +428,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
     async def deck_detail(course_id: str, deck: str):
         course = _course(course_id)
         deck_info = _deck(course, deck)
+        recordings = {video["id"] for video in course.manifest()["videos"]}  # a removed one keeps its alignment
         values = []
         from .align import slide_ranges
 
@@ -406,7 +439,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
                     **slide,
                     "image": f"/files/{course.id}/generated/decks/{deck}/slides/{slide_name(index)}.webp",
                     "thumb": f"/files/{course.id}/generated/decks/{deck}/thumbs/{slide_name(index)}.webp",
-                    "ranges": slide_ranges(course, deck, index),
+                    "ranges": [r for r in slide_ranges(course, deck, index) if r["video"] in recordings],
                     "note": _note_response(course, deck, index),
                 }
             )
@@ -489,7 +522,12 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
         if body.deck and not valid_deck:
             raise _error(422, "找不到簡報")
         data = course.alignment()
-        data.setdefault("segments", []).append({**body.model_dump(), "manual": True})
+        # The correction replaces the automatic match for that stretch (align.align_course applies the same rule).
+        data["segments"] = [
+            s for s in data.get("segments", [])
+            if not (s["video"] == body.video and s["start"] >= body.start and s["end"] <= body.end)
+        ]  # fmt: skip
+        data["segments"].append({**body.model_dump(), "manual": True})
         data["segments"].sort(key=lambda value: (value["video"], value["start"]))
         write_json(course.gen / "alignment.json", data)
         return data
@@ -518,6 +556,14 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
                 },
             )
         )
+
+    @app.get("/api/courses/{course_id}/export")
+    async def download_site(course_id: str):
+        course = _course(course_id)
+        path = site_export.zip_path(course)
+        if not path.is_file():
+            raise _error(404, "還沒有匯出過網站")
+        return FileResponse(path, filename=f"{course.info()['title']}.zip", headers={"X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/courses/{course_id}/jobs")
     async def create_job(course_id: str, body: JobRequest):

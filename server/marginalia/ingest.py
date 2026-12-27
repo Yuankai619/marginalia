@@ -7,13 +7,17 @@ materials/_extracted/<zip name>/.
 
 from __future__ import annotations
 
+import logging
 import re
+import shutil
 import zipfile
 from datetime import datetime
 from pathlib import Path
 
 from . import config, media
 from .store import Course, confined_path, slugify
+
+log = logging.getLogger(__name__)
 
 DATE_PATTERNS = [
     (re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)"), lambda m: (int(m[1]), int(m[2]), int(m[3]))),
@@ -54,8 +58,14 @@ def unpack_zips(course: Course) -> list[str]:
         dest = course.path(config.MATERIALS, "_extracted", z.stem)
         if dest.exists():
             continue
-        with zipfile.ZipFile(z) as zf:
-            _safe_extract(zf, dest)
+        try:
+            with zipfile.ZipFile(z) as zf:
+                _safe_extract(zf, dest)
+        except (zipfile.BadZipFile, RuntimeError, OSError, NotImplementedError) as exc:
+            # One damaged or password-protected bundle must not keep every other file out of the course.
+            log.warning("skipped %s: %s", z.name, exc)
+            shutil.rmtree(dest, ignore_errors=True)
+            continue
         done.append(z.name)
     return done
 
@@ -68,7 +78,17 @@ def _unique(base: str, taken: set[str]) -> str:
     return out
 
 
-def scan(course: Course) -> dict:
+def _duration(path: Path) -> float | None:
+    try:
+        return round(media.duration(path), 2)
+    except Exception as exc:  # noqa: BLE001 - PyAV raises many types; a damaged recording stays listed without a length
+        log.warning("cannot read the length of %s: %s", path.name, exc)
+        return None
+
+
+def scan(course: Course, titles: dict[str, str] | None = None) -> dict:
+    """Register everything under materials/. `titles` names new files by source path (default: the file name)."""
+    titles = titles or {}
     course.materials.mkdir(parents=True, exist_ok=True)
     unpack_zips(course)
     old = course.manifest()
@@ -79,7 +99,7 @@ def scan(course: Course) -> dict:
     files = []
     for path in course.materials.rglob("*"):
         course.source_path(str(path.relative_to(course.dir)))
-        if path.is_file() and not any(part.startswith(".") for part in path.parts):
+        if path.is_file() and not any(part.startswith(".") for part in path.relative_to(course.materials).parts):
             files.append(path)
     for p in sorted(files, key=lambda p: natural_key(p.name)):
         ext = p.suffix.lower()
@@ -91,7 +111,7 @@ def scan(course: Course) -> dict:
                 continue  # PowerPoint lock file
             entry = {
                 "id": prev.get("id") or _unique(slugify(p.stem), taken),
-                "title": prev.get("title") or p.stem,
+                "title": prev.get("title") or titles.get(rel) or p.stem,
                 "source": rel,
                 "date": guess_date(p.stem, p.stat().st_mtime),
                 "size": p.stat().st_size,
@@ -105,7 +125,7 @@ def scan(course: Course) -> dict:
         elif ext in config.VIDEO_EXTS or ext in config.AUDIO_EXTS:
             entry = {
                 "id": prev.get("id") or _unique(slugify(p.stem), taken),
-                "title": prev.get("title") or p.stem,
+                "title": prev.get("title") or titles.get(rel) or p.stem,
                 "source": rel,
                 "date": guess_date(p.stem, p.stat().st_mtime),
                 "size": p.stat().st_size,
@@ -114,7 +134,7 @@ def scan(course: Course) -> dict:
             }
             taken.add(entry["id"])
             unchanged = all(prev.get(key) == entry[key] for key in ("size", "mtimeNs"))
-            entry["duration"] = prev.get("duration") if unchanged and prev.get("duration") else round(media.duration(p), 2)
+            entry["duration"] = prev.get("duration") if unchanged and prev.get("duration") else _duration(p)
             videos.append(entry)
 
     decks.sort(key=lambda d: natural_key(d["title"]))

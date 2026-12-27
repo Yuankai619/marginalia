@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from .. import note_assets
+from .. import note_assets, trash
 from ..llm.accounts import accounts
 from ..store import Course, slugify, validate_id
 from . import grade
@@ -221,10 +221,13 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
     def delete_upload(course_id: str, exam_id: str, name: str):
         exam = exam_of(course_id, exam_id)
         try:
-            exam.delete_upload(name)
+            path = exam.upload_path(name)
+            if not path.is_file():
+                raise FileNotFoundError(name)
+            token = trash.discard(path, "upload", name, exam.course.id)
         except (ValueError, FileNotFoundError) as exc:
             raise _error(404, "找不到上傳檔") from exc
-        return {"uploads": exam.uploads()}
+        return {"uploads": exam.uploads(), "trash": token}
 
     def section_index(n: int) -> int:
         if not 1 <= n <= 999:

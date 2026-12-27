@@ -19,7 +19,6 @@ from ..store import (
     exclusive_output,
     read_json,
     slugify,
-    unlink_output,
     validate_id,
     write_json,
     write_text,
@@ -164,12 +163,6 @@ class Exam:
                 except FileExistsError:
                     name, count = f"{stem}-{count}.{ext}", count + 1
         return next(u for u in self.uploads() if u["name"] == name)
-
-    def delete_upload(self, name: str) -> None:
-        path = self.upload_path(name)
-        if not path.is_file():
-            raise FileNotFoundError(name)
-        unlink_output(path)
 
     # handout
     def section_path(self, n: int) -> Path:

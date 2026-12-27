@@ -44,7 +44,7 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
     from faster_whisper import WhisperModel
 
     model_name = model_name or config.WHISPER_MODEL
-    progress(0.01, f"載入 Whisper 模型 {model_name}")
+    progress(0.01, "載入語音辨識模型，第一次使用會先下載")
     model = WhisperModel(model_name, device="auto", compute_type="int8", cpu_threads=config.WHISPER_THREADS)
     prompt = f"{course.info()['title']} lecture. 課程以英文為主，穿插中文。{_vocabulary(course)}"
     segments_iter, info = model.transcribe(
