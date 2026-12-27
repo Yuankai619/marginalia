@@ -6,6 +6,7 @@ import {
   Film,
   FolderSearch,
   LoaderCircle,
+  Mic,
   Presentation,
   Sparkles,
 } from "lucide-react";
@@ -514,6 +515,19 @@ export function CourseHome() {
     <AppShell
       readOnly={!data.editable}
       crumbs={[{ label: course?.info.title ?? "課程" }]}
+      actions={
+        data.mode === "local" && (
+          <Button
+            size="sm"
+            variant="outline"
+            render={
+              <Link to={`/record?course=${encodeURIComponent(courseId)}`} />
+            }
+          >
+            <Mic /> 錄製
+          </Button>
+        )
+      }
     >
       {error ? (
         <EmptyState
@@ -630,7 +644,17 @@ export function CourseHome() {
                       aria-hidden
                     />
                     <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium">
-                      {video.title}
+                      {data.mode === "local" &&
+                      /^rec-[a-f0-9]{32}$/.test(video.id) ? (
+                        <Link
+                          className="text-brand hover:underline"
+                          to={`/record/${video.id.slice(4)}`}
+                        >
+                          {video.title}
+                        </Link>
+                      ) : (
+                        video.title
+                      )}
                     </span>
                     {video.date && (
                       <span className="nums text-[12.5px] text-muted-foreground max-sm:hidden">

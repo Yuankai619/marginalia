@@ -1,5 +1,6 @@
 # course content stays local: materials, rendered slides, transcripts, notes
 courses/*
+.recordings/
 !courses/README.md
 .orch/
 .logs/
