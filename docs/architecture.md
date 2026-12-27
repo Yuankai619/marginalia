@@ -671,3 +671,81 @@ Never expose vectors, samples of speech or similarity matrices through the libra
   keep the existing fingerprint and segment contract. Word timings may be stored for
   attribution. Public export still allowlists only start, end and text per segment.
   As with any course, review transcript text before choosing to publish it.
+
+### Local processing and privacy
+
+The server mixes no tracks. The recorder uses one media clock and a Web Audio compressor
+feeding one output track. The client requests two-second data events, writes each blob to
+IndexedDB before upload, removes it on acknowledgement and retries while capturing.
+It asks the browser for an exclusive lock per recording when Web Locks are available.
+Browser storage is finite. On quota exhaustion capture stops so the contiguous saved prefix
+can be recovered. On an abrupt close, the encoder's final unflushed portion can be lost.
+Use the same browser profile and origin to recover offline parts. A new device only sees
+server-acknowledged parts. At 2.2 Mbit/s video plus 96 kbit/s audio, budget roughly 3.1 GB
+for three hours and a second copy while remuxing. Actual rates and keyframes vary.
+
+The server accepts one writer per recording in the local, single-process job runner.
+A PUT syncs each part and the session cursor by atomic replacement. Finish checks the
+count, streams parts into FFmpeg in order, creates a seekable file and publishes it by
+hard link. Chunks are removed only after registering the material and saving a checkpoint.
+Keep the private root and courses on the same filesystem. Transcription or model failures
+can retry from published media. A restart during processing follows normal job recovery.
+Rename and move keep the file stem and update the manifest title. Moving keeps the
+transcript fingerprint valid, since source paths are relative and file identity is preserved.
+
+The recording worker reads 16 kHz mono PCM from an unlinked temporary file. It uses
+[public ONNX segmentation weights](https://huggingface.co/onnx-community/pyannote-segmentation-3.0)
+and [3D-Speaker CAM++ Chinese-English](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)
+from public URLs, with SHA-256 verification. No token, gated download, Python from a model repo,
+hosted speech inference or separate speech service is involved. The two downloads total about
+34 MB. The cache defaults to `~/.cache/marginalia/speakers`. Set `MARGINALIA_SPEAKER_MODELS`
+to an alternate directory with `segment.onnx` and `campplus.onnx` to pre-provision them.
+Whisper keeps its existing model setting and cache.
+
+- A ten-second segmentation window has one second of context on each side. It distinguishes
+  silence, individual local speakers and pair overlap. Three local speakers can be represented
+  in a window. Local labels do not carry between windows. Limit clean embedding spans to four
+  seconds, skip spans shorter than 1.1 s and never enroll a detected overlap.
+- Seed session centroids with long turns. Re-score all turns against the final centroids
+  (up to 64) and abstain for weak scores or a close runner-up. This bounds storage and
+  avoids an all-pairs matrix over an entire lecture.
+- Decode with faster-whisper at speaker changes, in blocks of at most 120 seconds.
+  Word times are offset to the media clock. Keep single-speaker lines intact. For a
+  hand-off, assign by word overlap and join consecutive words with the same attribution.
+  A word touching detected simultaneous speech gets no speaker. Very short fragments,
+  mixed support and missing timing evidence stay uncertain. Role suggestions come from
+  local phrase cues in the attributed text. No role is inferred from a voiceprint.
+- Match only from at least three seconds of consistent single-speaker evidence, using
+  up to six intervals of at least 1.5 s each. The best library cosine must reach 0.80
+  and exceed the runner-up by at least 0.12. Two session speakers claiming the same
+  entry both abstain. No implicit update from automatic matches. A manual save computes
+  a 192-dimensional unit vector again from the checked source and clean intervals.
+  The library uses model id `campplus-zh-en-advanced-v1` and a mean per merged entry.
+  Deletion rewrites the library without that entry and its samples. This does not erase
+  media, independently made backups or historical labels. The private directory is
+  excluded from course access, Vite filesystem serving and git. API list and result
+  responses contain metadata only about library entries.
+
+### Synthetic evaluation
+
+Run the optional checks in [recording-tests.md](recording-tests.md). On this development
+machine (CPU, two ONNX threads, 16 kHz), three synthetic voices spoke English and Mandarin.
+The clean recording was 49.39 seconds. A different 60.54-second script mixed tight hand-offs,
+overlaps and additive noise. Times below are medians of three warm runs including embedding
+and clustering, excluding Whisper and model download. DER uses a 10 ms grid with optimal
+speaker permutation, no boundary collar, and counts an abstention as a miss. Overlap recall
+measures concurrent reference frames marked uncertain for overlap.
+
+| Method | Clean DER | Clean time | Mixed DER | Mixed time | Mixed overlap recall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Silero pauses + CAM++ online centroids | 1.09% | 0.323 s | 66.01% | 0.391 s | 0% |
+| Powerset segmentation + online centroids | 2.33% | 0.483 s | 41.62% | 0.576 s | 84.52% |
+| Powerset + bounded spans + full-session reassignment | 2.33% | 0.487 s | 19.06% | 0.587 s | 84.52% |
+
+The third method retained all three speakers in the mixed case with similar runtime to the
+second. The pause baseline merged them. The overlap detector still missed some simultaneous
+speech. Calibration on different utterances from three Piper and four Flite voices yielded
+seven same-voice cosines from 0.818 to 0.890, with a maximum of 0.471 across 42 cross-voice
+pairs. The 0.80 cutoff prioritizes rejecting false names. The additional margin and evidence
+checks can reject true matches. These synthetic samples do not estimate real-world error rates
+or establish identity. Confirm names before saving.
