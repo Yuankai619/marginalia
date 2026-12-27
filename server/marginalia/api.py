@@ -383,7 +383,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
                     count += 1
                 except (ValueError, OSError) as exc:
                     raise _error(422, "檔案路徑不正確") from exc
-            saved.append(str(destination.relative_to(course.dir)))
+            saved.append(destination.relative_to(course.dir).as_posix())
         return {
             "saved": saved,
             "manifest": await asyncio.to_thread(ingest.scan, course),

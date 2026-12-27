@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -486,6 +487,7 @@ def test_store_validation_errors_are_http_errors(tmp_path, monkeypatch):
         )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no directory descriptors to pin")
 @pytest.mark.parametrize("when", ["before-pin", "after-pin"])
 @pytest.mark.parametrize("folder", ["drop", "drop/nested"])
 @pytest.mark.parametrize("ancestor", ["drop", "materials"])

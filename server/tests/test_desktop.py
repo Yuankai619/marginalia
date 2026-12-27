@@ -87,3 +87,7 @@ def test_portable_output_refuses_links(tmp_path):
         pass
     with pytest.raises(OSError):
         store_portable.read_pinned(tmp_path / "link" / "f")
+    (tmp_path / "dangling").symlink_to(tmp_path / "untouched")
+    with pytest.raises(FileExistsError), store_portable.exclusive_output(tmp_path / "dangling", root=tmp_path):
+        pass
+    assert not (tmp_path / "untouched").exists()

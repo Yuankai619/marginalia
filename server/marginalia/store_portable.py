@@ -57,6 +57,9 @@ def atomic_output(path: Path, *, root: Path | None = None) -> Iterator[BinaryIO]
 def exclusive_output(path: Path, *, root: Path) -> Iterator[BinaryIO]:
     destination = _destination(path, root)
     _check_parents(destination.parent)
+    # Windows creates the file a dangling link points at, even with O_EXCL.
+    if _is_link(destination):
+        raise FileExistsError(destination)
     fd = os.open(destination, _CREATE, 0o600)
     try:
         with os.fdopen(fd, "wb") as output:
