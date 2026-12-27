@@ -44,6 +44,8 @@ server/                   Python 3.12, uv
     api.py                FastAPI app
     auth.py webapp.py     private server only: login, serving the built web app
     disk.py gpu.py        private server only: disk reserve for uploads, speech models on a shared GPU
+    reader.py             private server only: prebuilt static reader for exports, instead of Node.js
+    cancel.py             lets code deep inside a job notice that the job was cancelled
     export.py             static export used by `pnpm build`
     cli.py                `uv run marginalia <cmd>`
 courses/                  user data, git-ignored (see store.py for the layout)
@@ -574,22 +576,39 @@ desktop app behave as before.
 | --- | --- |
 | `MARGINALIA_AUTH_PASSWORD_FILE` | Require a login. The server refuses to start if the file is missing or holds fewer than 16 characters. |
 | `MARGINALIA_WEB_DIST` | Serve this web build; unknown paths outside `/api`, `/files` and `/assets` return `index.html`. |
-| `MARGINALIA_MIN_FREE_GB` | Refuse request bodies (507) that would leave less free space on the courses disk. Bodies need a `Content-Length` (411). |
+| `MARGINALIA_MIN_FREE_GB` | Refuse request bodies (507) that would leave less free space on the courses disk. See Disk reserve. |
 | `MARGINALIA_CLAUDE_LOGIN_COMMAND` | Adds `loginCommand` to the Claude account, shown in place of `claude auth login`. |
 | `MARGINALIA_GPU=1` | Run speech models through `gpu.py`. |
+| `MARGINALIA_WHISPER_REVISION` | Use exactly this Hugging Face commit of the speech model, from the local cache only. `deploy/fetch_model.py` downloads and verifies it. |
+| `MARGINALIA_STATIC_DIST` | A static reader built for the address `/__MARGINALIA_BASE__/`. See Export without Node.js. |
 
 ### Login
 
 - `AuthMiddleware` wraps every route, including ones added later. Without a session: 401 `{detail}`, or 303 to
   `/login?next=<path>` for page visits. Only `/login` answers; there is no public health endpoint.
 - `GET /login` is a plain HTML form. `POST /login` (`password`, `next`) sets an HttpOnly, SameSite=Strict cookie.
-  `POST /logout` returns 204 and ends the session. Sessions end after 24 idle hours or 7 days.
+  `POST /logout` returns 204 and ends the session. If that cannot be stored, so that a restart would bring the session
+  back, it returns 500 with a `detail` and can be repeated. Sessions end after 24 idle hours or 7 days.
 - Every request other than GET, HEAD and OPTIONS needs an `Origin` equal to the page's own origin. A missing `Origin`
   is refused too, unlike local mode. GET routes must stay free of side effects.
 - Ten failed logins within five minutes block new logins until the oldest failure is five minutes old. The count covers
-  the whole service, because everyone arrives through the same tunnel address. Existing sessions are not affected.
+  the whole service, because everyone arrives through the same tunnel address. Existing sessions are not affected. A
+  file named `unlock` beside the password file, at most ten minutes old, lets the right password through; using it
+  deletes the file and ends the block.
 - Sessions are kept beside the password file as HMACs keyed by the password: they survive a restart, and a new password
   ends them all. An open event stream is cut when its session ends.
+- The web app never leaves the page on a 401. `lib/session.ts` shows a notice with a login link that opens a new tab,
+  and hides it once a request succeeds. Everything that calls the backend passes its response status to
+  `reportStatus()`, including XMLHttpRequest uploads. A refused upload was not stored: send the same part again.
+
+### Disk reserve
+
+- POST, PUT and PATCH bodies count from the first byte: twice for multipart, which is spooled before it is copied, and
+  once for anything else. Space claimed by a request in progress is reserved until it ends. Bodies need a
+  `Content-Length` (411).
+- JSON bodies up to 1 MiB always pass, so notes can be saved and things deleted on a full disk. Clients that send
+  recordings must use a binary or multipart type.
+- Files written by jobs are not covered.
 
 ### Speech models on a shared GPU
 
@@ -597,11 +616,20 @@ desktop app behave as before.
 child process and passes on what it yields. The model is loaded inside the child, so all GPU memory is returned when
 the work ends, crashes or is cancelled. A lock file allows one GPU run at a time across processes. Out of memory waits
 30 seconds and retries, four attempts in all; then, or at once when CUDA is unusable, the work restarts on the CPU.
-`on_start(device)` must drop results of an earlier attempt. New speech models (speaker recognition) should use the
-same function and keep their weights under `HF_HOME`.
+`on_start(device)` must drop results of an earlier attempt; `on_wait()` is called once each time the work starts
+waiting.
+
+`gpu.run` checks for a cancelled job twice a second while it waits, loads or decodes. Code that writes a result calls
+`cancel.checkpoint()` right before it; the job runner installs the check, and outside a job it does nothing.
 
 When note generation fails and Claude is not signed in, the job's `error` says so; slides and transcripts made by the
 same job are kept.
+
+### Export without Node.js
+
+The image has no Node.js. It holds a second web build in static mode whose address is the placeholder
+`/__MARGINALIA_BASE__/`. `reader.install(out, base)` copies it to `out`, writes the real address into the HTML,
+JavaScript and CSS, and returns True. It returns False when `MARGINALIA_STATIC_DIST` is unset; the caller then runs Vite.
 
 ## LLM usage rule
 

@@ -1,9 +1,8 @@
 # Run through ./marginalia.sh, which writes the settings to .env.
-name: marginalia
 services:
   app:
     image: ${MARGINALIA_IMAGE:?}
-    container_name: marginalia
+    pull_policy: never # the tag exists only on this machine
     user: ${MARGINALIA_UID:?}:${MARGINALIA_GID:?}
     restart: unless-stopped
     ports:

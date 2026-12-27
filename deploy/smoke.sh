@@ -1,28 +1,34 @@
 #!/usr/bin/env bash
-# Start an image the way a server does (CPU only, throwaway data) and check the login and crash recovery.
+# Install an image the way a server does (CPU only, no speech model, throwaway data) and check the login, crash
+# recovery, a password change, an update, a rollback and a failed update. Removes only what it made.
 # Usage: deploy/smoke.sh <image>
 set -euo pipefail
 image="${1:?Usage: deploy/smoke.sh <image>}"
-if docker container inspect marginalia >/dev/null 2>&1; then
-  echo "A marginalia container already exists here; refusing to touch it." >&2
-  exit 1
-fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/marginalia-smoke.XXXXXX")"
 cp "$(dirname "$0")"/{marginalia.sh,compose.yaml,compose.gpu.yaml} "$work"
 cd "$work"
+project="marginalia-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+container() { docker ps --all --quiet --filter "label=com.docker.compose.project=$project"; }
 cleanup() {
-  [[ $? -eq 0 ]] || docker logs --tail 40 marginalia >&2 || true
-  docker rm --force marginalia >/dev/null
-  docker network rm marginalia_default >/dev/null
+  local code=$? id tag
+  id="$(container)"
+  if [[ -n "$id" ]]; then
+    [[ $code -eq 0 ]] || docker logs --tail 40 "$id" >&2 || true
+    docker rm --force "$id" >/dev/null
+    docker network rm "${project}_default" >/dev/null
+  fi
+  while read -r tag _; do docker image rm "$tag" >/dev/null 2>&1 || true; done < <(cat images 2>/dev/null)
+  docker image rm "marginalia:$project-next" "marginalia:$project-broken" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
 
-mkdir courses home models auth tmp gpu backups
-(umask 077 && head -c 24 /dev/urandom | base64 | tr -d '\n' >auth/password)
 port=18979
-printf 'MARGINALIA_%s\n' "IMAGE=$image" "UID=$(id -u)" "GID=$(id -g)" "PORT=$port" GPU=0 CPUS=2 MEMORY=2g >.env
-./marginalia.sh start
+printf '%s\n' "COMPOSE_PROJECT_NAME=$project" "MARGINALIA_PORT=$port" MARGINALIA_GPU=0 MARGINALIA_FETCH_MODEL=0 \
+  MARGINALIA_CPUS=2 MARGINALIA_MEMORY=2g MARGINALIA_MIN_FREE_GB=1 >.env
+printf 'FROM %s\nLABEL marginalia.smoke=next\n' "$image" | docker build --quiet --tag "marginalia:$project-next" - >/dev/null
+printf 'FROM %s\nCMD ["false"]\n' "$image" | docker build --quiet --tag "marginalia:$project-broken" - >/dev/null
+./marginalia.sh setup "$image"
 
 base="http://localhost:$port"
 expect() { # expected-status curl-arguments...
@@ -31,16 +37,27 @@ expect() { # expected-status curl-arguments...
   got="$(curl --silent --max-time 10 --output /dev/null --write-out '%{http_code}' "$@")"
   [[ "$got" == "$want" ]] || { echo "Expected $want, got $got: ${*: -1}" >&2; exit 1; }
 }
+sign_in() { # expected-status password-file; curl would send the file's line break, so it goes through a pipe
+  tr -d '\n' <"$2" | expect "$1" --header "Origin: $base" --cookie-jar cookies --data-urlencode password@- "$base/login"
+}
+running() { [[ "$(docker inspect --format '{{.Config.Image}}' "$(container)")" == "$project:$1" ]]; }
+
 for path in / /api/courses /api/events /files/x/materials/y.mp4 /openapi.json; do expect 401 "$base$path"; done
 expect 403 --data password=x "$base/login"
 expect 401 --header "Origin: $base" --data password=wrong "$base/login"
-expect 303 --header "Origin: $base" --cookie-jar cookies --data-urlencode password@auth/password "$base/login"
+sign_in 303 auth/password
 expect 200 --cookie cookies "$base/"
 expect 200 --cookie cookies --header "Origin: $base" --header 'Content-Type: application/json' --data '{"title":"smoke"}' "$base/api/courses"
 [[ "$(stat -c %a auth/password auth/sessions.json | sort -u)" == 600 ]]
+docker exec "$(container)" python -c '
+import pathlib, tempfile
+from marginalia import reader
+out = pathlib.Path(tempfile.mkdtemp()) / "site"
+assert reader.install(out, "/demo/") and "\"/demo/assets/" in (out / "index.html").read_text()
+assert not any(b"__MARGINALIA" in p.read_bytes() for p in out.rglob("*") if p.is_file())'
 
 # The restart policy only counts an exit from inside, so end the server process rather than the container.
-docker exec marginalia python -c '
+docker exec "$(container)" python -c '
 import os
 for pid in filter(str.isdigit, os.listdir("/proc")):
     if pid != "1" and b"uvicorn" in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0", 2)[1]:
@@ -50,5 +67,22 @@ for _ in $(seq 60); do
   sleep 0.5
 done
 expect 200 --cookie cookies "$base/api/courses/smoke"
-[[ "$(docker inspect --format '{{.RestartCount}}' marginalia)" == 1 ]]
+[[ "$(docker inspect --format '{{.RestartCount}}' "$(container)")" == 1 ]]
+
+cp auth/password old-password
+./marginalia.sh new-password
+expect 401 --cookie cookies "$base/api/courses/smoke"
+sign_in 401 old-password
+sign_in 303 auth/password
+
+first="${image##*:}"
+./marginalia.sh update "marginalia:$project-next"
+running "$project-next"
+expect 200 --cookie cookies "$base/api/courses/smoke"
+./marginalia.sh rollback
+running "$first"
+if ./marginalia.sh update "marginalia:$project-broken"; then echo "A broken image was accepted" >&2; exit 1; fi
+running "$first"
+expect 200 --cookie cookies "$base/api/courses/smoke"
+[[ "$(find backups -mindepth 1 -maxdepth 1 | wc -l)" == 2 ]]
 echo "Smoke test passed"

@@ -8,7 +8,9 @@
 !server/uv.lock
 !server/.python-version
 !deploy/healthcheck.py
+!deploy/fetch_model.py
 **/node_modules
 **/dist
+**/dist-static
 **/__pycache__
 **/.env*

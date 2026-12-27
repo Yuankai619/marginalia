@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Manage one Marginalia container. Everything it owns is named marginalia* and lives in this script's directory.
+# Manage one Marginalia installation: this directory, plus containers, images and a network named after its project.
+# Other installations and other people's Docker objects are never touched, whatever they are called.
 set -euo pipefail
 umask 077
 cd "$(dirname "$(readlink -f "$0")")"
+unset "${!MARGINALIA_@}" "${!COMPOSE_@}" # settings come from .env, not from the caller's shell
 
 usage() {
   cat <<'TEXT'
@@ -13,43 +15,95 @@ Usage: ./marginalia.sh <command>
   start | stop | restart | status | logs
   claude-login     Sign in to Claude (interactive)
   new-password     Replace the login password and end every session
-  backup           Archive notes, transcripts and settings into backups/ (keeps the newest 7)
+  unlock           Accept the right password for 10 minutes while too many failed logins block everyone
+  backup           Save notes, transcripts, recordings and settings into backups/ (keeps the newest 7)
+<image> is a file made by build.sh, or the name of a loaded image such as marginalia:1a2b3c4d5e6f.
 TEXT
 }
 
 die() { echo "$*" >&2; exit 1; }
-setting() { sed -n "s/^$1=//p" .env | tail -n 1; }
+setting() { [[ ! -f .env ]] || sed -n "s/^$1=//p" .env | tail -n 1; }
 
-put() { # replace one setting without touching the others
+put() { # put NAME VALUE [NAME VALUE...]: replace settings together, or not at all
   local next
   next="$(mktemp .env.XXXXXX)"
-  { [[ ! -f .env ]] || grep -v "^$1=" .env || true; echo "$1=$2"; } >"$next"
+  [[ ! -f .env ]] || cat .env >"$next"
+  while [[ $# -gt 0 ]]; do
+    sed -i "/^$1=/d" "$next"
+    echo "$1=$2" >>"$next"
+    shift 2
+  done
   mv "$next" .env
 }
 
 compose() {
   local files=(--file compose.yaml)
   [[ "$(setting MARGINALIA_GPU)" != 1 ]] || files+=(--file compose.gpu.yaml)
-  docker compose --project-directory . "${files[@]}" "$@"
+  docker compose --project-name "$project" --project-directory "$PWD" "${files[@]}" "$@"
 }
 
-check_image() {
-  [[ "$1" == marginalia:* ]] || die "The image must be named marginalia:<version>."
-  docker image inspect "$1" >/dev/null 2>&1 || die "Image $1 is not loaded. Run: docker load --input marginalia.tar"
+find_container() { # sets $container, empty when there is none
+  local owner
+  container="$(compose ps --all --quiet app)"
+  [[ -n "$container" ]] || return 0
+  owner="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$container")"
+  [[ "$owner" == "$PWD" ]] || die "$project belongs to $owner. For a separate installation, start from an empty directory."
 }
+
+state() { docker inspect --format "{{$1}}" "$container"; }
 
 wait_healthy() {
-  local state
+  local now
+  find_container
   for _ in $(seq 60); do
-    state="$(docker inspect --format '{{.State.Health.Status}} {{.State.Status}} {{.RestartCount}}' marginalia)"
-    [[ "$state" != healthy\ running\ * ]] || return 0
-    [[ "$state" =~ \ [0-2]$ ]] || return 1 # crash loop
+    now="$(docker inspect --format '{{.State.Health.Status}} {{.State.Status}} {{.RestartCount}}' "$container")" || return 1
+    [[ "$now" != healthy\ running\ * ]] || return 0
+    [[ "$now" =~ \ [0-2]$ ]] || return 1 # crash loop
     sleep 2
   done
   return 1
 }
 
-up() { compose up --detach --remove-orphans && wait_healthy; }
+up() { compose up --detach && wait_healthy; }
+
+image_id() { # docker prints an empty line for a missing image
+  local id
+  id="$(docker image inspect --format '{{.Id}}' "$1" 2>/dev/null)" && echo "$id"
+}
+
+adopt() { # give an image this installation's own tag, in $candidate, and remember that we made it
+  local source="$1" id loaded=
+  if [[ -f "$source" ]]; then
+    source="$(tar --extract --to-stdout --file "$source" manifest.json | grep -o '"marginalia:[A-Za-z0-9._-]*"' | head -n 1 | tr -d '"')" ||
+      die "$1 is not an image made by build.sh."
+    if ! image_id "$source" >/dev/null; then # a tag that already exists may be somebody else's: use it, never replace it
+      docker load --input "$1" >/dev/null
+      loaded=1
+    fi
+  fi
+  [[ "$source" == marginalia:* || "$source" == "$project":* ]] || die "The image must be a file or be named marginalia:<version>."
+  id="$(image_id "$source")" || die "Image $source is not loaded."
+  candidate="$project:${source##*:}"
+  if [[ "$source" != "$candidate" ]]; then
+    [[ "$(image_id "$candidate" || echo "$id")" == "$id" ]] || die "$candidate already names a different image."
+    grep -qxF "$candidate $id" images 2>/dev/null || echo "$candidate $id" >>images
+    docker tag "$source" "$candidate"
+    [[ -z "$loaded" ]] || docker image rm "$source" >/dev/null # only the tag; $candidate keeps the image
+  fi
+}
+
+remove_old_images() { # only tags recorded by adopt, only while they still name the same image
+  local tag id next
+  next="$(mktemp .images.XXXXXX)"
+  while read -r tag id; do
+    if [[ "$tag" == "$(setting MARGINALIA_IMAGE)" || "$tag" == "$(setting MARGINALIA_PREVIOUS)" ]]; then
+      echo "$tag $id" >>"$next"
+    elif [[ "$(image_id "$tag")" == "$id" ]]; then
+      docker image rm "$tag" >/dev/null || echo "$tag $id" >>"$next"
+    fi
+  done <images
+  mv "$next" images
+}
 
 write_password() {
   local next
@@ -59,8 +113,14 @@ write_password() {
 }
 
 one_off() { # run a tool from the image with nothing but the given mounts
-  docker run --rm --name "marginalia-setup-$$" --user "$(id -u):$(id -g)" --cap-drop ALL \
+  docker run --rm --name "$project-setup-$$" --user "$(id -u):$(id -g)" --cap-drop ALL \
     --security-opt no-new-privileges:true --cpus 4 --memory 4g "$@"
+}
+
+fetch_model() { # the exact files this image expects; quick when they are already here
+  [[ "$(setting MARGINALIA_FETCH_MODEL)" != 0 ]] || return 0
+  echo "Checking the speech model (about 1.6 GB on first use)"
+  one_off --volume "$PWD/models:/data/models" "$candidate" python /app/fetch_model.py
 }
 
 free_port() {
@@ -72,21 +132,18 @@ free_port() {
 }
 
 setup() {
-  local image="${1:-}" dir
-  [[ -n "$image" ]] || die "Usage: ./marginalia.sh setup <image>"
-  check_image "$image"
+  local dir
   [[ "$(id -u)" != 0 ]] || die "Run this as a normal user."
+  adopt "$1"
+  [[ -z "$container" || "$(state .Config.Image)" == "$candidate" ]] || die "Already installed. Use: ./marginalia.sh update <image>"
   mkdir -p courses home models auth tmp gpu backups
   [[ -s auth/password ]] || write_password
-  put MARGINALIA_IMAGE "$image"
-  put MARGINALIA_UID "$(id -u)"
-  put MARGINALIA_GID "$(id -g)"
+  put MARGINALIA_IMAGE "$candidate" MARGINALIA_UID "$(id -u)" MARGINALIA_GID "$(id -g)"
   [[ -n "$(setting MARGINALIA_PORT)" ]] || put MARGINALIA_PORT "$(free_port)"
   if [[ -z "$(setting MARGINALIA_GPU)" ]]; then
     dir="$(dirname "$(ldconfig -p | sed -n 's/.*libcuda\.so\.1 (.*x86-64.*=> //p' | head -n 1)")"
     if [[ -c /dev/nvidia0 && -c /dev/nvidia-uvm && -e "$dir/libnvidia-ptxjitcompiler.so.1" ]]; then
-      put MARGINALIA_DRIVER_DIR "$dir"
-      put MARGINALIA_GPU 1
+      put MARGINALIA_DRIVER_DIR "$dir" MARGINALIA_GPU 1
     else
       put MARGINALIA_GPU 0
     fi
@@ -95,69 +152,132 @@ setup() {
     echo "Downloading CUDA libraries (about 0.4 GB, 0.6 GB unpacked)"
     # Through tmp/: the default would fill the container layer on the system disk.
     one_off --volume "$PWD/gpu:/gpu" --volume "$PWD/tmp:/data/tmp" \
-      --volume "$PWD/gpu-requirements.txt:/requirements.txt:ro" --entrypoint /usr/local/bin/python "$image" \
+      --volume "$PWD/gpu-requirements.txt:/requirements.txt:ro" --entrypoint /usr/local/bin/python "$candidate" \
       -m pip install --no-cache-dir --no-deps --require-hashes --only-binary :all: --target /gpu --requirement /requirements.txt
   fi
-  echo "Downloading the speech model (about 1.6 GB)"
-  one_off --volume "$PWD/models:/data/models" "$image" \
-    python -c 'from faster_whisper import download_model; from marginalia import config; download_model(config.WHISPER_MODEL)'
+  fetch_model
   up || die "The container did not become healthy. See: ./marginalia.sh logs"
   echo "Running on http://127.0.0.1:$(setting MARGINALIA_PORT)"
   echo "Login password file: $PWD/auth/password"
 }
 
-remove_old_images() { # only this project's tags, keeping the current and the previous one
-  local tag
-  docker image ls --filter 'reference=marginalia:*' --format '{{.Repository}}:{{.Tag}}' | while read -r tag; do
-    [[ "$tag" == "$(setting MARGINALIA_IMAGE)" || "$tag" == "$(setting MARGINALIA_PREVIOUS)" ]] || docker image rm "$tag" || true
-  done
-}
-
-switch() {
+switch() { # .env names the new image only once it is healthy; .pending marks everything in between
   local image="$1" current
-  check_image "$image"
   current="$(setting MARGINALIA_IMAGE)"
   [[ "$image" != "$current" ]] || die "$image is already running."
-  put MARGINALIA_IMAGE "$image"
-  if up; then
-    put MARGINALIA_PREVIOUS "$current"
+  echo "$image" >.pending
+  if MARGINALIA_IMAGE="$image" up; then
+    put MARGINALIA_IMAGE "$image" MARGINALIA_PREVIOUS "$current"
+    rm .pending
     echo "Now running $image (previous: $current)"
     return
   fi
   echo "$image did not become healthy; its last log lines:" >&2
-  docker logs --tail 20 marginalia >&2 || true
-  put MARGINALIA_IMAGE "$current"
+  docker logs --tail 20 "$container" >&2 || true
   up || die "Returning to $current failed as well."
+  rm .pending
   die "Returned to $current."
 }
 
-backup() {
-  local file kept
-  file="backups/marginalia-$(date +%Y%m%d-%H%M%S).tar.gz"
-  # Uploads, rendered slides and capture chunks are large and can be supplied or built again.
-  tar --create --gzip --file "$file.part" \
-    --exclude='courses/*/materials' --exclude='courses/*/generated/decks/*/slides' \
-    --exclude='courses/*/generated/decks/*/thumbs' --exclude='deck.pdf' --exclude='frames.npz' --exclude='audio.wav' \
-    --exclude='courses/.recordings/*/chunks' courses .env
-  mv "$file.part" "$file"
-  mapfile -t kept < <(ls -1t backups/marginalia-*.tar.gz)
-  [[ ${#kept[@]} -le 7 ]] || rm -- "${kept[@]:7}"
-  echo "$PWD/$file"
+recover() { # finish what an interrupted command left behind
+  rm -rf -- backups/.partial-*
+  [[ -z "$container" || "$(state .State.Status)" != paused ]] || docker unpause "$container" >/dev/null
+  if [[ -f .pending && "$1" != stop ]]; then
+    echo "An update was interrupted; returning to $(setting MARGINALIA_IMAGE)" >&2
+    if up; then rm .pending; else echo "It did not become healthy. See: ./marginalia.sh logs" >&2; fi
+  fi
+}
+
+partial='' paused=''
+end_backup() {
+  [[ -z "$paused" ]] || docker unpause "$container" >/dev/null
+  paused=''
+  [[ -z "$partial" ]] || rm -rf -- "$partial"
+  partial=''
+}
+
+backup() { # <time>/data.tar.gz holds small files; <time>/media holds recordings as hard links, which take no extra space
+  local target kept
+  chmod 700 backups
+  trap end_backup EXIT
+  trap 'exit 1' INT TERM HUP
+  while target="backups/$(date +%Y%m%d-%H%M%S)"; [[ -e "$target" ]]; do sleep 1; done
+  partial="$(mktemp -d backups/.partial-XXXXXX)" # mode 0700, which also covers the links below it
+  mkdir "$partial/media"
+  if [[ -n "$container" && "$(state .State.Status)" == running ]]; then
+    paused=1 # a few seconds in which no file changes; requests wait
+    docker pause "$container" >/dev/null
+  fi
+  # A recording exists nowhere else. Other uploads can be supplied again, and everything excluded below rebuilt or
+  # already deleted (.trash).
+  find courses -regextype posix-extended -type f \
+    \( -regex 'courses/[^/.][^/]*/materials/rec-[0-9a-f]{32}\.[^/]+' -o -regex 'courses/\.recordings/[^/]+/chunks/[^/]+' \) -print0 |
+    xargs --null --no-run-if-empty cp --link --parents --target-directory "$partial/media"
+  tar --create --gzip --file "$partial/data.tar.gz" \
+    --exclude='courses/*/materials' --exclude='courses/.recordings/*/chunks' \
+    --exclude='courses/*/generated/decks/*/slides' --exclude='courses/*/generated/decks/*/thumbs' \
+    --exclude='courses/*/generated/decks/*/deck.pdf' --exclude='courses/*/generated/videos/*/frames.npz' \
+    --exclude='courses/*/generated/videos/*/audio.wav' --exclude='courses/*/generated/export' --exclude='courses/.trash' courses .env
+  mv --no-target-directory "$partial" "$target"
+  partial=''
+  end_backup
+  mapfile -t kept < <(find backups -mindepth 1 -maxdepth 1 -type d -regex 'backups/[0-9]+-[0-9]+' | sort --reverse)
+  [[ ${#kept[@]} -le 7 ]] || rm -rf -- "${kept[@]:7}"
+  echo "$PWD/$target"
+}
+
+new_password() {
+  write_password
+  echo "New password written to $PWD/auth/password"
+  { compose restart && wait_healthy; } ||
+    die "The server did not restart, so the old password and sessions may still work. Run: ./marginalia.sh restart"
 }
 
 command="${1:-}"
-[[ "$command" =~ ^(setup|)$ || -f .env ]] || die "Run ./marginalia.sh setup <image> first."
 case "$command" in
-  setup) setup "${2:-}" ;;
-  update) [[ -n "${2:-}" ]] || die "Usage: ./marginalia.sh update <image>"; backup; switch "$2"; remove_old_images ;;
+  '' | help | --help) usage; exit ;;
+  setup | update) [[ -n "${2:-}" ]] || die "Usage: ./marginalia.sh $command <image>" ;;
+  rollback | start | stop | restart | status | logs | claude-login | new-password | unlock | backup) ;;
+  *) usage >&2; exit 1 ;;
+esac
+
+case "$command" in
+  status | logs | claude-login | unlock) ;;
+  *)
+    exec 9>.lock
+    flock --nonblock 9 || die "Another marginalia.sh command is changing this installation."
+    ;;
+esac
+
+project="$(setting COMPOSE_PROJECT_NAME)"
+if [[ -z "$project" ]]; then
+  [[ "$command" == setup ]] || die "Run ./marginalia.sh setup <image> first."
+  project="marginalia-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+  put COMPOSE_PROJECT_NAME "$project"
+fi
+[[ "$project" =~ ^marginalia-[a-z0-9]+$ ]] || die "COMPOSE_PROJECT_NAME in .env is not valid."
+container=''
+[[ -z "$(setting MARGINALIA_IMAGE)" ]] || find_container # before the first setup there is nothing to find
+
+case "$command" in
+  status | logs | claude-login | unlock | setup) ;;
+  *) recover "$command" ;;
+esac
+case "$command" in
+  setup) setup "$2" ;;
+  update) adopt "$2"; fetch_model; backup; switch "$candidate"; remove_old_images ;;
   rollback) [[ -n "$(setting MARGINALIA_PREVIOUS)" ]] || die "There is no previous image."; switch "$(setting MARGINALIA_PREVIOUS)" ;;
   start) up ;;
   stop) compose stop ;;
   restart) compose restart && wait_healthy ;;
-  status) compose ps; docker stats --no-stream marginalia ;;
-  logs) docker logs --tail "${2:-100}" marginalia ;;
-  claude-login) docker exec --interactive --tty marginalia claude auth login ;;
-  new-password) write_password; compose restart && wait_healthy; echo "New password written to $PWD/auth/password" ;;
+  status)
+    [[ ! -f .pending ]] || echo "An update was interrupted. Run ./marginalia.sh start to return to $(setting MARGINALIA_IMAGE)."
+    compose ps --all
+    [[ -z "$container" ]] || docker stats --no-stream "$container"
+    ;;
+  logs) docker logs --tail "${2:-100}" "${container:?There is no container}" ;;
+  claude-login) docker exec --interactive --tty "${container:?There is no container}" claude auth login ;;
+  new-password) new_password ;;
+  unlock) touch auth/unlock; echo "For 10 minutes the right password works even while logins are blocked." ;;
   backup) backup ;;
-  *) usage; [[ -z "$command" ]] || exit 1 ;;
 esac
