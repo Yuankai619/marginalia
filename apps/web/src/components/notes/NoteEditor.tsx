@@ -164,7 +164,7 @@ function SlidePicker({
           onChange={(event) => setQuery(event.target.value)}
           placeholder={filterLabel}
           aria-label={filterLabel}
-          className="mb-1 h-8 w-full rounded-[5px] border border-border bg-background px-2 text-[12.5px] outline-none focus-visible:border-foreground/40"
+          className="mb-1 h-8 w-full rounded-[5px] border border-border bg-background px-2 text-[0.78125rem] outline-none focus-visible:border-foreground/40"
         />
         <ul className="max-h-72 overflow-y-auto">
           {shown.map((slide) => (
@@ -175,7 +175,7 @@ function SlidePicker({
                   onPick(slide);
                   setOpen(false);
                 }}
-                className="flex w-full items-center gap-2 rounded-[5px] p-1 text-left text-[12px] hover:bg-muted"
+                className="flex w-full items-center gap-2 rounded-[5px] p-1 text-left text-[0.75rem] hover:bg-muted"
               >
                 {slide.thumb ? (
                   <img
@@ -192,7 +192,7 @@ function SlidePicker({
                     {slide.title || slide.index}
                   </span>
                   <span className="block truncate text-muted-foreground">
-                    {slide.deckTitle} · {slide.index}
+                    {slide.deckTitle}，第 {slide.index} 頁
                   </span>
                 </span>
               </button>
@@ -504,7 +504,7 @@ export function NoteEditor({
                   const head = `> [!${kind.toUpperCase()}]\n> `;
                   block(`${head}內容`, [head.length, head.length + 2]);
                 }}
-                className="flex h-8 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[12.5px] hover:bg-muted"
+                className="flex h-8 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[0.78125rem] hover:bg-muted"
               >
                 <span
                   aria-hidden
@@ -630,7 +630,7 @@ export function NoteEditor({
                 canPlay={canPlay}
               />
             ) : (
-              <p className="text-[13px] text-muted-foreground">
+              <p className="text-[0.8125rem] text-muted-foreground">
                 開始輸入後，這裡會即時顯示筆記的樣子。
               </p>
             )}

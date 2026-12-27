@@ -1,12 +1,21 @@
-import { Film, Minimize2, X } from "lucide-react";
+import {
+  ArrowLeftRight,
+  Film,
+  Maximize2,
+  Minimize2,
+  RotateCw,
+  X,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { Hint } from "@/components/ui/tooltip";
 import type { Transcript, VideoTime } from "@/lib/types";
+import { useStored } from "@/lib/use-stored";
 import { cn } from "@/lib/utils";
 import { formatTime } from "@/lib/video";
 
-/** Floating lecture player. Reports where it is so the editor can insert the current time. */
+/** Lecture player, floating or docked. Reports where it is so the editor can insert the current time. */
 export function VideoPlayer({
   target,
   src,
@@ -14,6 +23,8 @@ export function VideoPlayer({
   onClose,
   onProgress,
   captions,
+  docked,
+  inset = 0,
 }: {
   captions: Transcript[];
   target: VideoTime;
@@ -22,10 +33,25 @@ export function VideoPlayer({
   onClose: () => void;
   /** Only while someone may insert the current time; the reader re-renders on every report. */
   onProgress?: (at: VideoTime | null) => void;
+  /** Phones: part of the page instead of floating over it. */
+  docked?: boolean;
+  /** Width kept free on the right, so the player never covers the assistant's input box. */
+  inset?: number;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const [track, setTrack] = useState("");
   const [small, setSmall] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [side, setSide] = useStored<"left" | "right">(
+    "marginalia:player-side",
+    "right",
+    (value) => value === "left" || value === "right",
+  );
+  const [rate, setRate] = useStored(
+    "marginalia:player-rate",
+    1,
+    (value) => typeof value === "number" && value >= 0.25 && value <= 4,
+  );
   const [now, setNow] = useState(target.time);
   const reported = useRef(-1);
   useEffect(() => {
@@ -52,27 +78,54 @@ export function VideoPlayer({
   return (
     <aside
       aria-label="上課錄影"
+      style={
+        docked || side === "left"
+          ? undefined
+          : { right: `calc(1rem + ${inset}px)` }
+      }
       className={cn(
-        "rise-in fixed right-4 bottom-4 z-40 overflow-hidden rounded-[10px] border border-border bg-card shadow-overlay",
-        small ? "w-[260px]" : "w-[min(440px,calc(100vw-2rem))]",
+        "overflow-hidden bg-card",
+        docked
+          ? "shrink-0 border-b border-hairline"
+          : "rise-in fixed bottom-4 z-40 rounded-[10px] border border-border shadow-overlay",
+        !docked && side === "left" && "left-4",
+        !docked && (small ? "w-[260px]" : "w-[min(440px,calc(100vw-2rem))]"),
       )}
     >
-      <header className="flex h-9 items-center gap-2 border-b border-hairline px-2.5">
+      <header className="flex h-9 items-center gap-1 border-b border-hairline px-2.5 pointer-coarse:h-11">
         <Film className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-        <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
+        <span className="min-w-0 flex-1 truncate pl-1 text-[0.78125rem] font-medium">
           {title}
         </span>
-        <span className="nums text-[12px] text-muted-foreground">
+        <span className="nums px-1 text-[0.75rem] text-muted-foreground">
           {formatTime(now)}
         </span>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          onClick={() => setSmall(!small)}
-          aria-label={small ? "放大播放器" : "縮小播放器"}
-        >
-          <Minimize2 />
-        </Button>
+        {!docked && (
+          <>
+            <Hint label={side === "left" ? "移到右邊" : "移到左邊"}>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                onClick={() => setSide(side === "left" ? "right" : "left")}
+                aria-label={
+                  side === "left" ? "播放器移到右邊" : "播放器移到左邊"
+                }
+              >
+                <ArrowLeftRight />
+              </Button>
+            </Hint>
+            <Hint label={small ? "放大" : "縮小"}>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                onClick={() => setSmall(!small)}
+                aria-label={small ? "放大播放器" : "縮小播放器"}
+              >
+                {small ? <Maximize2 /> : <Minimize2 />}
+              </Button>
+            </Hint>
+          </>
+        )}
         <Button
           variant="ghost"
           size="icon-xs"
@@ -82,38 +135,71 @@ export function VideoPlayer({
           <X />
         </Button>
       </header>
-      {/* biome-ignore lint/a11y/useMediaCaption: captions come from the transcript track below */}
-      <video
-        ref={video}
-        src={src}
-        controls
-        playsInline
-        preload="metadata"
-        onLoadedMetadata={seek}
-        onTimeUpdate={(event) => {
-          // timeupdate fires ~4×/s; the reader only needs whole seconds (timestamps are whole seconds).
-          const time = Math.floor(event.currentTarget.currentTime);
-          if (time === reported.current) return;
-          reported.current = time;
-          setNow(time);
-          onProgress?.({ video: target.video, time });
-        }}
-        onError={() =>
-          toast.error("錄影無法播放", {
-            description: "請確認檔案存在、瀏覽器支援這個格式。",
-          })
-        }
-        className="block aspect-video w-full bg-black"
-      >
-        {track && (
-          <track
-            kind="captions"
-            src={track}
-            srcLang="zh-TW"
-            label="本頁逐字稿"
-          />
+      <div className="relative">
+        {/* biome-ignore lint/a11y/useMediaCaption: captions come from the transcript track below */}
+        <video
+          ref={video}
+          src={src}
+          controls
+          playsInline
+          preload="metadata"
+          onLoadedMetadata={(event) => {
+            setFailed(false);
+            event.currentTarget.defaultPlaybackRate = rate;
+            event.currentTarget.playbackRate = rate;
+            seek();
+          }}
+          onRateChange={(event) => {
+            // Loading another file resets the speed to the default one.
+            const { playbackRate } = event.currentTarget;
+            event.currentTarget.defaultPlaybackRate = playbackRate;
+            setRate(playbackRate);
+          }}
+          onTimeUpdate={(event) => {
+            // timeupdate fires ~4×/s; the reader only needs whole seconds (timestamps are whole seconds).
+            const time = Math.floor(event.currentTarget.currentTime);
+            if (time === reported.current) return;
+            reported.current = time;
+            setNow(time);
+            onProgress?.({ video: target.video, time });
+          }}
+          onError={() => setFailed(true)}
+          className={cn(
+            "block w-full bg-black",
+            docked ? "aspect-video max-h-[40dvh]" : "aspect-video",
+          )}
+        >
+          {track && (
+            <track
+              kind="captions"
+              src={track}
+              srcLang="zh-TW"
+              label="本頁逐字稿"
+            />
+          )}
+        </video>
+        {failed && (
+          <div
+            role="alert"
+            className="absolute inset-0 grid place-content-center justify-items-center gap-2 bg-card px-4 text-center text-[0.8125rem]"
+          >
+            <p className="font-medium">這部錄影無法播放</p>
+            <p className="text-[0.75rem] text-muted-foreground">
+              檔案可能被移走，或瀏覽器不支援這種格式。
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setFailed(false);
+                video.current?.load();
+              }}
+            >
+              <RotateCw /> 再試一次
+            </Button>
+          </div>
         )}
-      </video>
+      </div>
     </aside>
   );
 }

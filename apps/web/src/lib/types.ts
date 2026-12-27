@@ -18,12 +18,15 @@ export type Deck = {
   width?: number;
   height?: number;
   rendered?: boolean;
+  /** Pages with a note (local mode only). */
+  noteCount?: number;
 };
 export type Video = {
   id: string;
   title: string;
   duration: number;
   transcriptStatus?: string;
+  kind?: string;
   source?: string;
   date?: string;
 };
@@ -75,6 +78,34 @@ export type Job = {
   message: string;
   error?: string;
   steps: { name: string; state: string; progress: number; message: string }[];
+  createdAt?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  params?: {
+    decks?: string[] | null;
+    videos?: string[] | null;
+    slides?: number[] | null;
+    options?: Record<string, unknown>;
+  };
+};
+export type JobRequest = {
+  kind: "pipeline" | "render" | "generate" | "review" | "exam" | "export";
+  decks?: string[];
+  videos?: string[];
+  slides?: number[];
+  options?: Record<string, unknown>;
+};
+export type UploadResult = {
+  saved: string[];
+  rejected?: { name: string; reason: string }[];
+};
+/** Something deleted from the UI that can still be put back. */
+export type TrashEntry = {
+  token: string;
+  kind: "course" | "deck" | "video" | "exam" | "upload";
+  title: string;
+  course: string | null;
+  deletedAt: string;
 };
 export type Account = {
   id: string;

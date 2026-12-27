@@ -12,14 +12,20 @@ export function Filmstrip({
   onSelect: (index: number) => void;
 }) {
   const list = useRef<HTMLOListElement>(null);
+  const shown = useRef(false);
   useEffect(() => {
-    list.current
-      ?.querySelector<HTMLElement>(`[data-index="${current}"]`)
-      ?.scrollIntoView({
-        block: "nearest",
-        inline: "nearest",
-        behavior: "smooth",
-      });
+    const item = list.current?.querySelector<HTMLElement>(
+      `[data-index="${current}"]`,
+    );
+    item?.scrollIntoView({
+      block: "nearest",
+      inline: shown.current ? "nearest" : "center",
+      behavior: shown.current ? "smooth" : "instant",
+    });
+    shown.current = true;
+    // One tab stop for the whole strip; the arrow keys turn pages and focus follows.
+    if (list.current?.contains(document.activeElement))
+      item?.querySelector("button")?.focus({ preventScroll: true });
   }, [current]);
   return (
     <nav
@@ -36,9 +42,9 @@ export function Filmstrip({
             <li key={slide.index} data-index={slide.index} className="shrink-0">
               <button
                 type="button"
+                tabIndex={active ? 0 : -1}
                 onClick={() => onSelect(slide.index)}
                 aria-current={active ? "page" : undefined}
-                aria-label={`第 ${slide.index} 頁：${slide.title}`}
                 title={`${slide.index}. ${slide.title}`}
                 className={cn(
                   "group block w-[104px] rounded-[6px] p-1 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/40",
@@ -56,11 +62,11 @@ export function Filmstrip({
                       src={slide.thumb}
                       alt=""
                       loading="lazy"
-                      className="size-full object-cover"
+                      className="size-full object-contain"
                     />
                   )}
                 </span>
-                <span className="mt-1 flex items-center gap-1 px-0.5 text-[11px] leading-4">
+                <span className="mt-1 flex items-center gap-1 px-0.5 text-[0.75rem] leading-4">
                   <span
                     className={cn(
                       "nums shrink-0",

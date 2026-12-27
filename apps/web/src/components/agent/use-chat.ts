@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DataAdapter } from "@/lib/adapter";
-import type { Account, ChatContext, ChatSummary } from "@/lib/types";
+import type { Account, Chat, ChatContext, ChatSummary } from "@/lib/types";
 import { useStored } from "@/lib/use-stored";
 import { errorMessage } from "@/lib/utils";
 
@@ -143,16 +143,44 @@ export function useChat(data: DataAdapter, courseId: string) {
     effort,
     choose,
   } = useAgentChoice(data);
-  const [sessions, setSessions] = useState<ChatSummary[]>([]);
-  const [chatId, setChatId] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<ChatSummary[] | null>(null);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  // Remembered per course, so a reload comes back to the same conversation.
+  const [chatId, setChatId] = useStored<string | null>(
+    `marginalia:chat:${courseId}`,
+    null,
+    (value) => typeof value === "string",
+  );
+  const [restoring, setRestoring] = useState(chatId !== null);
   const [mode, setMode] = useState<ChatMode>("qa");
   const [items, setItems] = useState<AgentItem[]>([]);
   const [running, setRunning] = useState(false);
   const controller = useRef<AbortController | null>(null);
 
+  const lastAsk = useRef<Parameters<typeof send> | null>(null);
+
+  const loadSessions = useCallback(() => {
+    setSessionsError(null);
+    data
+      .chats(courseId)
+      .then(setSessions, (error) => setSessionsError(errorMessage(error)));
+  }, [data, courseId]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once per course; the panel is remounted for another one
   useEffect(() => {
-    data.chats(courseId).then(setSessions, () => setSessions([]));
-    return () => controller.current?.abort();
+    loadSessions();
+    let current = true;
+    if (chatId)
+      data
+        .conversation(courseId, chatId)
+        .then(
+          (chat) => current && showChat(chat),
+          () => current && setChatId(null),
+        )
+        .finally(() => current && setRestoring(false));
+    return () => {
+      current = false;
+      controller.current?.abort();
+    };
   }, [data, courseId]);
 
   const newChat = () => {
@@ -163,7 +191,10 @@ export function useChat(data: DataAdapter, courseId: string) {
 
   const openChat = async (id: string) => {
     if (running) return;
-    const chat = await data.conversation(courseId, id);
+    showChat(await data.conversation(courseId, id));
+  };
+  const showChat = (chat: Chat) => {
+    lastAsk.current = null;
     setChatId(chat.id);
     setMode((chat.mode as ChatMode) in MODES ? (chat.mode as ChatMode) : "qa");
     setItems(
@@ -197,6 +228,7 @@ export function useChat(data: DataAdapter, courseId: string) {
       setMode(asMode);
       setChatId(null);
     }
+    lastAsk.current = [text, context, contextLabel, useMode];
     const abort = new AbortController();
     controller.current = abort;
     const started = Date.now();
@@ -300,9 +332,22 @@ export function useChat(data: DataAdapter, courseId: string) {
       ]);
       controller.current = null;
       setRunning(false);
-      data.chats(courseId).then(setSessions, () => undefined);
+      loadSessions();
     }
     return true;
+  };
+
+  /** Asks the question that failed again, in place of the failed attempt. */
+  const retry = () => {
+    const ask = lastAsk.current;
+    if (!ask || running) return;
+    setItems((all) =>
+      all.slice(
+        0,
+        all.findLastIndex((item) => item.kind === "user"),
+      ),
+    );
+    void send(...ask);
   };
 
   return {
@@ -314,6 +359,10 @@ export function useChat(data: DataAdapter, courseId: string) {
     effort,
     choose,
     sessions,
+    sessionsError,
+    loadSessions,
+    restoring,
+    retry,
     chatId,
     mode,
     setMode: (next: ChatMode) => {

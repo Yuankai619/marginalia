@@ -25,11 +25,16 @@ import type {
   CourseDetail,
   DeckDetail,
   Job,
+  JobRequest,
   Note,
   Slide,
   StaticDeck,
   Transcript,
+  TrashEntry,
+  UploadResult,
 } from "./types";
+
+export type MaterialKind = "decks" | "videos";
 
 export type DataAdapter = {
   readonly editable: boolean;
@@ -54,7 +59,31 @@ export type DataAdapter = {
     courseId: string,
     segment: Alignment["segments"][number],
   ): Promise<Alignment>;
-  upload(courseId: string, files: File[]): Promise<unknown>;
+  updateCourse(
+    courseId: string,
+    patch: Partial<CourseDetail["info"]>,
+  ): Promise<unknown>;
+  deleteCourse(courseId: string): Promise<{ trash: string }>;
+  renameMaterial(
+    courseId: string,
+    kind: MaterialKind,
+    id: string,
+    title: string,
+  ): Promise<unknown>;
+  deleteMaterial(
+    courseId: string,
+    kind: MaterialKind,
+    id: string,
+  ): Promise<{ trash: string }>;
+  /** Deleted things that can still be restored, newest first. */
+  trash(): Promise<TrashEntry[]>;
+  restore(token: string): Promise<unknown>;
+  upload(
+    courseId: string,
+    files: File[],
+    onProgress?: (fraction: number) => void,
+    signal?: AbortSignal,
+  ): Promise<UploadResult>;
   /** Saves an image into notes/<deck>/assets/ and returns the markdown path (`assets/<name>`). */
   uploadAsset(
     courseId: string,
@@ -63,8 +92,9 @@ export type DataAdapter = {
     signal?: AbortSignal,
   ): Promise<string>;
   scan(courseId: string): Promise<unknown>;
-  createJob(courseId: string, decks: string[]): Promise<{ id: string }>;
-  job(id: string): Promise<Job>;
+  createJob(courseId: string, request: JobRequest): Promise<{ id: string }>;
+  jobs(courseId: string): Promise<Job[]>;
+  cancelJob(id: string): Promise<Job>;
   accounts(): Promise<Account[]>;
   chat(
     request: ChatRequest,
@@ -76,6 +106,7 @@ export type DataAdapter = {
   // Exam prep (docs/architecture.md, Exam prep)
   exams(courseId: string): Promise<ExamSummary[]>;
   createExam(courseId: string, title: string): Promise<ExamInfo>;
+  deleteExam(courseId: string, examId: string): Promise<{ trash: string }>;
   exam(courseId: string, examId: string): Promise<ExamDetail>;
   updateExam(
     courseId: string,
@@ -96,7 +127,7 @@ export type DataAdapter = {
     courseId: string,
     examId: string,
     name: string,
-  ): Promise<ExamUpload[]>;
+  ): Promise<{ uploads: ExamUpload[]; trash: string }>;
   handout(courseId: string, examId: string): Promise<Section[]>;
   saveSection(
     courseId: string,
@@ -136,12 +167,6 @@ export type DataAdapter = {
       effort?: string;
     },
   ): Promise<{ grading: Grading; attempt: Attempt }>;
-  createExamJob(
-    courseId: string,
-    examId: string,
-    parts: ("handout" | "quiz")[],
-    agent: { account: string; model?: string; effort?: string },
-  ): Promise<{ id: string }>;
 };
 
 /** A failed API response; `status` lets callers react to e.g. 409 (stale quiz) differently from other errors. */
@@ -154,21 +179,64 @@ export class HttpError extends Error {
   }
 }
 
+const OFFLINE = "連不上 Marginalia，請確認程式還開著，再試一次";
+/** `fetch`, with the browser's English network error replaced by one the reader can act on. */
+const request = async (path: string, init?: RequestInit) => {
+  try {
+    return await fetch(path, init);
+  } catch (error) {
+    if (init?.signal?.aborted) throw error;
+    throw new HttpError(OFFLINE, 0);
+  }
+};
+/** The server's own message, or a readable one: validation errors carry a list, a dead backend carries nothing. */
+const failure = (status: number, body: unknown, fallback: string) => {
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string" && detail)
+    return new HttpError(detail, status);
+  return new HttpError(!body && status >= 500 ? OFFLINE : fallback, status);
+};
+const check = async (response: Response, fallback = "讀取資料失敗") => {
+  if (!response.ok)
+    throw failure(
+      response.status,
+      await response.json().catch(() => null),
+      fallback,
+    );
+  return response;
+};
 const call = async <T>(path: string, init?: RequestInit): Promise<T> => {
-  const response = await fetch(path, {
+  const response = await request(path, {
     ...init,
     headers:
       init?.body instanceof FormData
         ? undefined
         : { "Content-Type": "application/json" },
   });
-  if (!response.ok)
-    throw new HttpError(
-      (await response.json().catch(() => null))?.detail || "讀取資料失敗",
-      response.status,
-    );
-  return response.json() as Promise<T>;
+  return (await check(response)).json() as Promise<T>;
 };
+/** XMLHttpRequest because fetch cannot report how much of a recording has been sent. */
+const sendFiles = (
+  path: string,
+  body: FormData,
+  onProgress?: (fraction: number) => void,
+  signal?: AbortSignal,
+) =>
+  new Promise<UploadResult>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", path);
+    xhr.responseType = "json";
+    xhr.upload.onprogress = (event) =>
+      event.lengthComputable && onProgress?.(event.loaded / event.total);
+    xhr.onload = () =>
+      xhr.status < 300
+        ? resolve(xhr.response)
+        : reject(failure(xhr.status, xhr.response, "匯入檔案失敗，請再試一次"));
+    xhr.onerror = () => reject(new HttpError(OFFLINE, 0));
+    xhr.onabort = () => reject(new DOMException("aborted", "AbortError"));
+    signal?.addEventListener("abort", () => xhr.abort());
+    xhr.send(body);
+  });
 const pathSegment = (value: string) => encodeURIComponent(value);
 const coursePath = (c: string) => `/api/courses/${pathSegment(c)}`;
 const examPath = (c: string, e: string) =>
@@ -193,10 +261,9 @@ const local: DataAdapter = {
   course: (c) => call(coursePath(c)),
   deck: (c, d) => call(`${coursePath(c)}/decks/${pathSegment(d)}`),
   note: async (c, d, i) => {
-    const response = await fetch(notePath(c, d, i));
+    const response = await request(notePath(c, d, i));
     if (response.status === 404) return emptyNote();
-    if (!response.ok) throw new Error("讀取筆記失敗");
-    return response.json();
+    return (await check(response, "讀取筆記失敗")).json();
   },
   saveNote: async (c, d, i, markdown) => {
     const { meta } = await call<{ meta: Note["meta"] }>(notePath(c, d, i), {
@@ -213,36 +280,23 @@ const local: DataAdapter = {
       method: "PUT",
       body: JSON.stringify(segment),
     }),
-  upload: async (c, files) => {
+  updateCourse: (c, patch) =>
+    call(coursePath(c), { method: "PUT", body: JSON.stringify(patch) }),
+  deleteCourse: (c) => call(coursePath(c), { method: "DELETE" }),
+  renameMaterial: (c, kind, id, title) =>
+    call(`${coursePath(c)}/${kind}/${pathSegment(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ title }),
+    }),
+  deleteMaterial: (c, kind, id) =>
+    call(`${coursePath(c)}/${kind}/${pathSegment(id)}`, { method: "DELETE" }),
+  trash: () => call("/api/trash"),
+  restore: (token) =>
+    call(`/api/trash/${pathSegment(token)}/restore`, { method: "POST" }),
+  upload: (c, files, onProgress, signal) => {
     const body = new FormData();
-    for (const file of files) body.append("files[]", file);
-    let response = await fetch(`${coursePath(c)}/upload`, {
-      method: "POST",
-      body,
-    });
-    if (response.status === 422) {
-      const error = await response
-        .clone()
-        .json()
-        .catch(() => null);
-      // PR #4 originally names the multipart field `files`; retry only pre-write validation failures.
-      if (
-        Array.isArray(error?.detail) &&
-        error.detail.some(
-          (item: { type?: string; loc?: string[] }) =>
-            item.type === "missing" && item.loc?.join(".") === "body.files",
-        )
-      ) {
-        const legacy = new FormData();
-        for (const file of files) legacy.append("files", file);
-        response = await fetch(`${coursePath(c)}/upload`, {
-          method: "POST",
-          body: legacy,
-        });
-      }
-    }
-    if (!response.ok) throw new Error("匯入檔案失敗，請確認檔案格式並重試");
-    return response.json();
+    for (const file of files) body.append("files", file);
+    return sendFiles(`${coursePath(c)}/upload`, body, onProgress, signal);
   },
   uploadAsset: async (c, d, file, signal) => {
     const body = new FormData();
@@ -254,25 +308,23 @@ const local: DataAdapter = {
     return path;
   },
   scan: (c) => call(`${coursePath(c)}/scan`, { method: "POST" }),
-  createJob: (c, decks) =>
+  createJob: (c, request) =>
     call(`${coursePath(c)}/jobs`, {
       method: "POST",
-      body: JSON.stringify({ kind: "pipeline", decks }),
+      body: JSON.stringify(request),
     }),
-  job: (id) => call(`/api/jobs/${pathSegment(id)}`),
+  jobs: (c) => call(`/api/jobs?course=${pathSegment(c)}`),
+  cancelJob: (id) =>
+    call(`/api/jobs/${pathSegment(id)}/cancel`, { method: "POST" }),
   accounts: () => call("/api/agents/accounts"),
-  chat: async (request, onEvent, signal) => {
-    const response = await fetch("/api/agents/chat", {
+  chat: async (message, onEvent, signal) => {
+    const response = await request("/api/agents/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request),
+      body: JSON.stringify(message),
       signal,
     });
-    if (!response.ok)
-      throw new Error(
-        (await response.json().catch(() => null))?.detail || "無法連上助教",
-      );
-    await readEventStream(response, onEvent);
+    await readEventStream(await check(response, "無法連上助教"), onEvent);
   },
   chats: (c) => call(`${coursePath(c)}/chats`),
   conversation: (c, id) => call(`${coursePath(c)}/chats/${pathSegment(id)}`),
@@ -299,13 +351,11 @@ const local: DataAdapter = {
       method: "POST",
       body: JSON.stringify({ text }),
     }),
-  deleteExamUpload: async (c, e, name) =>
-    (
-      await call<{ uploads: ExamUpload[] }>(
-        `${examPath(c, e)}/uploads/${pathSegment(name)}`,
-        { method: "DELETE" },
-      )
-    ).uploads,
+  deleteExamUpload: (c, e, name) =>
+    call(`${examPath(c, e)}/uploads/${pathSegment(name)}`, {
+      method: "DELETE",
+    }),
+  deleteExam: (c, e) => call(examPath(c, e), { method: "DELETE" }),
   handout: (c, e) => call(`${examPath(c, e)}/handout`),
   saveSection: async (c, e, n, markdown) =>
     (
@@ -325,10 +375,9 @@ const local: DataAdapter = {
     return path;
   },
   quiz: async (c, e) => {
-    const response = await fetch(`${examPath(c, e)}/quiz`);
+    const response = await request(`${examPath(c, e)}/quiz`);
     if (response.status === 404) return null;
-    if (!response.ok) throw new Error("讀取題目失敗");
-    return response.json();
+    return (await check(response, "讀取題目失敗")).json();
   },
   attempts: (c, e) => call(`${examPath(c, e)}/attempts`),
   attempt: (c, e, a) => call(`${examPath(c, e)}/attempts/${pathSegment(a)}`),
@@ -342,14 +391,6 @@ const local: DataAdapter = {
     call(`${examPath(c, e)}/attempts/${pathSegment(a)}/grade`, {
       method: "POST",
       body: JSON.stringify(body),
-    }),
-  createExamJob: (c, e, parts, agent) =>
-    call(`${coursePath(c)}/jobs`, {
-      method: "POST",
-      body: JSON.stringify({
-        kind: "exam",
-        options: { exam: e, parts, ...agent },
-      }),
     }),
 };
 
@@ -423,11 +464,18 @@ const staticAdapter: DataAdapter = {
   createCourse: readOnly,
   saveNote: readOnly,
   updateSegment: readOnly,
+  updateCourse: readOnly,
+  deleteCourse: readOnly,
+  renameMaterial: readOnly,
+  deleteMaterial: readOnly,
+  trash: async () => [],
+  restore: readOnly,
   upload: readOnly,
   uploadAsset: readOnly,
   scan: readOnly,
   createJob: readOnly,
-  job: readOnly,
+  jobs: async () => [],
+  cancelJob: readOnly,
   chat: readOnly,
   accounts: async () => [],
   chats: async () => [],
@@ -485,20 +533,20 @@ const staticAdapter: DataAdapter = {
   saveSection: readOnly,
   uploadExamAsset: readOnly,
   gradeAnswer: readOnly,
-  createExamJob: readOnly,
+  deleteExam: readOnly,
 };
 
 const mockCourse: Course = {
   id: "operating-system",
   title: "作業系統",
-  subtitle: "Operating Systems · 2026 秋季",
+  subtitle: "Operating Systems，2026 秋季",
   deckCount: 2,
   videoCount: 1,
   updatedAt: "2026-11-03T10:00:00+08:00",
 };
 const mockDeck = {
   id: "l1-operating-systems",
-  title: "L1 · Operating Systems",
+  title: "L1 Operating Systems",
   slideCount: 12,
 };
 const mockSlides: Slide[] = Array.from({ length: 12 }, (_, index) => ({
@@ -529,7 +577,9 @@ const mock: DataAdapter = {
   editable: true,
   mode: "mock",
   createCourse: async () => ({}),
-  upload: async () => ({ saved: [], manifest: { decks: [], videos: [] } }),
+  upload: async () => ({ saved: [] }),
+  trash: async () => [],
+  exams: async () => [],
   uploadAsset: async (_c, _d, file) => `assets/${file.name}`,
   scan: async () => ({ decks: [], videos: [] }),
   chats: async () => [],
@@ -543,7 +593,7 @@ const mock: DataAdapter = {
     info: mockCourse,
     decks: [
       mockDeck,
-      { id: "l2-processes", title: "L2 · Processes", slideCount: 18 },
+      { id: "l2-processes", title: "L2 Processes", slideCount: 18 },
     ],
     videos: [
       {
@@ -594,15 +644,7 @@ const mock: DataAdapter = {
     segments: [segment],
   }),
   createJob: async () => ({ id: "mock-job" }),
-  job: async (id) => ({
-    id,
-    course: mockCourse.id,
-    kind: "pipeline",
-    state: "done",
-    progress: 1,
-    message: "模擬工作完成",
-    steps: [],
-  }),
+  jobs: async () => [],
   accounts: async () => [
     {
       id: "claude",

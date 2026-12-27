@@ -6,10 +6,10 @@ import {
   Presentation,
   Search,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
+import { TrashList } from "@/components/course/TrashList";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -17,9 +17,11 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { EmptyState, LoadingState } from "@/components/ui/states";
+import { Field } from "@/components/ui/input";
+import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { data } from "@/lib/data";
 import type { Course } from "@/lib/types";
+import { useTitle } from "@/lib/use-title";
 import { errorMessage } from "@/lib/utils";
 
 function CreateCourse({
@@ -31,18 +33,20 @@ function CreateCourse({
 }) {
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const navigate = useNavigate();
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!title.trim() || busy) return;
     setBusy(true);
+    setError(null);
     try {
       const course = (await data.createCourse(title.trim())) as { id?: string };
       onOpenChange(false);
       setTitle("");
       if (course?.id) navigate(`/c/${encodeURIComponent(course.id)}`);
-    } catch (error) {
-      toast.error("建立課程失敗", { description: errorMessage(error) });
+    } catch (reason) {
+      setError(errorMessage(reason));
     } finally {
       setBusy(false);
     }
@@ -53,20 +57,20 @@ function CreateCourse({
         <form onSubmit={submit} className="grid gap-4">
           <div className="grid gap-1.5">
             <DialogTitle>新增課程</DialogTitle>
-            <DialogDescription>
-              建立後把投影片和上課錄影拖進課程頁，就能開始產生筆記。
-            </DialogDescription>
+            <DialogDescription>下一步加入投影片和上課錄影。</DialogDescription>
           </div>
-          <label className="grid gap-1.5 text-[12.5px] font-medium">
-            課程名稱
-            <input
-              autoFocus
-              value={title}
-              onChange={(event) => setTitle(event.target.value)}
-              placeholder="例如：作業系統"
-              className="h-9 rounded-[6px] border border-border bg-background px-3 text-[14px] font-normal outline-none focus-visible:border-foreground/40 focus-visible:ring-2 focus-visible:ring-ring/30"
-            />
-          </label>
+          <Field
+            label="課程名稱"
+            autoFocus
+            maxLength={200}
+            value={title}
+            error={error}
+            onChange={(event) => {
+              setTitle(event.target.value);
+              setError(null);
+            }}
+            placeholder="例如：作業系統"
+          />
           <div className="flex justify-end gap-2">
             <Button
               type="button"
@@ -90,9 +94,12 @@ export function Courses() {
   const [courses, setCourses] = useState<Course[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  useEffect(() => {
+  useTitle("我的課程");
+  const load = useCallback(() => {
+    setError(null);
     data.courses().then(setCourses, (reason) => setError(errorMessage(reason)));
   }, []);
+  useEffect(load, [load]);
   const shown = courses?.filter((course) =>
     `${course.title} ${course.subtitle ?? ""}`
       .toLowerCase()
@@ -100,14 +107,14 @@ export function Courses() {
   );
   return (
     <AppShell readOnly={!data.editable}>
-      <main className="mx-auto w-full max-w-5xl px-4 py-10 sm:px-6 sm:py-14">
+      <div className="mx-auto w-full max-w-5xl px-4 py-10 sm:px-6 sm:py-14">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <h1 className="text-[26px] font-semibold tracking-tight sm:text-[30px]">
+            <h1 className="text-[1.625rem] font-semibold tracking-tight sm:text-[1.875rem]">
               我的課程
             </h1>
-            <p className="mt-1.5 text-[14px] text-muted-foreground">
-              投影片、上課錄影和逐頁筆記放在一起讀；每句筆記都能跳回老師講到的那一秒。
+            <p className="mt-1.5 text-[0.875rem] text-muted-foreground">
+              投影片、錄影和筆記放在一起讀
             </p>
           </div>
           {data.editable && (
@@ -124,7 +131,7 @@ export function Courses() {
               onChange={(event) => setQuery(event.target.value)}
               placeholder="搜尋課程"
               aria-label="搜尋課程"
-              className="min-w-0 flex-1 bg-transparent text-[13.5px] outline-none"
+              className="min-w-0 flex-1 bg-transparent text-[0.84375rem] outline-none"
             />
           </label>
         )}
@@ -135,6 +142,7 @@ export function Courses() {
               icon={Library}
               title="無法讀取課程"
               description={error}
+              action={<RetryButton onClick={load} />}
             />
           ) : !shown ? (
             <LoadingState label="讀取課程" />
@@ -159,7 +167,11 @@ export function Courses() {
             <EmptyState
               icon={Search}
               title="找不到符合的課程"
-              description="換個關鍵字試試。"
+              action={
+                <Button variant="outline" onClick={() => setQuery("")}>
+                  清除搜尋
+                </Button>
+              }
             />
           ) : (
             <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -176,15 +188,15 @@ export function Courses() {
                     <span className="grid size-9 place-items-center rounded-[8px] bg-brand-soft text-brand">
                       <BookOpen className="size-4.5" aria-hidden />
                     </span>
-                    <h2 className="mt-4 text-[16px] font-semibold leading-snug">
+                    <h2 className="mt-4 text-[1rem] font-semibold leading-snug [overflow-wrap:anywhere]">
                       {course.title}
                     </h2>
                     {course.subtitle && (
-                      <p className="mt-1 text-[13px] text-muted-foreground">
+                      <p className="mt-1 text-[0.8125rem] text-muted-foreground">
                         {course.subtitle}
                       </p>
                     )}
-                    <div className="mt-auto flex flex-wrap gap-x-4 gap-y-1 pt-6 text-[12.5px] text-muted-foreground">
+                    <div className="mt-auto flex flex-wrap gap-x-4 gap-y-1 pt-6 text-[0.78125rem] text-muted-foreground">
                       <span className="inline-flex items-center gap-1.5">
                         <Presentation className="size-3.5" aria-hidden />{" "}
                         {course.deckCount} 份投影片
@@ -200,7 +212,10 @@ export function Courses() {
             </ul>
           )}
         </div>
-      </main>
+        <div className="mt-6">
+          <TrashList version={courses} onRestored={load} />
+        </div>
+      </div>
       <CreateCourse open={creating} onOpenChange={setCreating} />
     </AppShell>
   );
