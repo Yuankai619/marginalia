@@ -113,5 +113,10 @@ def build_site(course: Course, job: str, options: dict | None = None, progress: 
         write_json(_record(course, job), {
             "job": job, "createdAt": datetime.now().astimezone().isoformat(timespec="seconds"), "base": base, "holds": holds,
         })  # fmt: skip
-    latest(course)  # keeps the newest only
+    # This one replaces the others because it was made last, not because its clock says so.
+    for other in target.parent.glob("*.json"):
+        if other.stem != job:
+            unlink_output(zip_path(course, other.stem))
+            unlink_output(other)
+    latest(course)  # and it goes too when something in it was hidden or deleted meanwhile
     return target

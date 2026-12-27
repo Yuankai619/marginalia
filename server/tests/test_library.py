@@ -629,6 +629,23 @@ def test_an_export_expires_when_something_in_it_is_hidden_or_deleted(client, exp
     assert not list(Course("demo").gen.glob("export/*.zip"))
 
 
+def test_the_export_just_made_replaces_the_others_whatever_the_clock_says(client, export_site, monkeypatch):
+    """Two in the same second, or a clock set back: the new one must be the one that stays."""
+
+    class Clock:
+        times = iter(["2026-01-02T00:00:00", *["2026-01-01T00:00:00"] * 5])
+
+        @classmethod
+        def now(cls):
+            return datetime.fromisoformat(next(cls.times))
+
+    lecture(client)
+    monkeypatch.setattr(site_export, "datetime", Clock)
+    for _ in range(6):
+        job = export_site("demo")["id"]
+        assert client.get("/api/courses/demo/export").json()["latest"]["job"] == job
+
+
 def test_exam_material_is_published_by_where_it_came_from(client, export_site):
     """Review 3: narrowing the scope later must not publish questions written from a hidden deck."""
     create(client, "demo")

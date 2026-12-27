@@ -121,7 +121,8 @@ export type ExportContents = {
     title: string;
     sections: number;
     questions: number;
-    withheld: boolean;
+    /** How many sections and questions are left out for using something that is not public. */
+    withheld: number;
   }[];
   videos: { id: string; title: string }[];
 };
