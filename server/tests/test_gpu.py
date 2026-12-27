@@ -251,7 +251,15 @@ def test_recordings_use_the_shared_gpu_and_drop_a_failed_attempt(recording, monk
     monkeypatch.setattr(diarize, "_scan_on", scan_twice)
     monkeypatch.setattr(recording_speech, "_decode", clip_twice)
     pcm = np.zeros(4 * 16000, np.int16)
-    turns = diarize.windows(pcm, lambda _: None)
+    waits = []
+    with gpu._exclusive(lambda: None):
+        work = lambda: waits.append(diarize.windows(pcm, lambda _: None, 4, lambda: waits.append("wait")))
+        analysis = threading.Thread(target=work)
+        analysis.start()
+        time.sleep(1.2)
+        assert waits == ["wait"]
+    analysis.join(30)
+    turns = waits[-1]
     assert [(t.start, t.end, t.speaker) for t in turns] == [(0, 1, "cpu"), (1, 4, "cpu")]
     recording_speech.decode(recording, "a", pcm, turns, lambda *_: None)
     saved = recording.transcript("a")
@@ -273,7 +281,7 @@ def test_only_the_child_process_puts_speaker_models_on_the_gpu(monkeypatch):
 
     class Session:
         def __init__(self, path, options, providers):
-            asked.append([p if isinstance(p, str) else p[0] for p in providers][0])
+            asked.append(providers[0] if isinstance(providers[0], str) else providers[0][0])
 
         def get_providers(self):
             return ["CPUExecutionProvider"]  # what ONNX Runtime does when CUDA does not work

@@ -136,7 +136,10 @@ def process(course, rid: str, progress) -> None:
     with samples(course, vid) as pcm:
         try:
             turns = diarize.windows(
-                pcm, lambda f: progress(0.05 + f * 0.23, "辨識說話者")
+                pcm,
+                lambda f: progress(0.05 + f * 0.23, "辨識說話者"),
+                4,
+                lambda: progress(0.05, "顯示卡忙碌中，排隊等候"),
             )
             diarize.cluster(turns)
         except Exception as exc:

@@ -21,7 +21,9 @@ class Turn:
     speaker: str | None = None
 
 
-def windows(pcm: np.ndarray, progress, limit=4) -> list[Turn]:
+def windows(
+    pcm: np.ndarray, progress, limit=4, on_wait=lambda: None
+) -> list[Turn]:
     turns = []
 
     def receive(item):
@@ -35,6 +37,7 @@ def windows(pcm: np.ndarray, progress, limit=4) -> list[Turn]:
             limit,
             on_start=lambda _: turns.clear(),
             on_item=receive,
+            on_wait=on_wait,
         )
     else:
         for item in _scan(pcm, limit):

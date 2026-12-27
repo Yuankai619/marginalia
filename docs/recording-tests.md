@@ -95,4 +95,18 @@ Check that both sessions list `CUDAExecutionProvider` first and launch the backe
 the same environment. This setup was exercised on a local RTX 3060 Ti with driver 595,
 CUDA 12 libraries, cuDNN 9 and the multilingual small Whisper model. NVIDIA documents
 [minor-version compatibility and limits](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).
-The target RTX 3090, driver 535 and container combination still needs a hardware test.
+
+A private server gets the same libraries through [deploy/](../deploy/README.md) and runs all
+models through `gpu.run`. Measured on an RTX 3090 with driver 535, `large-v3-turbo`, synthetic
+speech and other software on the machine, model loading included:
+
+| Work | Time | GPU memory |
+| --- | ---: | ---: |
+| Speaker segmentation and voiceprints, 197 s of audio, GPU | 5.8 s | 281 MiB |
+| The same on two CPU threads | 3.6 s | none |
+| The same on the GPU with cuDNN's default algorithm search | 18.0 s | 503 MiB |
+| Whole recording job, 26 s with three speakers | 11.8 s | 1.3 GiB at most |
+| Whole recording job, 436 s with three speakers | 61 s | 1.3 GiB at most |
+
+The speaker models are small and every voice clip has its own length, so the GPU does not beat
+the CPU for them. Speaker changes make Whisper decode many short clips, which takes most of the job.
