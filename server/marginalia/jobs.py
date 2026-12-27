@@ -13,6 +13,7 @@ from typing import Any
 
 from . import align, config, ingest, slides, transcribe
 from .course_access import check_course
+from .llm.accounts import SignedOut, raise_if_signed_out
 from .store import Course, list_courses, read_json, write_json
 
 Job = dict[str, Any]
@@ -186,7 +187,7 @@ class JobRunner:
             job.update(state="cancelled", message="已取消", finishedAt=_now())
             job["steps"][0].update(state="cancelled", message="已取消")
         except Exception as exc:  # noqa: BLE001 - job errors must become persisted state
-            error = str(exc) if isinstance(exc, JobError) else "工作執行失敗"
+            error = str(exc) if isinstance(exc, (JobError, SignedOut)) else "工作執行失敗"
             job.update(
                 state="failed", error=error, message="執行失敗", finishedAt=_now()
             )
@@ -293,13 +294,17 @@ class JobRunner:
             decks = params.get("decks") or [d["id"] for d in course.manifest()["decks"]]
             for n, deck in enumerate(decks, 1):
                 self._checkpoint(job)
-                await asyncio.to_thread(
-                    fn,
-                    course,
-                    deck,
-                    progress=lambda f, m, n=n: progress((n - 1 + f) / len(decks), m),
-                    **{**params.get("options", {}), "slides": params.get("slides")},
-                )
+                try:
+                    await asyncio.to_thread(
+                        fn,
+                        course,
+                        deck,
+                        progress=lambda f, m, n=n: progress((n - 1 + f) / len(decks), m),
+                        **{**params.get("options", {}), "slides": params.get("slides")},
+                    )
+                except Exception as exc:
+                    await asyncio.to_thread(raise_if_signed_out, exc)
+                    raise
 
 
 runner = JobRunner()

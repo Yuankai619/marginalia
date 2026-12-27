@@ -14,6 +14,7 @@ import type {
   SectionMeta,
   StaticExam,
 } from "./exam-types";
+import { apiFetch } from "./session";
 import type {
   Account,
   Alignment,
@@ -155,7 +156,7 @@ export class HttpError extends Error {
 }
 
 const call = async <T>(path: string, init?: RequestInit): Promise<T> => {
-  const response = await fetch(path, {
+  const response = await apiFetch(path, {
     ...init,
     headers:
       init?.body instanceof FormData
@@ -193,7 +194,7 @@ const local: DataAdapter = {
   course: (c) => call(coursePath(c)),
   deck: (c, d) => call(`${coursePath(c)}/decks/${pathSegment(d)}`),
   note: async (c, d, i) => {
-    const response = await fetch(notePath(c, d, i));
+    const response = await apiFetch(notePath(c, d, i));
     if (response.status === 404) return emptyNote();
     if (!response.ok) throw new Error("讀取筆記失敗");
     return response.json();
@@ -216,7 +217,7 @@ const local: DataAdapter = {
   upload: async (c, files) => {
     const body = new FormData();
     for (const file of files) body.append("files[]", file);
-    let response = await fetch(`${coursePath(c)}/upload`, {
+    let response = await apiFetch(`${coursePath(c)}/upload`, {
       method: "POST",
       body,
     });
@@ -235,13 +236,19 @@ const local: DataAdapter = {
       ) {
         const legacy = new FormData();
         for (const file of files) legacy.append("files", file);
-        response = await fetch(`${coursePath(c)}/upload`, {
+        response = await apiFetch(`${coursePath(c)}/upload`, {
           method: "POST",
           body: legacy,
         });
       }
     }
-    if (!response.ok) throw new Error("匯入檔案失敗，請確認檔案格式並重試");
+    if (!response.ok) {
+      // Expired login and full disk come with a message the reader can act on.
+      const detail = [401, 507].includes(response.status)
+        ? (await response.json().catch(() => null))?.detail
+        : null;
+      throw new Error(detail || "匯入檔案失敗，請確認檔案格式並重試");
+    }
     return response.json();
   },
   uploadAsset: async (c, d, file, signal) => {
@@ -262,7 +269,7 @@ const local: DataAdapter = {
   job: (id) => call(`/api/jobs/${pathSegment(id)}`),
   accounts: () => call("/api/agents/accounts"),
   chat: async (request, onEvent, signal) => {
-    const response = await fetch("/api/agents/chat", {
+    const response = await apiFetch("/api/agents/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(request),
@@ -325,7 +332,7 @@ const local: DataAdapter = {
     return path;
   },
   quiz: async (c, e) => {
-    const response = await fetch(`${examPath(c, e)}/quiz`);
+    const response = await apiFetch(`${examPath(c, e)}/quiz`);
     if (response.status === 404) return null;
     if (!response.ok) throw new Error("讀取題目失敗");
     return response.json();

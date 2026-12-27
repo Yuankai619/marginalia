@@ -90,3 +90,25 @@ def test_process_retranscribes_replaced_sources_with_real_scan(monkeypatch, cour
 
     assert transcribed == ["recording"]
     assert result["transcribed"] == ["recording"]
+
+
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_signed_out_claude_is_explained_after_the_local_steps(monkeypatch, course, signed_in):
+    from marginalia.llm import accounts
+    from marginalia.notes import generate
+
+    register(course, [{"id": "deck-one", "rendered": True}], [{"id": "video"}])
+    write_json(course.deck_path("deck-one", "slides.json"), [])
+    transcribed = []
+    monkeypatch.setattr(pipeline.ingest, "scan", lambda _: course.manifest())
+    monkeypatch.setattr(pipeline.align, "align_course", lambda *_: {"segments": []})
+    monkeypatch.setattr(pipeline.transcribe, "transcribe_video", lambda _, video, __: transcribed.append(video))
+    monkeypatch.setattr(accounts, "_claude", lambda: {"loggedIn": signed_in})
+
+    def fail(*_):
+        raise RuntimeError("model call failed")
+
+    monkeypatch.setattr(generate, "generate_deck", fail)
+    with pytest.raises(RuntimeError, match="model call failed" if signed_in else "尚未登入 Claude"):
+        pipeline.process(course)
+    assert transcribed == ["video"]

@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import ingest, note_assets
+from . import auth, disk, ingest, note_assets, webapp
 from .agents import chat
 from .course_access import check_course, confined
 from .exam import routes as exam_routes
@@ -226,7 +226,6 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
                 "MARGINALIA_ALLOWED_ORIGINS 必須是逗號分隔的完整來源網址"
             ) from exc
         allowed_hosts.add(parsed.hostname)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(allowed_hosts))
 
     @app.middleware("http")
     async def check_origin(request: Request, call_next):
@@ -254,12 +253,22 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
                 return JSONResponse({"detail": limit[2]}, status_code=413)
         return await call_next(request)
 
+    if keep_free := disk.reserve():
+
+        @app.middleware("http")
+        async def keep_disk_space(request: Request, call_next):
+            return disk.refusal(request, keep_free) or await call_next(request)
+
+    # Later middleware wraps earlier ones: Host check first, then the login (when enabled), then everything else.
+    auth.install(app)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(allowed_hosts))
+
     app.state.jobs = job_runner
     app.include_router(exam_routes.router(_course))
 
     @app.get("/api/health")
     async def health():
-        return {"mode": "local", "version": "0.1.0"}
+        return {"mode": "local", "version": "0.1.0", "login": auth.enabled()}
 
     @app.get("/api/courses")
     async def courses():
@@ -328,10 +337,15 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
     @app.post("/api/courses/{course_id}/upload")
     async def upload(
         course_id: str,
-        files: Annotated[list[UploadFile], File()],
+        files: Annotated[list[UploadFile] | None, File()] = None,
+        # The web app's field name. Refusing it made the browser send a large recording twice.
+        bracket_files: Annotated[list[UploadFile] | None, File(alias="files[]")] = None,
         folder: Annotated[str | None, Form()] = None,
     ):
         course = _course(course_id)
+        uploads = [*(files or []), *(bracket_files or [])]
+        if not uploads:
+            raise _error(422, "沒有選擇檔案")
         parts = Path(folder or "").parts
         if (
             any(part in {"", ".", ".."} for part in parts)
@@ -345,7 +359,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
         except ValueError as exc:
             raise _error(422, "資料夾路徑不正確") from exc
         saved = []
-        for upload_file in files:
+        for upload_file in uploads:
             raw_name = Path(upload_file.filename or "upload").name
             name = slugify(Path(raw_name).stem) + Path(raw_name).suffix.lower()
             if name in {"", ".", ".."}:
@@ -673,6 +687,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
             raise _error(404, "找不到對話")
         return data
 
+    webapp.install(app)
     return app
 
 

@@ -24,6 +24,8 @@ AUDIO_EXTS = {".m4a", ".mp3", ".wav"}
 
 WHISPER_MODEL = os.environ.get("MARGINALIA_WHISPER_MODEL", "large-v3-turbo")
 WHISPER_THREADS = int(os.environ.get("MARGINALIA_WHISPER_THREADS", max(1, (os.cpu_count() or 4) - 2)))
+# Shared GPU server: run speech models in a child process on CUDA, with a CPU fallback (see gpu.py).
+GPU = os.environ.get("MARGINALIA_GPU") == "1"
 
 # Model aliases resolved by Claude Code itself, so they never go stale.
 WRITER_MODEL = os.environ.get("MARGINALIA_WRITER_MODEL", "opus")

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from . import align, ingest, slides, transcribe
+from .llm.accounts import raise_if_signed_out
 from .store import Course
 
 Progress = Callable[[float, str], None]
@@ -84,11 +85,15 @@ def process(course: Course, decks: list[str] | None = None, progress: Progress =
     else:
         notes_progress = _step(progress, 0.85, 0.15, "產生筆記")
         for index, deck in enumerate(selected):
-            generate_deck(
-                course,
-                deck,
-                _step(notes_progress, index / max(len(selected), 1), 1 / max(len(selected), 1), deck),
-            )
+            try:
+                generate_deck(
+                    course,
+                    deck,
+                    _step(notes_progress, index / max(len(selected), 1), 1 / max(len(selected), 1), deck),
+                )
+            except Exception as exc:
+                raise_if_signed_out(exc, "投影片和逐字稿已完成。")
+                raise
             generated.append(deck)
     progress(1.0, "處理完成")
     return {

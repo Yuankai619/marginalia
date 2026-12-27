@@ -13,6 +13,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
+import { ClaudeNotice } from "@/components/ClaudeNotice";
 import { ExamList } from "@/components/exam/ExamList";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -157,8 +158,10 @@ function JobCard({ job }: { job: Job }) {
           ))}
         </ol>
       )}
-      {failed && job.message && (
-        <p className="mt-2 text-[12.5px] text-destructive">{job.message}</p>
+      {failed && (job.error || job.message) && (
+        <p className="mt-2 text-[12.5px] text-destructive">
+          {job.error || job.message}
+        </p>
       )}
     </section>
   );
@@ -555,6 +558,7 @@ export function CourseHome() {
               </Button>
             )}
           </header>
+          <ClaudeNotice />
           {job && <JobCard job={job} />}
           {data.editable && (
             <ImportZone

@@ -1,0 +1,35 @@
+# Run through ./marginalia.sh, which writes the settings to .env.
+name: marginalia
+services:
+  app:
+    image: ${MARGINALIA_IMAGE:?}
+    container_name: marginalia
+    user: ${MARGINALIA_UID:?}:${MARGINALIA_GID:?}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MARGINALIA_PORT:?}:8765" # reach it through an SSH tunnel; never publish on another address
+    environment:
+      MARGINALIA_MIN_FREE_GB: ${MARGINALIA_MIN_FREE_GB:-20}
+      MARGINALIA_WHISPER_THREADS: ${MARGINALIA_CPUS:-8}
+      OMP_NUM_THREADS: ${MARGINALIA_CPUS:-8}
+      OPENBLAS_NUM_THREADS: ${MARGINALIA_CPUS:-8}
+      TZ: ${MARGINALIA_TZ:-Asia/Taipei}
+    volumes:
+      - ./courses:/data/courses
+      - ./home:/data/home # Claude login
+      - ./models:/data/models
+      - ./auth:/data/auth # login password and sessions
+      - ./tmp:/data/tmp # upload spool; on disk so large files do not use memory
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: ${MARGINALIA_CPUS:-8}
+    mem_limit: ${MARGINALIA_MEMORY:-16g}
+    memswap_limit: ${MARGINALIA_MEMORY:-16g}
+    pids_limit: 1024
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }

@@ -128,3 +128,13 @@ def _codex() -> list[dict[str, Any]]:
 
 def accounts() -> list[dict[str, Any]]:
     return [_claude(), *_codex()]
+
+
+class SignedOut(RuntimeError):
+    """Claude work failed because nobody is signed in; the message is safe to show the user."""
+
+
+def raise_if_signed_out(exc: Exception, done: str = "") -> None:
+    """Replace a failed Claude call's generic error when the cause is a missing login."""
+    if not _claude()["loggedIn"]:
+        raise SignedOut(f"{done}尚未登入 Claude，無法產生筆記，登入後再重新執行。") from exc

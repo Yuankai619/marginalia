@@ -1,0 +1,15 @@
+# Added by ./marginalia.sh when MARGINALIA_GPU=1. Works without the NVIDIA container runtime: plain device nodes plus
+# read-only driver libraries. The unversioned names are links, so a driver update is picked up at the next start.
+services:
+  app:
+    environment:
+      MARGINALIA_GPU: "1"
+      LD_LIBRARY_PATH: /opt/nvidia/driver:/opt/nvidia/lib/nvidia/cublas/lib
+    devices:
+      - /dev/nvidia0
+      - /dev/nvidiactl
+      - /dev/nvidia-uvm
+    volumes:
+      - ${MARGINALIA_DRIVER_DIR:?}/libcuda.so.1:/opt/nvidia/driver/libcuda.so.1:ro
+      - ${MARGINALIA_DRIVER_DIR:?}/libnvidia-ptxjitcompiler.so.1:/opt/nvidia/driver/libnvidia-ptxjitcompiler.so.1:ro
+      - ./gpu:/opt/nvidia/lib:ro
