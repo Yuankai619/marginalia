@@ -63,7 +63,7 @@ def submit(client, answers, quiz_hash=None):
 
 def with_quiz(course, questions=QUIZ) -> Exam:
     exam = Exam(course, "midterm")
-    exam.save_quiz([dict(q) for q in questions])
+    exam.save_quiz([dict(q) for q in questions], ["l2"])
     return exam
 
 

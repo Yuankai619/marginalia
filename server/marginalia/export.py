@@ -7,12 +7,13 @@ import json
 import os
 import re
 import socket
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from . import config, note_assets
+from . import config, note_assets, trash
 from .exam.schema import clean_question
 from .exam.store import Exam, section_name
 from .notes import notefile
@@ -58,7 +59,30 @@ def _public_url(value: str) -> bool:
         return False
 
 
-def _write(out: Path, relative: str, data: dict | list | bytes) -> None:
+@dataclass(frozen=True)
+class Skip:
+    """What the user chose to leave out, on top of what is never published."""
+
+    transcripts: bool = False
+    speaker_notes: bool = False
+    edited: bool = False  # notes and handout sections the user wrote or changed
+    exams: frozenset[str] = frozenset()
+
+    @classmethod
+    def of(cls, value: object) -> Skip:
+        value = value if isinstance(value, dict) else {}
+        return cls(
+            transcripts=bool(value.get("transcripts")), speaker_notes=bool(value.get("speakerNotes")),
+            edited=bool(value.get("edited")), exams=frozenset(map(str, value.get("exams") or [])),
+        )  # fmt: skip
+
+
+NOTHING = Skip()
+
+
+def _write(out: Path | None, relative: str, data: dict | list | bytes) -> None:
+    if out is None:  # only counting, see contents()
+        return
     payload = (
         data
         if isinstance(data, bytes)
@@ -115,8 +139,10 @@ def _public_meta(meta: dict, status: str) -> dict:
     return public
 
 
-def _assets(course: Course, folder: tuple[str, ...], markdown: str, out: Path) -> None:
+def _assets(course: Course, folder: tuple[str, ...], markdown: str, out: Path | None) -> None:
     """Copy the flat `assets/<name>` images `markdown` references from `<course>/<folder>`, rechecked on the way."""
+    if out is None:
+        return
     names = set(re.findall(r"assets/([\w][\w.-]*\.(?:png|jpe?g|webp|svg))", unquote(markdown), re.IGNORECASE))
     for name in sorted(names):
         if ".." in name:
@@ -128,7 +154,7 @@ def _assets(course: Course, folder: tuple[str, ...], markdown: str, out: Path) -
         _write(out, "/".join(("files", course.id, *folder, name)), data)
 
 
-def _section(course: Course, exam_id: str, n: int, deck_ids: set[str]) -> dict | None:
+def _section(course: Course, exam_id: str, n: int, allowed: Allowed, skip: Skip) -> dict | None:
     raw = _read(course, config.EXAMS, exam_id, "handout", section_name(n))
     if raw is None:
         return None
@@ -136,14 +162,33 @@ def _section(course: Course, exam_id: str, n: int, deck_ids: set[str]) -> dict |
     status = meta.get("status", "edited")
     if status not in {"generated", "reviewed", "edited"}:
         return None
-    if any(str(src).split("#")[0] not in deck_ids for src in meta.get("sources") or []):
+    if skip.edited and status == "edited":
+        return None
+    if not allowed.all(meta.get("decks")) or any(str(s).split("#")[0] not in allowed.decks for s in meta.get("sources") or []):
         return None
     return {"section": n, "title": str(meta.get("title") or f"第 {n} 節"), "markdown": body,
             **_public_meta(meta, status)}  # fmt: skip
 
 
-def _export_exams(course: Course, out: Path, deck_ids: set[str], visible: set[str], slides: dict[str, int]) -> None:
-    """Handouts and quizzes only: no uploads, attempts, generator scratch or options (architecture.md, Exam prep)."""
+@dataclass(frozen=True)
+class Allowed:
+    """Which decks exam material may have come from. What counts is what it was written from (`decks`, recorded when
+    it was generated), not the scope ticked today. Older material has no such record: it is published only while the
+    course never had a deck that isn't public."""
+
+    decks: set[str]
+    everything: bool
+
+    def all(self, decks: object) -> bool:
+        return set(decks) <= self.decks if isinstance(decks, list) else self.everything
+
+
+def _export_exams(course: Course, out: Path | None, allowed: Allowed, visible: set[str], slides: dict[str, int],
+                  skip: Skip) -> list[dict]:  # fmt: skip
+    """Handouts and quizzes only: no uploads, attempts, generator scratch or options (architecture.md, Exam prep).
+    Returns what became of every exam, for contents()."""
+    deck_ids = allowed.decks
+    report = []
     folder = config.COURSES_DIR.absolute() / course.id / config.EXAMS
     summaries = []
     for path in sorted(folder.iterdir()) if folder.is_dir() and not folder.is_symlink() else []:
@@ -158,15 +203,20 @@ def _export_exams(course: Course, out: Path, deck_ids: set[str], visible: set[st
             continue
         # The handout and quiz are written from every deck in scope: publish only when all of them are published.
         scope = info.get("scope") or {}
-        if not set(scope.get("decks") or visible) <= deck_ids:
-            continue
         exam_store = Exam(course, exam_id)
-        sections = [s for s in (_section(course, exam_id, n, deck_ids) for n in exam_store.section_numbers()) if s]
+        numbers = exam_store.section_numbers()
+        quiz = _json(course, config.EXAMS, exam_id, "quiz.json")
+        asked = quiz["questions"] if isinstance(quiz, dict) and isinstance(quiz.get("questions"), list) else []
+        line = {"id": exam_id, "title": str(info.get("title") or exam_id), "sections": 0, "questions": 0,
+                "withheld": len(numbers) + len(asked)}  # fmt: skip
+        report.append(line)
+        if exam_id in skip.exams or not set(scope.get("decks") or visible) <= deck_ids:
+            continue
+        sections = [s for s in (_section(course, exam_id, n, allowed, skip) for n in numbers) if s]
         assets = (config.EXAMS, exam_id, "handout", "assets")
         _assets(course, assets, "\n".join(s["markdown"] for s in sections), out)
-        quiz = _json(course, config.EXAMS, exam_id, "quiz.json")
         public_quiz = None
-        if isinstance(quiz, dict) and isinstance(quiz.get("questions"), list):
+        if asked and allowed.all(quiz.get("decks")):
             # A question citing an unpublished deck is left out rather than published without its sources.
             published = [q for q in quiz["questions"] if isinstance(q, dict) and all(
                 isinstance(src, dict) and src.get("deck") in deck_ids for src in q.get("sources") or [])]  # fmt: skip
@@ -177,6 +227,10 @@ def _export_exams(course: Course, out: Path, deck_ids: set[str], visible: set[st
             text += [o["text"] for q in questions for o in q.get("options", [])]
             _assets(course, assets, "\n".join(text), out)
             public_quiz = {"hash": quiz.get("hash"), "questions": questions}
+        if line["withheld"] and not sections and not (public_quiz and public_quiz["questions"]):
+            continue  # nothing of it may be published, so its name isn't either
+        line.update(sections=len(sections), questions=len(public_quiz["questions"]) if public_quiz else 0)
+        line["withheld"] -= line["sections"] + line["questions"]
         exam = {"id": exam_id, "title": str(info.get("title") or exam_id),
                 "scope": {"decks": [d for d in scope.get("decks") or [] if d in deck_ids]}}  # fmt: skip
         _write(out, f"data/{course.id}/exams/{exam_id}.json", {"exam": exam, "handout": sections, "quiz": public_quiz})
@@ -184,9 +238,11 @@ def _export_exams(course: Course, out: Path, deck_ids: set[str], visible: set[st
                           "sectionCount": len(sections),
                           "questionCount": len(public_quiz["questions"]) if public_quiz else 0})  # fmt: skip
     _write(out, f"data/{course.id}/exams.json", summaries)
+    return report
 
 
-def _export_course(course: Course, out: Path, only_decks: list[str] | None) -> dict:
+def _export_course(course: Course, out: Path | None, only_decks: list[str] | None, skip: Skip) -> tuple[dict, dict]:
+    """Publish one course; returns its line in courses.json and a count of what went in."""
     if not course.exists():
         raise ValueError("找不到課程")
     info = _json(course, "course.json", default={})
@@ -221,20 +277,29 @@ def _export_course(course: Course, out: Path, only_decks: list[str] | None) -> d
             continue
         slide_name(segment.get("slide"))
         segments.append(_pick(segment, "video start end deck slide score manual"))
+    count = {"decks": len(decks), "slides": 0, "notes": 0, "editedNotes": 0, "speakerNotes": 0, "transcripts": 0}
+    unread = []  # not converted, or the file changed since: the old pages belong to another file
     for deck in decks:
         deck_id = validate_id(deck["id"])
         public_deck = _pick(deck, "id title date width height")
         notes, slides = {}, []
-        for slide in _json(
-            course, config.GENERATED, "decks", deck_id, "slides.json", default=[]
-        ):
+        pages = _json(course, config.GENERATED, "decks", deck_id, "slides.json", default=[])
+        if not pages or not course.slides_current(deck):
+            unread.append(str(deck.get("title") or deck_id))
+            pages = []
+        for slide in pages:
             index = slide["index"]
             name = slide_name(index)
             note = _note(course, deck_id, index)
+            if note and skip.edited and note["meta"]["status"] == "edited":
+                note = None
             if note:
                 notes[str(index)] = note
+                count["editedNotes" if note["meta"]["status"] == "edited" else "notes"] += 1
+            spoken = "" if skip.speaker_notes else " speakerNotes"
+            count["speakerNotes"] += bool(spoken and (slide.get("speakerNotes") or "").strip())
             value = {
-                **_pick(slide, "index title text speakerNotes"),
+                **_pick(slide, "index title text" + spoken),
                 "note": note["meta"] if note else None,
                 "ranges": [
                     _pick(s, "video start end")
@@ -242,7 +307,7 @@ def _export_course(course: Course, out: Path, only_decks: list[str] | None) -> d
                     if s["deck"] == deck_id and s["slide"] == index
                 ],
             }
-            for folder, key in (("slides", "image"), ("thumbs", "thumb")):
+            for folder, key in (("slides", "image"), ("thumbs", "thumb")) if out else ():
                 image = _read(
                     course, config.GENERATED, "decks", deck_id, folder, f"{name}.webp"
                 )
@@ -254,6 +319,7 @@ def _export_course(course: Course, out: Path, only_decks: list[str] | None) -> d
         public_deck.update(
             slideCount=len(slides), rendered=bool(slides and slides[0].get("image"))
         )
+        count["slides"] += len(slides)
         public_decks.append(public_deck)
         _assets(course, (config.NOTES, deck_id, "assets"), "\n".join(n["markdown"] for n in notes.values()), out)
         _write(
@@ -267,7 +333,9 @@ def _export_course(course: Course, out: Path, only_decks: list[str] | None) -> d
         transcript = _json(
             course, config.GENERATED, "videos", video_id, "transcript.json", default={}
         )
-        complete = bool(transcript) and not transcript.get("partial")
+        complete = bool(transcript) and not transcript.get("partial") and course.transcript(video_id) is not None
+        complete = complete and not skip.transcripts
+        count["transcripts"] += complete
         public_videos.append(
             {
                 **_pick(video, "id title duration date"),
@@ -290,7 +358,9 @@ def _export_course(course: Course, out: Path, only_decks: list[str] | None) -> d
         out, f"data/{course.id}/alignment.json", {"videos": {}, "segments": segments}
     )
     visible = {d["id"] for d in course.visible_decks()}
-    _export_exams(course, out, deck_ids, visible, {d["id"]: d["slideCount"] for d in public_decks})
+    everything = deck_ids == {d["id"] for d in manifest["decks"]} and not manifest.get("retired")
+    exams = _export_exams(course, out, Allowed(deck_ids, everything and not trash.reserved(course, "deck")), visible,
+                          {d["id"]: d["slideCount"] for d in public_decks}, skip)  # fmt: skip
     _write(
         out,
         f"data/{course.id}/course.json",
@@ -300,11 +370,16 @@ def _export_course(course: Course, out: Path, only_decks: list[str] | None) -> d
         **_pick(public_info, "id title subtitle updatedAt"),
         "deckCount": len(decks),
         "videoCount": len(videos),
-    }
+    }, {**count, "unconverted": unread, "exams": exams, "videos": [_pick(v, "id title") for v in videos]}
+
+
+def contents(course: Course) -> dict:
+    """What an export would publish right now, without writing anything."""
+    return _export_course(course, None, None, NOTHING)[1]
 
 
 def export_courses(
-    out: Path, courses: list[str] | None = None, decks: list[str] | None = None
+    out: Path, courses: list[str] | None = None, decks: list[str] | None = None, skip: Skip = NOTHING
 ) -> int:
     """Export to a fresh data/files namespace so old or hidden content cannot survive a rebuild."""
     out = out.absolute()
@@ -326,6 +401,6 @@ def export_courses(
     selected = (
         [Course(c) for c in dict.fromkeys(courses)] if courses else list_courses()
     )
-    summaries = [_export_course(course, out, decks) for course in selected]
+    summaries = [_export_course(course, out, decks, skip)[0] for course in selected]
     _write(out, "data/courses.json", summaries)
     return len(summaries)

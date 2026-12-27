@@ -10,9 +10,11 @@ import hashlib
 import json
 import re
 import secrets
+import uuid
 from pathlib import Path
+from types import EllipsisType
 
-from .. import config, note_assets
+from .. import config, note_assets, trash
 from ..notes import notefile
 from ..store import (
     Course,
@@ -93,6 +95,15 @@ class Exam:
         write_json(self.path("exam.json"), data)
         return self.info()
 
+    def uid(self) -> str:
+        """Tells this exam apart from a later one that reuses its id. Written the first time it is needed."""
+        with self.locked():
+            data = read_json(self.path("exam.json"), {}) or {}
+            if not isinstance(data.get("uid"), str):
+                data["uid"] = uuid.uuid4().hex
+                write_json(self.path("exam.json"), data)
+            return data["uid"]
+
     # uploads
     def uploads(self) -> list[dict]:
         folder = self.path("uploads")
@@ -155,8 +166,11 @@ class Exam:
                 raise UploadError(f"每份考試最多 {MAX_UPLOADS} 個上傳檔")
             root = self.path("uploads")
             name, count = f"{stem}.{ext}", 2
+            reserved = trash.reserved(self.course, "upload", self.id)
             while True:
                 try:
+                    if name in reserved:  # a deleted file can still come back under this name
+                        raise FileExistsError(name)
                     with exclusive_output(root / name, root=root) as output:
                         output.write(data)
                     break
@@ -192,12 +206,16 @@ class Exam:
             })  # fmt: skip
         return out
 
-    def save_section(self, n: int, markdown: str) -> dict:
-        """The user's save: marks the section edited, like PUT on a note."""
+    def save_section(self, n: int, markdown: str, expected: str | None | EllipsisType = ...) -> dict:
+        """The user's save: marks the section edited, like PUT on a note. Raises notefile.Conflict when the text on
+        disk is no longer `expected` (its digest, None for a new section; omitted: not checked)."""
         path = self.section_path(n)
         with notefile.locked(path):
             current = notefile.read(path)
-            meta = current[0] if current else {"section": n, "title": _first_heading(markdown) or f"第 {n} 節"}
+            notefile.expect(current, expected, markdown)
+            meta = current[0] if current else {
+                "section": n, "title": _first_heading(markdown) or f"第 {n} 節", "decks": [],  # written by hand
+            }  # fmt: skip
             meta.update(status="edited", updatedAt=now())
             write_text(path, notefile.dump(meta, markdown))
         return meta
@@ -207,8 +225,11 @@ class Exam:
         data = read_json(self.path("quiz.json"))
         return data if isinstance(data, dict) and isinstance(data.get("questions"), list) else None
 
-    def save_quiz(self, questions: list[dict]) -> dict:
+    def save_quiz(self, questions: list[dict], decks: list[str] | None = None) -> dict:
+        """`decks`: every deck the questions were written from. Export publishes a quiz only when all are public."""
         quiz = {"version": 1, "generatedAt": now(), "hash": quiz_hash(questions), "questions": questions}
+        if decks is not None:
+            quiz["decks"] = sorted(decks)
         write_json(self.path("quiz.json"), quiz)
         return quiz
 

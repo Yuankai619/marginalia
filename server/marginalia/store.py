@@ -26,7 +26,9 @@ import json
 import os
 import re
 import secrets
+import threading
 import unicodedata
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -139,6 +141,21 @@ def unlink_output(path: Path) -> None:
         pass
 
 
+def move_output(source: Path, target: Path) -> None:
+    """Rename a file or folder through pinned parent directories. Never replaces anything and needs no free space."""
+    with _directory_fd(source.parent, create=False) as src, _directory_fd(target.parent) as dst:
+        try:
+            os.stat(target.name, dir_fd=dst, follow_symlinks=False)
+        except FileNotFoundError:
+            os.rename(source.name, target.name, src_dir_fd=src, dst_dir_fd=dst)
+        else:
+            raise FileExistsError(target.name)
+
+
+_course_locks: dict[str, threading.RLock] = {}
+_course_locks_guard = threading.Lock()
+
+
 def slide_name(index: int) -> str:
     if not isinstance(index, int) or index < 1:
         raise ValueError(f"bad slide index: {index!r}")
@@ -231,6 +248,11 @@ class Course:
     def review_path(self, deck: str, index: int) -> Path:
         return self.path(config.GENERATED, "reviews", validate_id(deck), f"{slide_name(index)}.json")
 
+    def locked(self) -> threading.RLock:
+        """Held around every read-modify-write of course.json, manifest.json and alignment.json in this process."""
+        with _course_locks_guard:
+            return _course_locks.setdefault(str(self.dir), threading.RLock())
+
     # metadata
     def exists(self) -> bool:
         return self.dir.is_dir()
@@ -247,6 +269,15 @@ class Course:
     def save_info(self, data: dict) -> None:
         data = {k: v for k, v in data.items() if k != "id"}
         write_json(self.path("course.json"), data)
+
+    def uid(self) -> str:
+        """Tells this course apart from a later one that reuses its id. Written the first time it is needed."""
+        with self.locked():
+            data = self.info()
+            if not isinstance(data.get("uid"), str):
+                data["uid"] = uuid.uuid4().hex
+                self.save_info(data)
+            return data["uid"]
 
     def manifest(self) -> dict:
         return self._validate_manifest(read_json(self.path(config.GENERATED, "manifest.json"), {"decks": [], "videos": []}))
@@ -271,14 +302,43 @@ class Course:
         return read_json(self.deck_path(deck_id, "slides.json"), []) or []
 
     def transcript(self, video_id: str) -> dict | None:
-        return read_json(self.video_path(video_id, "transcript.json"))
+        return self._spoken(video_id, "transcript.json")
+
+    def partial_transcript(self, video_id: str) -> dict | None:
+        return self._spoken(video_id, "transcript.partial.json")
+
+    def _spoken(self, video_id: str, name: str) -> dict | None:
+        """A transcript only counts while its recording is in the course and is still the file it was made from.
+        One without a fingerprint (written by an older version) can't be checked and is trusted."""
+        entry = self.video(video_id)
+        data = read_json(self.video_path(video_id, name)) if entry else None
+        if not isinstance(data, dict):
+            return None
+        try:
+            current = self.fingerprint(entry)
+        except FileNotFoundError:
+            return data
+        return data if data.get("sourceFingerprint", current) == current else None
 
     def transcript_current(self, video_id: str) -> bool:
         transcript = self.transcript(video_id)
         return bool(transcript and transcript.get("sourceFingerprint") == self.fingerprint(self.video(video_id)))
 
+    def slides_current(self, deck: dict) -> bool:
+        """Whether the rendered slides belong to the file the deck has now. A scan drops `rendered` when the file
+        changed; entries without a recorded size (older manifests) can't be checked and are trusted."""
+        return bool(deck.get("rendered")) or "size" not in deck
+
     def alignment(self) -> dict:
-        return read_json(self.path(config.GENERATED, "alignment.json"), {"segments": []})
+        """alignment.json without ranges of decks and recordings that are no longer in the course."""
+        data = read_json(self.path(config.GENERATED, "alignment.json"), {"segments": []})
+        manifest = self.manifest()
+        decks, videos = ({e["id"] for e in manifest[kind]} for kind in ("decks", "videos"))
+        data["segments"] = [
+            s for s in data.get("segments", [])
+            if s.get("video") in videos and (s.get("deck") is None or s["deck"] in decks)
+        ]  # fmt: skip
+        return data
 
     def status(self) -> dict:
         return read_json(self.path(config.GENERATED, "status.json"), {}) or {}

@@ -10,8 +10,9 @@ from typing import Annotated, Any
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from .. import note_assets, trash
+from .. import activity, note_assets, trash
 from ..llm.accounts import accounts
+from ..notes import notefile
 from ..store import Course, slugify, validate_id
 from . import grade
 from .context import Engine
@@ -49,6 +50,7 @@ class PastedText(BaseModel):
 
 class SectionUpdate(BaseModel):
     markdown: str = Field(max_length=200_000)
+    version: str | None = None  # as for notes: what this was written on top of
 
 
 class AttemptCreate(BaseModel):
@@ -82,7 +84,8 @@ async def engine_for(account_id: str, model: str | None, effort: str | None) -> 
     return Engine(account_id, model, effort)
 
 
-def _scope(course: Course, value: Any) -> dict:
+def _scope(course: Course, value: Any, current: dict | None = None) -> dict:
+    """`current`: the saved scope. What was hidden or deleted since stays allowed until the user takes it out."""
     if value is None:
         return {"decks": [], "videos": []}
     if not isinstance(value, dict):
@@ -92,7 +95,7 @@ def _scope(course: Course, value: Any) -> dict:
     out = {}
     for key in ("decks", "videos"):
         items = value.get(key) or []
-        if not isinstance(items, list) or not all(isinstance(i, str) and i in known[key] for i in items):
+        if not isinstance(items, list) or not all(isinstance(i, str) and (i in known[key] or i in (current or {}).get(key, [])) for i in items):
             raise _error(422, "考試範圍包含不存在的簡報或影片")
         out[key] = list(dict.fromkeys(items))
     return out
@@ -163,8 +166,14 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
     @api.post("")
     def create_exam(course_id: str, body: ExamCreate):
         course = course_of(course_id)
+        exam_id, n = body.id or slugify(body.title), 2
+        reserved = trash.reserved(course, "exam")  # a deleted one may come back
+        if body.id in reserved:
+            raise _error(409, "考試已存在")
+        while exam_id in reserved:
+            exam_id, n = f"{slugify(body.title)}-{n}", n + 1
         try:
-            exam = Exam(course, validate_id(body.id or slugify(body.title)))
+            exam = Exam(course, validate_id(exam_id))
         except ValueError as exc:
             raise _error(422, "考試 ID 格式不正確") from exc
         scope, options = _scope(course, body.scope), _options(body.options)
@@ -189,7 +198,7 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
         if body.title is not None:
             info["title"] = body.title.strip()
         if body.scope is not None:
-            info["scope"] = _scope(exam.course, body.scope)
+            info["scope"] = _scope(exam.course, body.scope, info["scope"])
         if body.options is not None:
             info["options"] = _options(body.options)
         if body.hidden is not None:
@@ -205,7 +214,7 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
                 await asyncio.to_thread(exam.save_upload, item.filename or "upload", data)
             except UploadError as exc:
                 raise _error(413 if isinstance(exc, UploadTooLarge) else 422, f"{item.filename}：{exc}") from exc
-            except (ValueError, OSError) as exc:
+            except ValueError as exc:
                 raise _error(422, "檔案路徑不正確") from exc
         return {"uploads": exam.uploads()}
 
@@ -224,7 +233,8 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
             path = exam.upload_path(name)
             if not path.is_file():
                 raise FileNotFoundError(name)
-            token = trash.discard(path, "upload", name, exam.course.id)
+            with activity.hold(exam.course.id):
+                token = trash.discard(exam.course, "upload", name, name, exam=exam.id)
         except (ValueError, FileNotFoundError) as exc:
             raise _error(404, "找不到上傳檔") from exc
         return {"uploads": exam.uploads(), "trash": token}
@@ -237,7 +247,7 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
     @api.get("/{exam_id}/handout")
     def get_handout(course_id: str, exam_id: str):
         exam = exam_of(course_id, exam_id)
-        return [{**meta, "markdown": found[1]} for meta in exam.sections()
+        return [{**meta, "markdown": found[1], "version": notefile.digest(found[1])} for meta in exam.sections()
                 if (found := exam.section(meta["section"])) is not None]  # fmt: skip
 
     @api.get("/{exam_id}/handout/{n}")
@@ -246,7 +256,7 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
         if found is None:
             raise _error(404, "找不到講義段落")
         meta, body = found
-        return {"markdown": body, "meta": meta}
+        return {"markdown": body, "meta": meta, "version": notefile.digest(body)}
 
     @api.put("/{exam_id}/handout/{n}")
     async def put_section(course_id: str, exam_id: str, n: int, body: SectionUpdate):
@@ -254,7 +264,9 @@ def router(course_of: Callable[[str], Course]) -> APIRouter:
         numbers = exam.section_numbers()
         if section_index(n) not in numbers and n != (max(numbers, default=0) + 1):
             raise _error(404, "找不到講義段落")
-        return {"meta": await asyncio.to_thread(exam.save_section, n, body.markdown)}
+        expected = body.version if "version" in body.model_fields_set else ...
+        meta = await asyncio.to_thread(exam.save_section, n, body.markdown, expected)
+        return {"meta": meta, "version": notefile.digest(body.markdown)}
 
     @api.post("/{exam_id}/assets")
     async def upload_asset(course_id: str, exam_id: str, file: Annotated[UploadFile, File()]):

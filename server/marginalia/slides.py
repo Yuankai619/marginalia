@@ -132,14 +132,15 @@ def render_deck(course: Course, deck_id: str, progress=lambda f, m: None) -> lis
     for i in range(1, n + 1):
         m = meta[i - 1] if meta else {}
         text = m.get("text") or _pdf_text(pdf, i)
-        title = m.get("title") or next((ln.strip() for ln in text.splitlines() if ln.strip()), f"Slide {i}")
+        title = m.get("title") or next((ln.strip() for ln in text.splitlines() if ln.strip()), f"第 {i} 頁")
         slides.append({"index": i, "title": title, "text": text, "speakerNotes": m.get("speakerNotes", "")})
     write_json(course.deck_path(deck_id, "slides.json"), slides)
 
-    man = course.manifest()
-    for d in man["decks"]:
-        if d["id"] == deck_id:
-            d.update(slideCount=n, width=w, height=h, rendered=True)
-    course.save_manifest(man)
+    with course.locked():
+        man = course.manifest()
+        for d in man["decks"]:
+            if d["id"] == deck_id:
+                d.update(slideCount=n, width=w, height=h, rendered=True)
+        course.save_manifest(man)
     progress(1.0, f"完成：{n} 張")
     return slides

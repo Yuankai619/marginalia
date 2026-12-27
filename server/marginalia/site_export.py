@@ -12,18 +12,48 @@ import subprocess
 import tempfile
 import zipfile
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from . import config, export
 from .errors import JobError
-from .store import Course, atomic_output
+from .exam.store import list_exams
+from .store import Course, atomic_output, read_json, unlink_output, write_json
 
 Progress = Callable[[float, str], None]
 BASE = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*")
 
 
-def zip_path(course: Course) -> Path:
-    return course.path(config.GENERATED, "export", "site.zip")
+def zip_path(course: Course, job: str) -> Path:
+    return course.path(config.GENERATED, "export", f"{job}.zip")
+
+
+def _record(course: Course, job: str) -> Path:
+    return zip_path(course, job).with_suffix(".json")
+
+
+def latest(course: Course) -> dict | None:
+    """The last export that may still be handed out: {job, createdAt, base, size}. One holding anything that has been
+    hidden or deleted since is removed here, so an old ZIP never leaks it."""
+    folder = course.path(config.GENERATED, "export")
+    records = [r for p in folder.glob("*.json") if isinstance(r := read_json(p), dict)] if folder.is_dir() else []
+    now = _public(course)
+    kept = None
+    for record in sorted(records, key=lambda r: r["createdAt"], reverse=True):
+        path = zip_path(course, record["job"])
+        if kept is None and path.is_file() and all(set(record["holds"][k]) <= now[k] for k in now):
+            kept = {**{k: record[k] for k in ("job", "createdAt", "base")}, "size": path.stat().st_size}
+        else:
+            unlink_output(path)
+            unlink_output(_record(course, record["job"]))
+    return kept
+
+
+def _public(course: Course) -> dict[str, set[str]]:
+    return {
+        "decks": {d["id"] for d in course.visible_decks()}, "videos": {v["id"] for v in course.manifest()["videos"]},
+        "exams": {e.id for e in list_exams(course) if not e.info().get("hidden")},
+    }  # fmt: skip
 
 
 def _build_reader(out: Path, base: str, progress: Progress) -> None:
@@ -54,7 +84,9 @@ def _build_reader(out: Path, base: str, progress: Progress) -> None:
             raise RuntimeError(f"vite build failed: {log.read()[-2000:].decode(errors='replace')}")
 
 
-def build_site(course: Course, base: str = "/", progress: Progress = lambda f, m: None) -> Path:
+def build_site(course: Course, job: str, options: dict | None = None, progress: Progress = lambda f, m: None) -> Path:
+    options = options or {}
+    base = options.get("base") or "/"
     if not BASE.fullmatch(base):
         raise JobError("網址路徑要以 / 開頭和結尾，例如 /my-course/")
     # Outside the courses folder: export refuses to write into its own source.
@@ -63,12 +95,23 @@ def build_site(course: Course, base: str = "/", progress: Progress = lambda f, m
         _build_reader(site, base, progress)
         shutil.copyfile(site / "index.html", site / "404.html")
         progress(0.6, "整理筆記和投影片")
-        export.export_courses(site, [course.id])
+        skip = export.Skip.of(options.get("exclude"))
+        export.export_courses(site, [course.id], skip=skip)
+        data = site / "data" / course.id
+        published = read_json(data / "course.json")
+        holds = {
+            **{k: [e["id"] for e in published[k]] for k in ("decks", "videos")},
+            "exams": [e["id"] for e in read_json(data / "exams.json")],
+        }  # fmt: skip
         files = sorted(p for p in site.rglob("*") if p.is_file())
-        target = zip_path(course)
+        target = zip_path(course, job)
         with atomic_output(target, root=course.gen) as output, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             for n, path in enumerate(files, 1):
                 if n % 20 == 0:
                     progress(0.7 + 0.3 * n / len(files), "壓縮檔案")
                 archive.write(path, path.relative_to(site))
+        write_json(_record(course, job), {
+            "job": job, "createdAt": datetime.now().astimezone().isoformat(timespec="seconds"), "base": base, "holds": holds,
+        })  # fmt: skip
+    latest(course)  # keeps the newest only
     return target

@@ -41,7 +41,9 @@ class JobRunner:
         return course.path(config.GENERATED, "jobs", f"{job_id}.json")
 
     def _save(self, job: Job) -> None:
-        write_json(self._path(Course(job["course"]), job["id"]), job)
+        course = Course(job["course"])
+        if course.exists():  # a late update must not bring a deleted course's folder back
+            write_json(self._path(course, job["id"]), job)
 
     async def _publish(self, job: Job) -> None:
         self._save(job)
@@ -53,29 +55,32 @@ class JobRunner:
     async def recover(self) -> None:
         """Load completed jobs and fail jobs interrupted by a server restart."""
         for course in list_courses():
-            try:
-                check_course(course)
-            except ValueError:
+            self.load(course)
+
+    def load(self, course: Course) -> None:
+        try:
+            check_course(course)
+        except ValueError:
+            return
+        for path in (course.gen / "jobs").glob("*.json"):
+            job = read_json(path)
+            if (
+                not isinstance(job, dict)
+                or not isinstance(job.get("id"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", job["id"])
+                or path.stem != job["id"]
+                or job.get("course") != course.id
+                or not isinstance(job.get("state"), str)
+                or job.get("state")
+                not in {"queued", "running", "done", "failed", "cancelled"}
+            ):
                 continue
-            for path in (course.gen / "jobs").glob("*.json"):
-                job = read_json(path)
-                if (
-                    not isinstance(job, dict)
-                    or not isinstance(job.get("id"), str)
-                    or not re.fullmatch(r"[a-f0-9]{32}", job["id"])
-                    or path.stem != job["id"]
-                    or job.get("course") != course.id
-                    or not isinstance(job.get("state"), str)
-                    or job.get("state")
-                    not in {"queued", "running", "done", "failed", "cancelled"}
-                ):
-                    continue
-                if job.get("state") in {"queued", "running"}:
-                    job.update(
-                        state="failed", error="Marginalia 中途關閉了，已經完成的部分都還在", finishedAt=_now()
-                    )
-                    write_json(path, job)
-                self.jobs[job["id"]] = job
+            if job.get("state") in {"queued", "running"}:
+                job.update(
+                    state="failed", error="Marginalia 中途關閉了，已經完成的部分都還在", finishedAt=_now()
+                )
+                write_json(path, job)
+            self.jobs[job["id"]] = job
 
     def all(self, course_id: str | None = None) -> list[Job]:
         jobs = self.jobs.values()
@@ -222,7 +227,7 @@ class JobRunner:
             from . import site_export
 
             options = params.get("options") or {}
-            await asyncio.to_thread(site_export.build_site, course, options.get("base") or "/", checked)
+            await asyncio.to_thread(site_export.build_site, course, job["id"], options, checked)
         elif kind == "exam":
             from .exam import run
             from .exam.context import Engine
