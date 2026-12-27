@@ -8,11 +8,12 @@ import {
   FileText,
   Film,
   LoaderCircle,
+  MessageCircle,
   PanelLeft,
   Pencil,
   Play,
+  RotateCw,
   Scan,
-  Sparkles,
   ZoomIn,
 } from "lucide-react";
 import {
@@ -30,6 +31,10 @@ import { AppShell } from "@/components/AppShell";
 import { AgentPanel } from "@/components/agent/AgentPanel";
 import { JobCard } from "@/components/course/JobCard";
 import { Markdown } from "@/components/Markdown";
+import {
+  bothVersions,
+  ConflictDialog,
+} from "@/components/notes/ConflictDialog";
 import { Lightbox } from "@/components/notes/Lightbox";
 import { AskSelection } from "@/components/reader/AskSelection";
 import { Filmstrip } from "@/components/reader/Filmstrip";
@@ -50,11 +55,13 @@ import { MoreMenu } from "@/components/ui/menu";
 import { ResizeHandle } from "@/components/ui/resize-handle";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { Hint } from "@/components/ui/tooltip";
-import { VideoPlayer } from "@/components/VideoPlayer";
+import { type PlayerState, VideoPlayer } from "@/components/VideoPlayer";
+import { ConflictError, emptyNote, type Saved } from "@/lib/adapter";
 import { UPLOAD_PLACEHOLDER } from "@/lib/assets";
 import { data } from "@/lib/data";
+import { STRINGS } from "@/lib/i18n";
 import { jobFinished } from "@/lib/job-view";
-import { keepDraft, keptDraft, rememberPlace } from "@/lib/keep";
+import { adoptDraft, keepDraft, keptDraft, rememberPlace } from "@/lib/keep";
 import { checkSummary, noteDigest, reviewView } from "@/lib/review";
 import { tabKeys } from "@/lib/tab-keys";
 import type {
@@ -173,6 +180,7 @@ export function Reader() {
   const [attempt, setAttempt] = useState(0); // bumped to read the note and transcript again
   const [picking, setPicking] = useState(false);
   const [zoomed, setZoomed] = useState(false);
+  const [slideOpen, setSlideOpen] = useState(false); // portrait phones, while editing
   const [regenerating, setRegenerating] = useState(false);
   const editButton = useRef<HTMLButtonElement>(null);
   const agentToggle = useRef<HTMLButtonElement>(null);
@@ -187,8 +195,13 @@ export function Reader() {
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [discarding, setDiscarding] = useState(false);
+  // The version the draft is written on top of; the server refuses to replace anything newer.
+  const onto = useRef<string | null>(null);
+  const [conflict, setConflict] = useState<Saved | null>();
+  const [unkept, setUnkept] = useState(false); // the browser would not store the draft
   const [tab, setTab] = useState<Tab>("note");
   const [player, setPlayer] = useState<VideoTime | null>(null);
+  const playerState = useRef<PlayerState | null>(null);
   const [playback, setPlayback] = useState<VideoTime | null>(null);
   const [selection, setSelection] = useState<ChatContext["selection"]>();
   const [region, setRegion] = useState<ChatContext["region"]>();
@@ -282,17 +295,34 @@ export function Reader() {
         (!item.params?.decks || item.params.decks.includes(deckId)) &&
         (!item.params?.slides || item.params.slides.includes(slideIndex)),
     ) ?? null;
-  const runOnPage = async (kind: "generate" | "review", force = false) => {
+  // The newest try at converting this deck, when it failed: why, and a way to try again.
+  const converting = jobs.find(
+    (item) =>
+      ["pipeline", "render"].includes(item.kind) &&
+      (!item.params?.decks || item.params.decks.includes(deckId)),
+  );
+  const conversionFailed =
+    converting?.state === "failed" ? converting : undefined;
+  const runOnPage = async (kind: "generate" | "review") => {
     try {
       await start({
         kind,
         decks: [deckId],
         slides: [slideIndex],
-        options: force ? { force: true } : {},
       });
     } catch (reason) {
       toast.error("無法開始", { description: errorMessage(reason) });
     }
+  };
+
+  /** The page may have been open for a while: look again before replacing what is there now. */
+  const regenerate = async () => {
+    const now = await data.note(courseId, deckId, slideIndex);
+    if (now.meta.status === "edited") {
+      setNote(now);
+      throw new Error("你在別的地方改過這頁筆記，所以沒有重新產生。");
+    }
+    await runOnPage("generate");
   };
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: another page starts clean
@@ -304,49 +334,59 @@ export function Reader() {
     setRegion(undefined);
     setPicking(false);
     setTranscript(null);
+    setConflict(undefined);
+    setUnkept(false);
   }, [courseId, deckId, slideIndex]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` asks for the note again
   useEffect(() => {
     let active = true;
     setNoteError(null);
-    data.note(courseId, deckId, slideIndex).then(
-      (value) => {
-        if (!active) return;
-        setNote(value);
-        const parts = draftOf(courseId, deckId, slideIndex);
-        const kept = data.editable ? keptDraft(parts) : null;
-        if (!kept || kept.markdown === value.markdown) {
-          keepDraft(parts, null);
-          setDraft(value.markdown);
-          return;
-        }
-        setDraft(kept.markdown);
-        setTab("note");
-        setEditing(true);
-        toast("已還原上次沒儲存的修改", {
-          description:
-            kept.base === value.markdown
-              ? undefined
-              : "這頁筆記在那之後改過，儲存會換成你的版本。",
-        });
-      },
-      (reason) => active && setNoteError(errorMessage(reason)),
-    );
+    const load = async () => {
+      const value = await data.note(courseId, deckId, slideIndex);
+      const parts = draftOf(courseId, deckId, slideIndex);
+      const kept = data.editable
+        ? (keptDraft(parts) ?? (await adoptDraft(parts)))
+        : null;
+      // Someone who is already typing keeps their text.
+      if (!active || editingRef.current) return;
+      setNote(value);
+      setDraft(value.markdown);
+      onto.current = value.version;
+      if (!kept) return;
+      if (kept.markdown === value.markdown) {
+        keepDraft(parts, null);
+        return;
+      }
+      setDraft(kept.markdown);
+      // Still the version it was written on: if the note changed since, saving asks which one to keep.
+      onto.current = kept.version;
+      setTab("note");
+      setEditing(true);
+      toast("已還原上次沒儲存的修改", {
+        description:
+          kept.version === value.version
+            ? undefined
+            : STRINGS["zh-TW"].draftChanged,
+      });
+    };
+    load().catch((reason) => active && setNoteError(errorMessage(reason)));
     return () => {
       active = false;
     };
   }, [courseId, deckId, slideIndex, setDraft, attempt]);
 
-  const base = note?.markdown;
-  useEffect(() => {
-    if (!editing || base === undefined) return;
-    const parts = draftOf(courseId, deckId, slideIndex);
-    const timer = setTimeout(
-      () => keepDraft(parts, draft === base ? null : { markdown: draft, base }),
-      300,
+  /** Backs the draft up on every change, so not even the last keystroke before a reload is lost. */
+  const backUp = (markdown: string, base: string) =>
+    setUnkept(
+      !keepDraft(
+        draftOf(courseId, deckId, slideIndex),
+        markdown === base ? null : { markdown, base, version: onto.current },
+      ),
     );
-    return () => clearTimeout(timer);
-  }, [editing, draft, base, courseId, deckId, slideIndex]);
+  const change = (markdown: string) => {
+    setDraft(markdown);
+    if (editingRef.current && note) backUp(markdown, note.markdown);
+  };
   const dropDraft = () =>
     keepDraft(draftOf(courseId, deckId, slideIndex), null);
 
@@ -441,37 +481,95 @@ export function Reader() {
       }
       // Saving marks the note `edited` (generation never overwrites it again), so only save real changes.
       if (markdown === note?.markdown) return true;
-      const meta = await data.saveNote(courseId, deckId, slideIndex, markdown);
-      setNote((old) => (old ? { ...old, markdown, meta } : old));
+      const { meta, version } = await data.saveNote(
+        courseId,
+        deckId,
+        slideIndex,
+        markdown,
+        onto.current,
+      );
+      showSaved({ markdown, meta, version });
       // Anything typed while the request was on its way is still unsaved.
       if (draftRef.current === markdown) dropDraft();
+      else backUp(draftRef.current, markdown);
       setSavedAt(new Date());
-      setDeck(
-        (old) =>
-          old && {
-            ...old,
-            slides: old.slides.map((item) =>
-              item.index === slideIndex
-                ? {
-                    ...item,
-                    note: {
-                      status: meta.status,
-                      updatedAt: meta.updatedAt ?? "",
-                    },
-                  }
-                : item,
-            ),
-          },
-      );
       return true;
     } catch (reason) {
-      toast.error("儲存失敗", { description: errorMessage(reason) });
+      if (reason instanceof ConflictError) setConflict(reason.current);
+      else toast.error("儲存失敗", { description: errorMessage(reason) });
       return false;
     } finally {
       setSaving(false);
     }
   };
+  /** Takes over what is saved now, here and in the page list. */
+  const showSaved = (saved: Saved | null) => {
+    onto.current = saved?.version ?? null;
+    setNote((old) => ({ ...(old ?? emptyNote()), ...(saved ?? emptyNote()) }));
+    setDeck(
+      (old) =>
+        old && {
+          ...old,
+          slides: old.slides.map((item) =>
+            item.index === slideIndex
+              ? {
+                  ...item,
+                  note: saved && {
+                    status: saved.meta.status,
+                    updatedAt: saved.meta.updatedAt ?? "",
+                  },
+                }
+              : item,
+          ),
+        },
+    );
+  };
+  const resolveConflict = (choice: "mine" | "theirs" | "both") => {
+    if (conflict === undefined) return;
+    const mine = draftRef.current;
+    setConflict(undefined);
+    if (choice === "mine") {
+      onto.current = conflict?.version ?? null;
+      void save();
+      return;
+    }
+    showSaved(conflict);
+    const saved = conflict?.markdown ?? "";
+    if (choice === "both") {
+      const both = bothVersions(mine, saved);
+      setDraft(both);
+      backUp(both, saved);
+      return;
+    }
+    dropDraft();
+    setDraft(saved);
+    closeEditor();
+    const { replaced, undo } = STRINGS["zh-TW"].conflict;
+    toast(replaced, {
+      duration: 10_000,
+      action: {
+        label: undo,
+        onClick: () => {
+          const parts = draftOf(courseId, deckId, slideIndex);
+          keepDraft(parts, {
+            markdown: mine,
+            base: saved,
+            version: conflict?.version ?? null,
+          });
+          // Reading the page again opens the draft in the editor.
+          go(slideIndex);
+          setAttempt((old) => old + 1);
+        },
+      },
+    });
+  };
   const saveRef = useRef(save);
+  const startEditing = (markdown: string) => {
+    setDraft(markdown);
+    onto.current = note?.version ?? null;
+    setSlideOpen(false);
+    setEditing(true);
+  };
   const closeEditor = () => {
     setEditing(false);
     // The button that opened the editor comes back once the header has rendered.
@@ -576,6 +674,16 @@ export function Reader() {
             <div className="mx-auto w-full max-w-xl px-4 py-10">
               <JobCard job={job} onCancel={() => cancel(job.id)} />
             </div>
+          ) : conversionFailed ? (
+            <div className="mx-auto w-full max-w-xl px-4 py-10">
+              <JobCard
+                job={conversionFailed}
+                onCancel={() => cancel(conversionFailed.id)}
+                onRetry={async () => {
+                  await start({ kind: "render", decks: [deckId] });
+                }}
+              />
+            </div>
           ) : (
             <EmptyState
               icon={FileText}
@@ -636,11 +744,15 @@ export function Reader() {
       title={videoTitle(player.video)}
       captions={captions}
       docked={pinned}
+      compact={editing}
+      memory={playerState}
       inset={!agentOpen || mobile ? 0 : desktop ? agentShown : 400}
       onClose={() => setPlayer(null)}
       onProgress={editing ? setPlayback : undefined}
     />
   );
+  // A portrait phone has no room for the slide, the toolbar and the text at once: editing puts the slide away.
+  const slideAway = pinned && (!!videoPlayer || (editing && !slideOpen));
   const slidesPane = (
     <section
       aria-label="投影片"
@@ -654,7 +766,7 @@ export function Reader() {
           className={cn(
             "min-w-0 flex-1 truncate text-[0.8125rem]",
             // The note header right below says the same; the buttons need the room.
-            pinned && "invisible",
+            pinned && (editing ? "max-[374px]:invisible" : "invisible"),
           )}
         >
           <span className="nums mr-1.5 text-muted-foreground">
@@ -662,13 +774,18 @@ export function Reader() {
           </span>
           <span className="font-medium">{current.title}</span>
         </p>
-        {data.editable && !editing && (
-          <span className="shrink-0 text-[0.75rem] text-muted-foreground max-xl:hidden pointer-coarse:hidden">
-            拖曳框選投影片可以問助教
-          </span>
-        )}
         <div className="flex shrink-0 items-center gap-0.5">
-          {data.editable && (
+          {pinned && editing && !videoPlayer && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-expanded={slideOpen}
+              onClick={() => setSlideOpen(!slideOpen)}
+            >
+              {slideOpen ? "收起投影片" : "看投影片"}
+            </Button>
+          )}
+          {data.editable && !(pinned && editing) && (
             <Button
               variant="ghost"
               size="sm"
@@ -719,16 +836,20 @@ export function Reader() {
       {/* On a portrait phone the recording takes the slide's place: it shows the same slide, and both do not fit. */}
       {pinned && videoPlayer}
       <div
-        hidden={pinned && !!videoPlayer}
+        hidden={slideAway}
         className={cn(
-          pinned && videoPlayer ? "hidden" : "flex",
+          slideAway ? "hidden" : "flex",
           pinned
             ? "px-3 py-2"
             : mobile
               ? "min-h-0 flex-1 p-3"
               : "min-h-0 flex-1 p-4 sm:p-6",
         )}
-        style={pinned ? { aspectRatio: aspect, maxHeight: "45dvh" } : undefined}
+        style={
+          pinned
+            ? { aspectRatio: aspect, maxHeight: editing ? "25dvh" : "45dvh" }
+            : undefined
+        }
       >
         <SlideStage
           key={`${deckId}-${slideIndex}`}
@@ -820,8 +941,19 @@ export function Reader() {
         !mobile && panes.slides ? "shrink-0" : "flex-1",
       )}
     >
-      <header className="shrink-0 border-b border-hairline px-5 pt-4">
-        <div className="flex items-start gap-3">
+      <header
+        className={cn(
+          "shrink-0 border-b border-hairline px-5",
+          !(pinned && editing) && "pt-4",
+        )}
+      >
+        <div
+          className={cn(
+            "flex items-start gap-3",
+            // The bar right above names the page while editing on a phone; the text needs the room.
+            pinned && editing && "sr-only",
+          )}
+        >
           <div className="min-w-0 flex-1">
             <p className="nums text-[0.75rem] text-muted-foreground">
               第 {slideIndex} 頁
@@ -844,8 +976,7 @@ export function Reader() {
               size="sm"
               className="mt-0.5"
               onClick={() => {
-                setDraft(note.markdown);
-                setEditing(true);
+                startEditing(note.markdown);
                 setTab("note");
               }}
             >
@@ -862,7 +993,7 @@ export function Reader() {
                 actions={[
                   {
                     label: "重新產生這頁筆記",
-                    icon: <Sparkles />,
+                    icon: <RotateCw />,
                     disabled: job !== null,
                     onSelect: () => setRegenerating(true),
                   },
@@ -906,7 +1037,12 @@ export function Reader() {
           </div>
         )}
         {editing ? (
-          <div className="mt-3 flex h-10 items-center gap-2">
+          <div
+            className={cn(
+              "flex h-10 items-center gap-2",
+              pinned ? "my-0.5" : "mt-3",
+            )}
+          >
             <p
               className="flex min-w-0 flex-1 items-center gap-1.5 text-[0.78125rem] text-muted-foreground"
               aria-live="polite"
@@ -921,13 +1057,13 @@ export function Reader() {
                       : "圖片上傳中…"}
                 </>
               ) : dirty ? (
-                <>
-                  <span
-                    aria-hidden
-                    className="size-1.5 rounded-full bg-warning"
-                  />{" "}
-                  有尚未儲存的修改
-                </>
+                unkept ? (
+                  <span className="text-destructive">
+                    {STRINGS["zh-TW"].notBackedUp}
+                  </span>
+                ) : (
+                  "有尚未儲存的修改"
+                )
               ) : savedAt ? (
                 <>
                   <Check className="size-3.5 text-success" aria-hidden /> 已儲存{" "}
@@ -995,7 +1131,7 @@ export function Reader() {
         <Suspense fallback={<LoadingState label="開啟編輯器" />}>
           <NoteEditor
             value={draft}
-            onChange={setDraft}
+            onChange={change}
             onSave={() => void saveRef.current()}
             source={source}
             playback={playback}
@@ -1080,13 +1216,12 @@ export function Reader() {
                     data.editable && (
                       <>
                         <Button onClick={() => void runOnPage("generate")}>
-                          <Sparkles /> 產生這頁筆記
+                          產生這頁筆記
                         </Button>
                         <Button
                           variant="outline"
                           onClick={() => {
-                            setDraft("");
-                            setEditing(true);
+                            startEditing(note.markdown);
                           }}
                         >
                           <Pencil /> 自己寫
@@ -1148,7 +1283,10 @@ export function Reader() {
       onClearSelection={() => setSelection(undefined)}
       onClearRegion={() => setRegion(undefined)}
       onClose={closeAgent}
-      onTime={setPlayer}
+      onTime={(target) => {
+        setPlayer(target);
+        if (mobile) setMobilePane("read"); // where the player is
+      }}
       canPlay={canPlay}
     />
   );
@@ -1168,7 +1306,7 @@ export function Reader() {
           ["slides", "投影片", <PanelLeft key="s" />],
           ["notes", "筆記", <FileText key="n" />],
           ...(data.editable
-            ? [["agent", "AI 助教", <Sparkles key="a" />]]
+            ? [["agent", "AI 助教", <MessageCircle key="a" />]]
             : []),
         ] as [keyof Panes, string, React.ReactNode][]
       ).map(([key, label, icon]) => (
@@ -1226,17 +1364,18 @@ export function Reader() {
       )}
       <div className="flex min-h-0 flex-1">
         {mobile ? (
-          mobilePane === "read" && (
-            <div
-              className={cn(
-                "flex min-h-0 min-w-0 flex-1",
-                pinned ? "flex-col" : "[&>section]:basis-1/2",
-              )}
-            >
-              {slidesPane}
-              {notesPane}
-            </div>
-          )
+          // Only hidden while the assistant shows: the player keeps its place and an open editor its text.
+          <div
+            hidden={mobilePane !== "read"}
+            className={cn(
+              "min-h-0 min-w-0 flex-1",
+              mobilePane === "read" ? "flex" : "hidden",
+              pinned ? "flex-col" : "[&>section]:basis-1/2",
+            )}
+          >
+            {slidesPane}
+            {notesPane}
+          </div>
         ) : (
           <>
             {panes.slides && slidesPane}
@@ -1306,7 +1445,16 @@ export function Reader() {
         title="重新產生這頁筆記？"
         description="AI 會再寫一份，現在這份會被換掉。"
         confirm="重新產生"
-        onConfirm={() => runOnPage("generate", true)}
+        onConfirm={regenerate}
+      />
+      <ConflictDialog
+        mine={draft}
+        theirs={conflict}
+        busy={saving}
+        onMine={() => resolveConflict("mine")}
+        onTheirs={() => resolveConflict("theirs")}
+        onBoth={() => resolveConflict("both")}
+        onClose={() => setConflict(undefined)}
       />
       <Dialog open={discarding} onOpenChange={setDiscarding}>
         <DialogContent showClose={false}>
@@ -1365,6 +1513,7 @@ export function Reader() {
               disabled={saving}
               onClick={async () => {
                 if (await save()) blocker.proceed?.();
+                else blocker.reset?.();
               }}
             >
               儲存並離開

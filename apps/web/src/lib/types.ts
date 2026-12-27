@@ -18,6 +18,8 @@ export type Deck = {
   width?: number;
   height?: number;
   rendered?: boolean;
+  /** The pictures were made from an older file. */
+  stale?: boolean;
   /** Pages with a note (local mode only). */
   noteCount?: number;
 };
@@ -54,6 +56,8 @@ export type Note = {
   markdown: string;
   meta: { status: NoteStatus; updatedAt?: string };
   review: unknown;
+  /** Names this exact text; null while there is no note. Saving sends it back so nothing newer is overwritten. */
+  version: string | null;
 };
 export type Transcript = { start: number; end: number; text: string };
 export type AlignmentSegment = {
@@ -98,6 +102,32 @@ export type JobRequest = {
 export type UploadResult = {
   saved: string[];
   rejected?: { name: string; reason: string }[];
+  /** Files the course already had, byte for byte. */
+  unchanged?: string[];
+  /** The files are in, but reading them failed; `scan` tries that again. */
+  scanFailed?: boolean;
+};
+/** What an exported site would contain (GET export). */
+export type ExportContents = {
+  decks: number;
+  slides: number;
+  notes: number;
+  editedNotes: number;
+  speakerNotes: number;
+  transcripts: number;
+  unconverted: string[];
+  exams: {
+    id: string;
+    title: string;
+    sections: number;
+    questions: number;
+    withheld: boolean;
+  }[];
+  videos: { id: string; title: string }[];
+};
+export type ExportInfo = {
+  contents: ExportContents;
+  latest: { job: string; createdAt: string; base: string; size: number } | null;
 };
 /** Something deleted from the UI that can still be put back. */
 export type TrashEntry = {
@@ -105,8 +135,12 @@ export type TrashEntry = {
   kind: "course" | "deck" | "video" | "exam" | "upload";
   title: string;
   course: string | null;
+  courseTitle?: string | null;
   deletedAt: string;
+  damaged?: false;
 };
+/** An entry whose record cannot be read: it is still on disk, but there is no telling what it was. */
+export type DamagedTrash = { token: string; damaged: true };
 export type Account = {
   id: string;
   provider: "claude" | "codex";

@@ -18,7 +18,10 @@ const deck = {deck:course.decks[0],slides,notes:{'1':{markdown},'2':{markdown:'�
 const account={id:'claude',provider:'claude',label:'測試帳號',loggedIn:true,models:[{id:'sonnet',label:'Sonnet'}],efforts:['medium']};
 const NOTES = 'section[aria-label="筆記"]';
 const json = (route,body)=>route.fulfill({contentType:'application/json',body:JSON.stringify(body)});
-async function fixture(page) {
+const exportInfo={contents:{decks:1,slides:2,notes:2,editedNotes:1,speakerNotes:1,transcripts:1,unconverted:['還沒轉換的簡報'],exams:[{id:'midterm',title:'期中考',sections:2,questions:3,withheld:false},{id:'final',title:'期末考',sections:0,questions:0,withheld:true}],videos:[]},latest:null};
+// `store` is what the server has for page 1; tabs of one scenario share it.
+const noteStore=()=>({note:{markdown,meta,review:null,version:'v1'},count:1,saves:0,delay:1000,export:exportInfo});
+async function fixture(page,store=noteStore()) {
  const requests=[];
  await page.route('**/fixture.svg',r=>r.fulfill({contentType:'image/svg+xml',body:image}));
  await page.addInitScript(()=>{
@@ -30,7 +33,6 @@ async function fixture(page) {
    emit(name,body){for(const fn of this.listeners[name]??[])fn({data:JSON.stringify(body)});}
   };
  });
- let saved={markdown,meta,review:null};
  const review={findings:[{reviewer:'correctness',severity:'high',quote:'資料契約驗證',problem:'時間點對不上老師講的內容',fix:'改成 [00:14](video:video-b?t=14)'},{reviewer:'style',severity:'low',quote:'',problem:'可以加一張圖',fix:''}],unresolved:[{reviewer:'correctness',severity:'high',quote:'資料契約驗證',problem:'時間點對不上老師講的內容',fix:'改成 [00:14](video:video-b?t=14)'}],revised:true,reviewedAt:meta.updatedAt};
  const job={id:'job-1',course:'fixture',kind:'pipeline',state:'running',progress:0,message:'等待進度',steps:[]};
  let jobReads=0;const started=[];
@@ -43,11 +45,17 @@ async function fixture(page) {
   if(path.endsWith('/decks/deck'))return json(route,{deck:deck.deck,slides});
   if(path.includes('/notes/')) {
    if(request.method()==='PUT'){
-    await new Promise(resolve=>setTimeout(resolve,1000));
-    saved={markdown:JSON.parse(request.postData()).markdown,meta:{...meta,status:'edited'},review:null};
-    return json(route,{meta:saved.meta});
+    await new Promise(resolve=>setTimeout(resolve,store.delay));
+    const body=JSON.parse(request.postData());
+    if(!('version' in body)||(body.version!==store.note.version&&body.markdown!==store.note.markdown)){
+     const {review:_,...current}=store.note;
+     return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({detail:'這份內容在別的地方改過了',current})});
+    }
+    store.saves++;
+    store.note={markdown:body.markdown,meta:{...meta,status:'edited'},review:null,version:`v${++store.count}`};
+    return json(route,{meta:store.note.meta,version:store.note.version}).catch(()=>{});
    }
-   return json(route,path.endsWith('/1')?{...saved,review}:{markdown:'第二頁原始筆記',meta,review:null});
+   return json(route,path.endsWith('/1')?{...store.note,review}:{markdown:'第二頁原始筆記',meta,review:null,version:'p2'});
   }
   if(path.endsWith('/transcript'))return json(route,{segments:[{start:14,end:18,text:'合成逐字稿'}],partial:false});
   if(path.endsWith('/accounts'))return json(route,[account]);
@@ -61,9 +69,10 @@ async function fixture(page) {
   if(path==='/api/jobs'){jobReads++;return json(route,started.length?[job]:[]);}
   if(path==='/api/jobs/job-1/cancel'){Object.assign(job,{state:'cancelled',message:'已取消'});return json(route,job);}
   if(path==='/api/trash')return json(route,[]);
+  if(path.endsWith('/fixture/export'))return json(route,store.export);
   throw new Error(`Unhandled fixture: ${path}`);
  });
- return {requests,job,started,jobReads:()=>jobReads};
+ return {requests,job,started,store,jobReads:()=>jobReads};
 }
 async function exportedStatic(browser) {
  const page=await browser.newPage({viewport:{width:1440,height:1000}});
@@ -674,10 +683,352 @@ async function readerAndCourse(browser) {
   assert.deepEqual(errors,[]);
   console.log('PASS reader and course page: contracts, draft protection, review cards, image paste, real images/video source, region/chat SSE, upload/scan, stable job SSE/reconnect, mobile overflow, URL sanitization');
 }
+const openPage=async(browser,options={})=>{
+ const context=await browser.newContext({viewport:{width:1440,height:1000},...options});
+ const errors=[];
+ const page=async()=>{
+  const opened=await context.newPage();
+  opened.on('pageerror',e=>errors.push(e.message));
+  opened.on('dialog',dialog=>dialog.accept());
+  return opened;
+ };
+ return {context,errors,page};
+};
+const reader='/c/fixture/d/deck/1';
+const edit=async(page,text)=>{
+ await page.getByRole('button',{name:'編輯',exact:true}).click();
+ await page.locator('.cm-content').fill(text);
+};
+// Two tabs on one note: neither may replace the other's text without the user choosing.
+async function twoTabs(browser, base) {
+ const {context,errors,page}=await openPage(browser);
+ try {
+  const store={...noteStore(),delay:0};
+  const one=await page(), two=await page();
+  await fixture(one,store);await fixture(two,store);
+  await one.goto(base+reader);
+  await edit(one,'共同的一行\n甲分頁寫的');
+  await two.goto(base+reader);
+  await two.locator(NOTES+' .timestamp').first().waitFor();
+  await two.waitForTimeout(400);
+  assert.equal(await two.locator('.cm-content').count(),0); // the other tab's draft is its own business
+  await edit(two,'共同的一行\n乙分頁寫的');
+  await two.getByRole('button',{name:'儲存',exact:true}).click();
+  await two.getByText(/已儲存/).waitFor();
+  const conflict=one.getByRole('dialog',{name:'這份內容在別的地方改過了'});
+  const save=()=>one.getByRole('button',{name:'儲存',exact:true}).click();
+  await save();await conflict.waitFor();
+  assert.equal(store.note.markdown,'共同的一行\n乙分頁寫的');
+  assert((await conflict.getByRole('region',{name:'你正在編輯的'}).innerText()).includes('甲分頁寫的'));
+  assert((await conflict.getByRole('region',{name:'已經儲存的'}).innerText()).includes('乙分頁寫的'));
+  // Closing the question decides nothing, and a reload does not decide it either.
+  await one.keyboard.press('Escape');await conflict.waitFor({state:'hidden'});
+  await one.reload();
+  await one.getByText('儲存時可以選要留哪一份').waitFor();
+  assert((await one.locator('.cm-content').innerText()).includes('甲分頁寫的'));
+  await save();
+  await conflict.getByRole('button',{name:'兩份都放進編輯器'}).click();
+  await one.waitForFunction(()=>/甲分頁寫的[^]*乙分頁寫的/.test(document.querySelector('.cm-content')?.innerText));
+  await save();await one.getByText(/已儲存/).waitFor();
+  assert(/甲分頁寫的[^]*乙分頁寫的/.test(store.note.markdown));
+  // The saved one wins, and then the user changes their mind.
+  await two.locator('.cm-content').fill('乙的第二版');
+  await two.getByRole('button',{name:'儲存',exact:true}).click();
+  const other=two.getByRole('dialog',{name:'這份內容在別的地方改過了'});
+  await other.getByRole('button',{name:'用已儲存的'}).click();
+  await two.locator(NOTES+' .prose-note').getByText('甲分頁寫的').waitFor();
+  assert(!store.note.markdown.includes('乙的第二版'));
+  await two.getByRole('button',{name:'換回我的'}).click();
+  await two.waitForFunction(()=>document.querySelector('.cm-content')?.innerText==='乙的第二版');
+  await two.getByRole('button',{name:'儲存',exact:true}).click();
+  await two.getByText(/已儲存/).waitFor();
+  assert.equal(store.note.markdown,'乙的第二版');
+  // Mine wins.
+  await one.locator('.cm-content').fill('甲的最後一版');
+  await save();
+  await conflict.getByRole('button',{name:'用我的'}).click();
+  await one.getByText(/已儲存/).waitFor();
+  assert.equal(store.note.markdown,'甲的最後一版');
+  // A tab that is gone leaves its draft to whoever opens the page next.
+  await edit(two,'').catch(()=>{});
+  await two.locator('.cm-content').fill('分頁關掉前打的');
+  await two.close();
+  const three=await page();await fixture(three,store);
+  await three.goto(base+reader);
+  await three.getByText('已還原上次沒儲存的修改').waitFor();
+  assert.equal(await three.locator('.cm-content').innerText(),'分頁關掉前打的');
+  assert.deepEqual(errors,[]);
+  console.log('PASS two tabs: separate drafts, a refused save shows both versions, each choice keeps what it says');
+ } finally {await context.close();}
+}
+// The last keystrokes, a slow save, a full browser storage and a question whose answer never came.
+async function lastKeystrokes(browser, base) {
+ const {context,errors,page:newPage}=await openPage(browser);
+ try {
+  const page=await newPage();
+  const state=await fixture(page);
+  const editor=page.locator('.cm-content');
+  await page.goto(base+reader);
+  await edit(page,'第一段');
+  await editor.press('End');await page.keyboard.type('，剛打完就重新載入');
+  await page.reload();
+  await page.getByText('已還原上次沒儲存的修改').waitFor();
+  assert.equal(await editor.innerText(),'第一段，剛打完就重新載入');
+  // Typed while the save was still on its way.
+  state.store.delay=600;
+  await editor.press('Control+s');
+  await page.getByText('儲存中…').waitFor();
+  await editor.press('End');await page.keyboard.type('，儲存中又打的');
+  await page.getByText('有尚未儲存的修改').waitFor();
+  assert.equal(state.store.note.markdown,'第一段，剛打完就重新載入');
+  await page.reload();
+  await page.getByText('已還原上次沒儲存的修改').waitFor();
+  assert.equal(await editor.innerText(),'第一段，剛打完就重新載入，儲存中又打的');
+  await editor.press('Control+s');await page.getByText(/已儲存/).waitFor(); // no false conflict
+  assert.equal(state.store.note.markdown,'第一段，剛打完就重新載入，儲存中又打的');
+  // The browser refuses to store the draft: say so while there is still time to save.
+  await page.evaluate(()=>{const set=Storage.prototype.setItem;Storage.prototype.setItem=function(key,value){if(key.startsWith('marginalia:draft:'))throw new DOMException('full','QuotaExceededError');return set.call(this,key,value);};});
+  await editor.press('End');await page.keyboard.type('！');
+  await page.getByText(/瀏覽器無法備份草稿/).waitFor();
+  await editor.press('Control+s');await page.getByText(/已儲存/).waitFor();
+  await page.getByRole('button',{name:'完成',exact:true}).click();
+  // Regenerating from a page that is out of date does not replace what was written since.
+  state.store.note={...state.store.note,meta,version:'stale'};
+  await page.reload();
+  await page.getByRole('button',{name:'這頁筆記的更多動作'}).click();
+  await page.getByRole('menuitem',{name:'重新產生這頁筆記'}).click();
+  state.store.note={markdown:'別的分頁寫的',meta:{...meta,status:'edited'},review:null,version:'elsewhere'};
+  await page.getByRole('dialog').getByRole('button',{name:'重新產生'}).click();
+  await page.getByText(/所以沒有重新產生/).waitFor();
+  assert.equal(state.started.length,0);
+  await page.getByRole('dialog').getByRole('button',{name:'取消'}).click();
+  await page.getByText('別的分頁寫的').waitFor();
+  // The assistant could not be reached: the question outlives a reload and is asked again with its page.
+  let down=true;const asked=[];
+  await page.route('**/api/agents/chat',route=>{asked.push(JSON.parse(route.request().postData()));return down?route.abort():route.fallback();});
+  await page.getByRole('button',{name:'AI 助教',exact:true}).click();
+  await page.getByLabel('輸入問題').fill('斷線時問的問題');
+  await page.getByRole('button',{name:'送出',exact:true}).click();
+  await page.locator('aside[aria-label="AI 助教"]').getByText(/連不上 Marginalia/).waitFor();
+  await page.goto(base+'/c/fixture/d/deck/2');
+  await page.getByText('斷線時問的問題').waitFor();
+  down=false;
+  await page.locator('aside[aria-label="AI 助教"]').getByRole('button',{name:'再問一次'}).click();
+  await page.getByText('合成串流回覆').waitFor();
+  assert.equal(asked.at(-1).message,'斷線時問的問題');assert.equal(asked.at(-1).context.slide,1);
+  assert.deepEqual(errors,[]);
+  console.log('PASS last keystrokes, a slow save, a full storage, a stale regenerate and an unanswered question');
+ } finally {await context.close();}
+}
+// Looking at the setup of an exam saves nothing; what is hidden from the list stays in the scope until taken out.
+async function examScope(browser, base) {
+ const {context,errors,page:newPage}=await openPage(browser);
+ try {
+  const page=await newPage();await fixture(page);
+  const puts=[];let exam={id:'midterm',title:'期中考',scope:{decks:['deck','deck-hidden','deck-gone'],videos:['gone-video']},options:{minutes:30}};
+  await page.route('**/api/courses/fixture',route=>json(route,{...course,info:{...info,hiddenDecks:['deck-hidden']},decks:[...course.decks,{id:'deck-hidden',title:'收起來的簡報',slideCount:3},{id:'deck-new',title:'還沒轉換的簡報'}]}));
+  await page.route('**/exams/midterm',route=>{
+   if(route.request().method()==='PUT'){const body=JSON.parse(route.request().postData());puts.push(body);exam={...exam,...body};return json(route,exam).catch(()=>{});}
+   return json(route,{exam,uploads:[],handout:[],quiz:null});
+  });
+  await page.route('**/exams/midterm/handout',route=>json(route,[]));
+  await page.goto(base+'/c/fixture/exam/midterm/setup');
+  await page.getByText('收起來的簡報').waitFor();
+  await page.getByText('已刪除的投影片（deck-gone）').waitFor();
+  await page.getByText('尚未轉換').waitFor();
+  await page.waitForTimeout(1200);
+  await page.getByRole('link',{name:'講義',exact:true}).click();
+  await page.getByRole('link',{name:'準備',exact:true}).click();
+  assert.deepEqual(puts,[]);
+  await page.getByLabel(/還沒轉換的簡報/).check();
+  await page.reload(); // at once: the change is sent while the page goes away
+  await page.getByLabel(/還沒轉換的簡報/).waitFor();
+  assert(await page.getByLabel(/還沒轉換的簡報/).isChecked());
+  assert.deepEqual([...puts.at(-1).scope.decks].sort(),['deck','deck-gone','deck-hidden','deck-new']);
+  assert.deepEqual(puts.at(-1).scope.videos,['gone-video']);
+  assert.equal('options' in puts.at(-1),false);
+  await page.getByRole('button',{name:'移除 收起來的簡報'}).click();
+  await page.getByText('設定已儲存').waitFor();
+  await page.waitForTimeout(900);
+  assert(!puts.at(-1).scope.decks.includes('deck-hidden'));
+  assert.deepEqual(errors,[]);
+  console.log('PASS exam setup: opening it saves nothing, unlisted slides are kept and can be removed, a quick reload loses nothing');
+ } finally {await context.close();}
+}
+// Import, export and generating: every failure says which step to repeat, and exporting says what becomes public.
+async function courseSteps(browser, base) {
+ const {context,errors,page:newPage}=await openPage(browser);
+ try {
+  const page=await newPage();const state=await fixture(page);
+  let uploads=0,scans=0,down=false,result={saved:['materials/a.pdf'],rejected:[],unchanged:[]};
+  await page.route('**/upload',route=>{uploads++;down=!result.scanFailed;return json(route,result);});
+  await page.route('**/scan',route=>{scans++;return json(route,{decks:[],videos:[]});});
+  await page.route('**/api/courses/fixture',route=>down?route.abort():json(route,{...course,decks:[{...course.decks[0],rendered:true}]}));
+  await page.goto(base+'/c/fixture');
+  const pick=()=>page.locator('input[type=file]').setInputFiles({name:'a.pdf',mimeType:'application/pdf',buffer:Buffer.from('%PDF a')});
+  await pick();
+  await page.getByText(/檔案已經匯入，但畫面沒有更新/).waitFor();
+  down=false;
+  await page.getByRole('alert').getByRole('button',{name:'再試一次'}).click();
+  await page.getByText(/檔案已經匯入，但畫面沒有更新/).waitFor({state:'detached'});
+  assert.equal(uploads,1);
+  result={saved:['materials/a.pdf'],rejected:[],unchanged:[],scanFailed:true};
+  await pick();
+  await page.getByText(/檔案已經存好，但整理時出了問題/).waitFor();
+  await page.getByRole('alert').getByRole('button',{name:'再試一次'}).click();
+  await page.getByText(/檔案已經存好，但整理時出了問題/).waitFor({state:'detached'});
+  assert.equal(uploads,2);assert.equal(scans,1);
+  // Export: what becomes public is listed and can be left out.
+  await page.getByRole('button',{name:'課程的更多動作'}).click();
+  await page.getByRole('menuitem',{name:'匯出網站'}).click();
+  const dialog=page.getByRole('dialog',{name:'匯出網站'});
+  await dialog.getByText('還沒轉換的簡報').waitFor();
+  await dialog.getByText(/「期末考」有些講義或題目用到沒公開的投影片/).waitFor();
+  await dialog.getByLabel(/逐字稿/).uncheck();
+  await dialog.getByLabel(/考前複習「期中考」/).uncheck();
+  await dialog.getByRole('button',{name:'開始匯出'}).click();
+  await dialog.waitFor({state:'hidden'});
+  assert.deepEqual(state.started.at(-1).options,{base:'/',exclude:{transcripts:true,speakerNotes:false,edited:false,exams:['midterm']}});
+  // A finished export can still be downloaded after a reload, until the course no longer matches it.
+  Object.assign(state.job,{kind:'export',state:'done',progress:1});
+  state.store.export={...exportInfo,latest:{job:'job-9',createdAt:meta.updatedAt,base:'/',size:10}};
+  await page.route('**/export/job-9',route=>route.fulfill({contentType:'application/zip',headers:{'Content-Disposition':'attachment; filename=site.zip'},body:'PK'}));
+  await page.reload();
+  const openExport=async()=>{await page.getByRole('button',{name:'課程的更多動作'}).click();await page.getByRole('menuitem',{name:'匯出網站'}).click();await dialog.getByText(/上次匯出/).waitFor();};
+  await openExport();
+  const [download]=await Promise.all([page.waitForEvent('download'),dialog.getByRole('button',{name:'下載網站（ZIP）'}).click()]);
+  assert(download.url().endsWith('/export/job-9'));
+  state.store.export=exportInfo;
+  await dialog.getByRole('button',{name:'下載網站（ZIP）'}).click();
+  await page.getByText('這份網站已經過期').waitFor();
+  await page.keyboard.press('Escape');
+  // An account that could not be checked is neither ready nor logged out.
+  let accountsDown=true;const before=state.started.length;
+  await page.route('**/api/agents/accounts',route=>accountsDown?route.abort():json(route,[account]));
+  await page.getByRole('button',{name:'產生筆記'}).click();
+  const generate=page.getByRole('dialog',{name:'產生筆記'});
+  await generate.getByText(/還無法確認 Claude 帳號/).waitFor();
+  assert(await generate.getByRole('button',{name:'開始產生'}).isDisabled());
+  accountsDown=false;
+  await generate.getByRole('button',{name:'重新檢查'}).click();
+  await generate.getByRole('button',{name:'開始產生'}).dblclick();
+  await generate.waitFor({state:'hidden'});
+  assert.equal(state.started.length,before+1);
+  assert.deepEqual(errors,[]);
+  console.log('PASS import retries only the failed step; export lists and leaves out content, downloads and expires; account checks');
+ } finally {await context.close();}
+}
+// A handout section saved elsewhere, a deck that could not be converted, and a phone turned on its side.
+async function handoutAndConversion(browser, base) {
+ const {context,errors,page:newPage}=await openPage(browser);
+ try {
+  const page=await newPage();const state=await fixture(page);
+  let section={section:1,title:'行程',status:'generated',markdown:'原本的講義',version:'s1'};
+  await page.route('**/exams/midterm',route=>json(route,{exam:{id:'midterm',title:'期中考',scope:{decks:['deck'],videos:[]}},uploads:[],handout:[section],quiz:null}));
+  await page.route('**/exams/midterm/handout',route=>json(route,[section]));
+  await page.route('**/exams/midterm/handout/1',route=>{
+   const body=JSON.parse(route.request().postData());
+   if(body.version!==section.version)return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({detail:'這份內容在別的地方改過了',current:{markdown:section.markdown,meta:section,version:section.version}})});
+   section={...section,status:'edited',markdown:body.markdown,version:`s${Number(section.version.slice(1))+1}`};
+   const {markdown:_,version,...sectionMeta}=section;return json(route,{meta:sectionMeta,version});
+  });
+  await page.goto(base+'/c/fixture/exam/midterm/handout');
+  await edit(page,'我改的講義');
+  section={...section,markdown:'別人先存的講義',version:'s5'};
+  const save=()=>page.getByRole('button',{name:'完成',exact:true}).click();
+  const dialog=page.getByRole('dialog',{name:'這份內容在別的地方改過了'});
+  await save();await dialog.getByText('別人先存的講義').waitFor();
+  await page.keyboard.press('Escape');
+  await page.reload();
+  await page.waitForFunction(()=>document.querySelector('.cm-content')?.innerText==='我改的講義');
+  await save();await dialog.getByRole('button',{name:'用已儲存的'}).click();
+  await page.locator('.prose-note').getByText('別人先存的講義').waitFor();
+  await page.getByRole('button',{name:'換回我的'}).click();
+  await page.waitForFunction(()=>document.querySelector('.cm-content')?.innerText==='我改的講義');
+  section={...section,markdown:'又被改了一次',version:'s9'};
+  await save();await dialog.getByRole('button',{name:'用我的'}).click();
+  await page.waitForFunction(()=>!document.querySelector('[role=dialog]'));
+  await save();await page.locator('.prose-note').getByText('我改的講義').waitFor();
+  assert.equal(section.markdown,'我改的講義');
+  // Converting failed before this page was opened: the reason is here, not only on the course page.
+  await page.route('**/api/courses/fixture/decks/deck',route=>json(route,{deck:course.decks[0],slides:[]}));
+  await page.route('**/api/jobs?*',route=>json(route,state.started.length?[state.job]:[{...state.job,kind:'render',state:'failed',error:'這份 PDF 打不開，檔案可能壞了',params:{decks:['deck']}}]));
+  await page.goto(base+reader);
+  await page.getByText('這份 PDF 打不開，檔案可能壞了').waitFor();
+  await page.getByRole('button',{name:'再試一次'}).click();
+  await page.getByText('等待進度').waitFor();
+  assert.deepEqual(errors,[]);
+ } finally {await context.close();}
+ const phone=await openPage(browser,{viewport:{width:375,height:667},hasTouch:true,isMobile:true});
+ try {
+  const page=await phone.page();await fixture(page);
+  // Chromium here has no codec for real recordings; a generated WAV plays the same way.
+  const seconds=60,rate=8000,wav=Buffer.alloc(44+seconds*rate,128);
+  wav.write('RIFF',0);wav.writeUInt32LE(36+seconds*rate,4);wav.write('WAVEfmt ',8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(rate,24);wav.writeUInt32LE(rate,28);wav.writeUInt16LE(1,32);wav.writeUInt16LE(8,34);wav.write('data',36);wav.writeUInt32LE(seconds*rate,40);
+  await page.route('**/files/fixture/materials/test.mp4',route=>{
+   const from=Number(/bytes=(\d+)/.exec(route.request().headers().range??'')?.[1]??0);
+   return route.fulfill({status:206,contentType:'audio/wav',headers:{'Accept-Ranges':'bytes','Content-Range':`bytes ${from}-${wav.length-1}/${wav.length}`},body:wav.subarray(from)});
+  });
+  await page.goto(base+reader);
+  await page.locator(NOTES+' button.timestamp').first().click();
+  const at=()=>page.locator('video').evaluate(v=>[v.readyState,v.paused,v.currentTime]);
+  await page.waitForFunction(()=>document.querySelector('video')?.currentTime>=12);
+  await page.locator('video').evaluate(v=>{v.pause();v.currentTime=40;});
+  await page.waitForFunction(()=>!document.querySelector('video').seeking);await page.waitForTimeout(200);
+  await page.setViewportSize({width:667,height:375});
+  await page.waitForFunction(()=>document.querySelector('video')?.currentTime>=39);
+  assert.equal((await at())[1],true);
+  assert.deepEqual(phone.errors,[]);
+ } finally {await phone.context.close();}
+ console.log('PASS handout conflicts, a failed conversion explained in the reader, playback kept when a phone is turned');
+}
+// Portrait phones: room to write, and a recording that shows up and keeps its place.
+async function phones(browser, base) {
+ for(const [width,height] of [[320,568],[375,667]]) {
+  const {context,errors,page:newPage}=await openPage(browser,{viewport:{width,height},hasTouch:true,isMobile:true});
+  try {
+   const page=await newPage();await fixture(page);
+   await page.route('**/api/courses/fixture/decks/deck',route=>json(route,{deck:{...course.decks[0],width:1024,height:768},slides}));
+   await page.route('**/api/agents/chat',route=>route.fulfill({contentType:'text/event-stream',body:'data: {"type":"start","chatId":"c"}\n\ndata: {"type":"text","delta":"老師在 [00:14](video:video-b?t=14) 講的"}\n\ndata: {"type":"done","chatId":"c"}\n\n'}));
+   await page.goto(base+reader);
+   await page.getByRole('button',{name:'編輯',exact:true}).click();
+   const editor=page.locator('.cm-editor');await editor.waitFor();
+   const room=async()=>(await editor.boundingBox()).height;
+   assert(await room()>=height*.4,`${width}x${height}: ${await room()}`);
+   assert((await page.getByRole('toolbar').boundingBox()).height<60);
+   await page.getByRole('button',{name:'看投影片'}).click();
+   await page.locator('section[aria-label="投影片"] img').first().waitFor();
+   assert(await room()>=height*.18,`with the slide, ${width}x${height}: ${await room()}`);
+   if(process.env.WEB_SCREENSHOTS)await page.screenshot({path:`${process.env.WEB_SCREENSHOTS}/edit-${width}.png`});
+   await page.getByRole('button',{name:'完成',exact:true}).click();
+   await page.getByRole('tab',{name:'AI 助教',exact:true}).click();
+   await page.getByLabel('輸入問題').fill('在哪裡講的');
+   await page.getByRole('button',{name:'送出',exact:true}).click();
+   await page.locator('.prose-chat button.timestamp').click();
+   const video=page.locator('video');await video.waitFor(); // visible, not only in the page
+   await video.evaluate(element=>{element.same=true;});
+   await page.getByRole('tab',{name:'AI 助教',exact:true}).click();
+   await video.waitFor({state:'hidden'});
+   await page.getByRole('tab',{name:'閱讀',exact:true}).click();
+   await video.waitFor();
+   assert.equal(await video.evaluate(element=>element.same),true);
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
+   assert.deepEqual(errors,[]);
+  } finally {await context.close();}
+ }
+ const {context,page:newPage}=await openPage(browser,{reducedMotion:'reduce'});
+ try {
+  const page=await newPage();await fixture(page);
+  await page.goto(base+'/');
+  await page.locator('.rise-in').first().waitFor();
+  assert.deepEqual(await page.evaluate(()=>['rise-in','appear-late','line-loader-bar'].map(name=>{const probe=document.createElement('div');probe.className=name;document.body.append(probe);return getComputedStyle(probe).animationName;})),['none','none','none']);
+ } finally {await context.close();}
+ console.log('PASS phones: room to write at 320 and 375, the recording appears and keeps its place; reduced motion');
+}
 // Scenarios have their own browser context, so they run side by side; every failure is reported.
 (async()=>{
  const browser=await chromium.launch({headless:true,executablePath:process.env.WEB_BROWSER_PATH||process.env.CHROME_PATH||'/usr/bin/google-chrome',args:['--no-sandbox']});
- const scenarios=process.env.WEB_STATIC_ONLY?[exportedStatic]:[readerAndCourse,exportedStatic,mermaidStaysLocal,uploadBeforeLeave,landscapeOverlays,uploadCancelledByLayout,unicodeVideoLinks,examFlow,examStaleQuiz,nothingLost];
+ const scenarios=process.env.WEB_STATIC_ONLY?[exportedStatic]:[readerAndCourse,exportedStatic,mermaidStaysLocal,uploadBeforeLeave,landscapeOverlays,uploadCancelledByLayout,unicodeVideoLinks,examFlow,examStaleQuiz,nothingLost,twoTabs,lastKeystrokes,examScope,courseSteps,handoutAndConversion,phones];
  try {
   const results=await Promise.allSettled(scenarios.map(scenario=>scenario(browser,local)));
   results.forEach((result,index)=>{if(result.status==='rejected'){console.error(`FAIL ${scenarios[index].name}`,result.reason);process.exitCode=1;}});

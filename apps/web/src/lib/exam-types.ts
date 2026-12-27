@@ -110,7 +110,11 @@ export type ExamDetail = {
   handout: SectionMeta[];
   quiz: { questionCount: number; hash: string; generatedAt?: string } | null;
 };
-export type Section = SectionMeta & { markdown: string };
+export type Section = SectionMeta & {
+  markdown: string;
+  /** As for notes; missing on the static site. */
+  version?: string;
+};
 export type StaticExam = {
   exam: ExamInfo;
   handout: Section[];

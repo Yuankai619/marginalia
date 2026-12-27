@@ -1,5 +1,5 @@
 // What a background job looks like to the reader. Pure, so the wording and the list rules are unit-tested.
-import type { Job } from "./types";
+import type { Job, JobRequest } from "./types";
 
 export const jobFinished = (job: Job) =>
   ["done", "failed", "cancelled"].includes(job.state);
@@ -73,6 +73,19 @@ const NAMES: Record<string, string> = {
   exam: "產生講義與模擬考",
   export: "匯出網站",
 };
+/** Whether asking for the same job again is enough. Kinds this page does not know bring their own way to retry. */
+export const jobRetryable = (job: Job) => job.kind in NAMES;
+/** The request that repeats a job. */
+export function jobRequest(job: Job): JobRequest {
+  const { decks, videos, slides, options } = job.params ?? {};
+  return {
+    kind: job.kind as JobRequest["kind"],
+    ...(decks ? { decks } : {}),
+    ...(videos ? { videos } : {}),
+    ...(slides ? { slides } : {}),
+    options: options ?? {},
+  };
+}
 export const jobName = (job: Job) => NAMES[job.kind] ?? "處理教材";
 
 export function jobTitle(job: Job) {

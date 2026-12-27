@@ -8,6 +8,7 @@ import type { Deck } from "@/lib/types";
 /** How far a deck is, in words: pages before notes exist, then how many pages have one. */
 export function noteProgress(deck: Deck) {
   if (!deck.slideCount) return "尚未處理";
+  if (deck.stale) return "檔案換過，還沒重新轉換";
   if (!deck.noteCount) return `${deck.slideCount} 頁`;
   return deck.noteCount >= deck.slideCount
     ? `${deck.slideCount} 頁，筆記已完成`

@@ -8,7 +8,6 @@ import {
   Film,
   Pencil,
   Presentation,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -17,6 +16,7 @@ import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
 import { AlignmentView } from "@/components/course/AlignmentView";
 import { DeckCard } from "@/components/course/DeckCard";
+import { DownloadSite } from "@/components/course/DownloadSite";
 import { ExportDialog } from "@/components/course/ExportDialog";
 import { GenerateDialog } from "@/components/course/GenerateDialog";
 import { ImportZone } from "@/components/course/ImportZone";
@@ -25,23 +25,16 @@ import { RenameDialog } from "@/components/course/RenameDialog";
 import { TrashList } from "@/components/course/TrashList";
 import { VideoList } from "@/components/course/VideoList";
 import { ExamList } from "@/components/exam/ExamList";
-import { Button, ButtonLink, buttonVariants } from "@/components/ui/button";
+import { Button, ButtonLink } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm";
 import { type MenuAction, MoreMenu } from "@/components/ui/menu";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { VideoPlayer } from "@/components/VideoPlayer";
 import type { MaterialKind } from "@/lib/adapter";
 import { data } from "@/lib/data";
-import { jobFinished } from "@/lib/job-view";
+import { jobFinished, jobRequest, jobRetryable } from "@/lib/job-view";
 import { places } from "@/lib/keep";
-import type {
-  Alignment,
-  CourseDetail,
-  Deck,
-  Job,
-  JobRequest,
-  Video,
-} from "@/lib/types";
+import type { Alignment, CourseDetail, Deck, Job, Video } from "@/lib/types";
 import { toastDeleted } from "@/lib/undo";
 import { useJobs } from "@/lib/use-jobs";
 import { useStored } from "@/lib/use-stored";
@@ -115,14 +108,7 @@ function CoursePage({ courseId }: { courseId: string }) {
   );
 
   const retry = async (job: Job) => {
-    const { decks, videos, slides, options } = job.params ?? {};
-    await start({
-      kind: job.kind as JobRequest["kind"],
-      ...(decks ? { decks } : {}),
-      ...(videos ? { videos } : {}),
-      ...(slides ? { slides } : {}),
-      options: options ?? {},
-    });
+    await start(jobRequest(job));
     setDismissed((old) => [...old.slice(-50), job.id]);
   };
   const act = async (action: () => Promise<unknown>, failed: string) => {
@@ -242,7 +228,7 @@ function CoursePage({ courseId }: { courseId: string }) {
                     onClick={() => setGenerating(true)}
                     disabled={active.some((job) => job.kind === "pipeline")}
                   >
-                    <Sparkles /> 產生筆記
+                    產生筆記
                   </Button>
                 )}
                 <MoreMenu
@@ -277,7 +263,7 @@ function CoursePage({ courseId }: { courseId: string }) {
                   key={job.id}
                   job={job}
                   onCancel={() => cancel(job.id)}
-                  onRetry={() => retry(job)}
+                  onRetry={jobRetryable(job) ? () => retry(job) : undefined}
                   onDismiss={() =>
                     setDismissed((old) => [...old.slice(-50), job.id])
                   }
@@ -508,17 +494,7 @@ function JobResult({
   const exam = job.params?.options?.exam;
   if (job.kind === "export")
     return (
-      <a
-        href={`/api/courses/${encodeURIComponent(courseId)}/export`}
-        download
-        className={buttonVariants({
-          variant: "outline",
-          size: "sm",
-          className: "mt-3 ml-6.5",
-        })}
-      >
-        <Download /> 下載網站（ZIP）
-      </a>
+      <DownloadSite courseId={courseId} job={job.id} className="mt-3 ml-6.5" />
     );
   const to =
     job.kind === "exam" && typeof exam === "string"

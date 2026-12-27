@@ -6,7 +6,6 @@ import {
   History,
   LoaderCircle,
   RotateCcw,
-  Sparkles,
   Timer,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -982,7 +981,7 @@ function AgentGrading({
                 agent.account ? void grade() : setConnecting(true)
               }
             >
-              {busy ? <LoaderCircle className="animate-spin" /> : <Sparkles />}
+              {busy && <LoaderCircle className="animate-spin" />}
               {busy ? t.grading : gradings.length ? t.regrade : t.agentGrade}
             </Button>
           </div>

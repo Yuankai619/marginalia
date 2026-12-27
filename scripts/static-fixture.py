@@ -60,9 +60,9 @@ flowchart LR
         # Exam prep: handout + quiz are exported; uploads and attempts must not be.
         exam = Path(course.path("exams", "midterm"))
         write_json(exam / "exam.json", {"title": "期中考", "scope": {"decks": ["deck"]}})
-        write_text(exam / "handout" / "001.md", "---\nsection: 1\ntitle: 合成講義\nstatus: generated\n---\n\n"
+        write_text(exam / "handout" / "001.md", "---\nsection: 1\ntitle: 合成講義\nstatus: generated\ndecks:\n- deck\n---\n\n"
                    "> [!IMPORTANT]\n> ==講義重點==\n\n![投影片](slide:deck/1)\n\n![隱藏](slide:hidden/1)\n")
-        write_json(exam / "quiz.json", {"version": 1, "hash": "h1", "questions": [
+        write_json(exam / "quiz.json", {"version": 1, "hash": "h1", "decks": ["deck"], "questions": [
             {"id": "q1", "type": "choice", "origin": "past", "pastRef": "secret-paper.png", "prompt": "合成選擇題",
              "options": [{"id": "A", "text": "錯"}, {"id": "B", "text": "對"}], "answer": ["B"], "points": 2,
              "solution": "合成詳解"},

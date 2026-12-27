@@ -9,7 +9,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { data } from "@/lib/data";
-import type { TrashEntry } from "@/lib/types";
+import type { DamagedTrash, TrashEntry } from "@/lib/types";
 import { errorMessage } from "@/lib/utils";
 
 const KIND: Record<TrashEntry["kind"], string> = {
@@ -41,23 +41,35 @@ export function TrashList({
   onRestored: () => void;
 }) {
   const [entries, setEntries] = useState<TrashEntry[]>([]);
+  const [damaged, setDamaged] = useState<DamagedTrash[]>([]);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const load = useCallback(async () => {
-    const all = await data.trash().catch(() => []);
+    const all: (TrashEntry | DamagedTrash)[] = await data
+      .trash()
+      .catch(() => []);
     setEntries(
-      all.filter((entry) =>
-        courseId ? entry.course === courseId : entry.kind === "course",
-      ),
+      all
+        .filter((entry): entry is TrashEntry => !entry.damaged)
+        .filter((entry) =>
+          courseId ? entry.course === courseId : entry.kind === "course",
+        ),
+    );
+    // There is no telling which course these came from.
+    setDamaged(
+      courseId
+        ? []
+        : all.filter((entry): entry is DamagedTrash => !!entry.damaged),
     );
   }, [courseId]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: version asks for a fresh list
   useEffect(() => void load(), [load, version]);
-  if (!data.editable || (!entries.length && !open)) return null;
+  if (!data.editable || (!entries.length && !damaged.length && !open))
+    return null;
   return (
     <div>
       <Button variant="ghost" size="sm" onClick={() => setOpen(true)}>
-        <Trash2 /> 最近刪除（{entries.length}）
+        <Trash2 /> 最近刪除（{entries.length + damaged.length}）
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
@@ -107,9 +119,27 @@ export function TrashList({
               ))}
             </ul>
           ) : (
-            <p className="py-4 text-center text-[0.8125rem] text-muted-foreground">
-              沒有可以復原的項目
-            </p>
+            !damaged.length && (
+              <p className="py-4 text-center text-[0.8125rem] text-muted-foreground">
+                沒有可以復原的項目
+              </p>
+            )
+          )}
+          {damaged.length > 0 && (
+            <div className="text-[0.8125rem]">
+              <p>
+                有 {damaged.length}{" "}
+                個項目的紀錄讀不出來，沒辦法從這裡復原。檔案還在課程資料夾旁的
+                .trash 裡：
+              </p>
+              <ul className="mt-1 [overflow-wrap:anywhere]">
+                {damaged.map((entry) => (
+                  <li key={entry.token} className="font-mono text-[0.75rem]">
+                    {entry.token}
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
         </DialogContent>
       </Dialog>

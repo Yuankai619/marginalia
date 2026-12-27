@@ -3,7 +3,6 @@ import {
   FileText,
   FileUp,
   LoaderCircle,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -21,6 +20,7 @@ import { useStored } from "@/lib/use-stored";
 import { cn, errorMessage } from "@/lib/utils";
 
 const TYPES: QuestionType[] = ["choice", "fill", "short", "essay", "calc"];
+type Edit = { picked?: string[]; away?: string[]; options?: ExamOptions };
 const ACCEPT = ".png,.jpg,.jpeg,.webp,.txt,.md";
 
 function Panel({
@@ -67,17 +67,39 @@ export function ExamSetup({
   const decks = course.decks.filter(
     (deck) => !deck.hidden && !hidden.has(deck.id),
   );
-  // On disk an empty scope means the whole course; here every deck is then shown ticked.
-  const [picked, setPicked] = useState<string[]>(() => {
-    const ids = decks.map((deck) => deck.id);
-    const saved = detail.exam.scope.decks;
-    return saved.length ? ids.filter((id) => saved.includes(id)) : ids;
+  // Only what the user changed here, and not yet saved. Looking at this tab must never save anything: the scope on disk
+  // can hold decks that are hidden or deleted now, and they decide what an exported site may show.
+  // Kept for this tab until it is saved: a quick reload can read the exam before the last change has arrived.
+  const editKey = `marginalia:exam-edit:${courseId}:${examId}`;
+  const [edit, setEdit] = useState<Edit | null>(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(editKey) ?? "null");
+    } catch {
+      return null;
+    }
   });
-  const scope = picked.length === decks.length ? [] : picked;
-  const valid = picked.length > 0 || !decks.length;
-  const [options, setOptions] = useState<ExamOptions>(
-    detail.exam.options ?? {},
-  );
+  useEffect(() => {
+    try {
+      if (edit) sessionStorage.setItem(editKey, JSON.stringify(edit));
+      else sessionStorage.removeItem(editKey);
+    } catch {}
+  }, [edit, editKey]);
+  const change = (next: Edit) => {
+    setFailed(false);
+    setEdit((old) => ({ ...old, ...next }));
+  };
+  const ids = decks.map((deck) => deck.id);
+  const saved = detail.exam.scope.decks;
+  // On disk an empty scope means the whole course; here every deck is then shown ticked.
+  const picked =
+    edit?.picked ??
+    (saved.length ? ids.filter((id) => saved.includes(id)) : ids);
+  /** In the scope, but hidden or deleted since. */
+  const away = edit?.away ?? saved.filter((id) => !ids.includes(id));
+  const scope =
+    picked.length === ids.length && !away.length ? [] : [...picked, ...away];
+  const options = edit?.options ?? detail.exam.options ?? {};
+  const valid = picked.length > 0 || !ids.length;
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [text, setText] = useStored(
@@ -88,35 +110,30 @@ export function ExamSetup({
   const [over, setOver] = useState(false);
   const [failed, setFailed] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const starting = useRef(false); // a second click can come before the button is drawn disabled
   const picker = useRef<HTMLInputElement>(null);
   const agent = useAgentChoice(data);
 
-  const settings = JSON.stringify({ scope, options });
-  const saved = JSON.stringify({
-    scope: detail.exam.scope.decks,
-    options: detail.exam.options ?? {},
-  });
-  const dirty = valid && settings !== saved;
+  const same = (one: unknown, other: unknown) =>
+    JSON.stringify(one) === JSON.stringify(other);
+  const patch = {
+    ...(same([...scope].sort(), [...saved].sort())
+      ? {}
+      : { scope: { ...detail.exam.scope, decks: scope } }),
+    ...(same(options, detail.exam.options ?? {}) ? {} : { options }),
+  };
+  const dirty = edit !== null && valid && Object.keys(patch).length > 0;
   const latest = useRef(detail);
   latest.current = detail;
   const save = async () => {
     setSaving(true);
     setFailed(false);
     try {
-      const known = new Set(course.videos.map((video) => video.id));
-      const exam = await data.updateExam(courseId, examId, {
-        scope: {
-          decks: scope,
-          videos: (detail.exam.scope.videos ?? []).filter((id) =>
-            known.has(id),
-          ),
-        },
-        options,
-      });
-      onChange({
-        ...latest.current,
-        exam: { ...exam, scope: { ...exam.scope, decks: scope }, options },
-      });
+      const exam = await data.updateExam(courseId, examId, patch);
+      onChange({ ...latest.current, exam });
+      // Anything changed while this was on its way is saved next.
+      setEdit((now) => (now === edit ? null : now));
     } catch (error) {
       setFailed(true);
       throw error;
@@ -126,14 +143,27 @@ export function ExamSetup({
   };
   const flush = useRef<(() => void) | null>(null);
   flush.current = dirty ? () => void save().catch(() => {}) : null;
-  // Settings save themselves: shortly after the last change, and at once when leaving the tab.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `settings` is what changes
+  // Settings save themselves: shortly after the last change, and at once when leaving the tab or the page.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: every change starts the wait again
   useEffect(() => {
-    if (!dirty) return;
+    if (!dirty || saving || failed) return;
     const timer = setTimeout(() => flush.current?.(), 700);
     return () => clearTimeout(timer);
-  }, [settings, dirty]);
-  useEffect(() => () => flush.current?.(), []);
+  }, [edit, dirty, saving, failed]);
+  useEffect(() => {
+    const leave = () => flush.current?.();
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      leave();
+    };
+  }, []);
+  useEffect(() => {
+    if (!failed) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [failed]);
   const upload = async (files: File[]) => {
     if (!files.length || uploading) return;
     setUploading(true);
@@ -160,6 +190,9 @@ export function ExamSetup({
     }
   };
   const start = async (parts: ("handout" | "quiz")[]) => {
+    if (starting.current) return;
+    starting.current = true;
+    setBusy(true);
     try {
       if (dirty) await save();
       await onStart({
@@ -175,12 +208,17 @@ export function ExamSetup({
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (error) {
       toast.error(t.startFailed, { description: errorMessage(error) });
+    } finally {
+      starting.current = false;
+      setBusy(false);
     }
   };
   const types = options.types ?? TYPES;
   const all = picked.length === decks.length;
-  const loggedOut = agent.accounts !== null && !agent.account;
-  const blocked = running || !valid || loggedOut;
+  // Not being able to ask says nothing about the login.
+  const unsure = agent.accountError !== null && !agent.account;
+  const loggedOut = agent.accounts !== null && !agent.account && !unsure;
+  const blocked = running || busy || !valid || !agent.account;
 
   return (
     <div className="mx-auto grid w-full max-w-4xl gap-5 px-4 py-6 sm:px-6 sm:py-8">
@@ -193,7 +231,7 @@ export function ExamSetup({
             ref={(box) => {
               if (box) box.indeterminate = !all && picked.length > 0;
             }}
-            onChange={() => setPicked(all ? [] : decks.map((d) => d.id))}
+            onChange={() => change({ picked: all ? [] : ids })}
           />
           {t.selectAll(picked.length, decks.length)}
         </label>
@@ -209,24 +247,53 @@ export function ExamSetup({
                 className="size-3.5 accent-[var(--brand)]"
                 checked={picked.includes(deck.id)}
                 onChange={(event) =>
-                  setPicked((old) =>
-                    event.target.checked
-                      ? decks
-                          .map((d) => d.id)
-                          .filter((id) => id === deck.id || old.includes(id))
-                      : old.filter((id) => id !== deck.id),
-                  )
+                  change({
+                    picked: event.target.checked
+                      ? ids.filter(
+                          (id) => id === deck.id || picked.includes(id),
+                        )
+                      : picked.filter((id) => id !== deck.id),
+                  })
                 }
               />
               <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                 {deck.title}
               </span>
               <span className="text-[0.75rem] text-muted-foreground">
-                {t.pages(deck.slideCount)}
+                {deck.slideCount ? t.pages(deck.slideCount) : t.notConverted}
               </span>
             </label>
           ))}
         </fieldset>
+        {away.length > 0 && (
+          <div className="mt-3 text-[0.8125rem]">
+            <p>{t.away}</p>
+            <ul className="mt-1 grid gap-0.5">
+              {away.map((id) => {
+                const title =
+                  course.decks.find((deck) => deck.id === id)?.title ??
+                  t.deletedDeck(id);
+                return (
+                  <li key={id} className="flex items-center gap-2 pl-3.5">
+                    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                      {title}
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`${t.remove} ${title}`}
+                      onClick={() =>
+                        change({ away: away.filter((other) => other !== id) })
+                      }
+                    >
+                      {t.remove}
+                    </Button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
         {!valid && (
           <p role="alert" className="mt-2 text-[0.8125rem] text-destructive">
             {t.scopeEmpty}
@@ -380,14 +447,19 @@ export function ExamSetup({
                 value={options[key] ?? ""}
                 placeholder={placeholder}
                 onChange={(event) =>
-                  setOptions({
-                    ...options,
-                    [key]: event.target.value
-                      ? Math.max(
-                          1,
-                          Math.min(max, Math.round(Number(event.target.value))),
-                        )
-                      : undefined,
+                  change({
+                    options: {
+                      ...options,
+                      [key]: event.target.value
+                        ? Math.max(
+                            1,
+                            Math.min(
+                              max,
+                              Math.round(Number(event.target.value)),
+                            ),
+                          )
+                        : undefined,
+                    },
                   })
                 }
                 className="h-9 w-28 rounded-[6px] border border-border bg-background px-3 text-[0.875rem] font-normal outline-none focus-visible:border-foreground/40"
@@ -412,7 +484,8 @@ export function ExamSetup({
                   const next = event.target.checked
                     ? TYPES.filter((x) => x === type || types.includes(x))
                     : types.filter((x) => x !== type);
-                  if (next.length) setOptions({ ...options, types: next });
+                  if (next.length)
+                    change({ options: { ...options, types: next } });
                 }}
               />
               {t.typeNames[type]}
@@ -443,6 +516,24 @@ export function ExamSetup({
       </Panel>
 
       <Panel title={t.generate} hint={t.generateHint}>
+        {unsure && (
+          <div
+            role="alert"
+            className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[8px] bg-warning/10 px-3 py-2.5 text-[0.8125rem]"
+          >
+            <CircleAlert className="size-4 shrink-0 text-warning" aria-hidden />
+            <span className="min-w-0 flex-1 basis-40">
+              {t.accountUnknown(agent.accountError ?? "")}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void agent.loadAccounts()}
+            >
+              {t.tryAgain}
+            </Button>
+          </div>
+        )}
         {loggedOut && (
           <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[8px] bg-warning/10 px-3 py-2.5 text-[0.8125rem]">
             <CircleAlert className="size-4 shrink-0 text-warning" aria-hidden />
@@ -487,7 +578,7 @@ export function ExamSetup({
             disabled={blocked}
             onClick={() => void start(["handout", "quiz"])}
           >
-            <Sparkles /> {t.generate}
+            {t.generate}
           </Button>
         </div>
       </Panel>

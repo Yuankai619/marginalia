@@ -29,28 +29,24 @@ const QUICK: {
   mode: ChatMode;
   icon: ReactNode;
   label: string;
-  hint: string;
   prompt: string;
 }[] = [
   {
     mode: "qa",
     icon: <MessageCircleQuestion />,
     label: "這頁在講什麼？",
-    hint: "用白話把這頁的重點講一遍",
     prompt: "用白話幫我整理這一頁在講什麼，重點是哪幾個？",
   },
   {
     mode: "interview",
     icon: <GraduationCap />,
     label: "用口試考我這頁",
-    hint: "一次問一題，答完會給回饋",
     prompt: "用這一頁的內容考我，一次問一題。",
   },
   {
     mode: "review",
     icon: <ClipboardCheck />,
     label: "檢查這頁筆記",
-    hint: "找出錯誤、缺漏和看不懂的地方",
     prompt: "幫我檢查這一頁的筆記：有沒有錯、漏了什麼、哪裡寫得不好懂？",
   },
 ];
@@ -246,7 +242,7 @@ export function AgentPanel({
           ) : (
             <div className="flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-4 py-5">
               <h2 className="text-[0.9375rem] font-semibold">有什麼想問的？</h2>
-              <p className="mt-1 text-[0.78125rem] leading-relaxed text-muted-foreground">
+              <p className="mt-1 text-[0.8125rem] leading-relaxed">
                 框選投影片的一塊，或選取筆記和逐字稿的文字，可以針對那裡發問。
               </p>
               <div className="mt-4 flex flex-col gap-1.5">
@@ -255,18 +251,13 @@ export function AgentPanel({
                     key={item.mode}
                     type="button"
                     onClick={() => ask(item.prompt, item.mode)}
-                    className="flex items-start gap-2.5 rounded-[8px] border border-border bg-card px-3 py-2.5 text-left outline-none transition-colors hover:border-foreground/25 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/30"
+                    className="flex items-center gap-2.5 rounded-[8px] border border-border bg-card px-3 py-2.5 text-left outline-none transition-colors hover:border-foreground/25 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/30"
                   >
-                    <span className="mt-0.5 grid size-5 shrink-0 place-items-center text-muted-foreground [&_svg]:size-3.5">
+                    <span className="grid size-5 shrink-0 place-items-center text-muted-foreground [&_svg]:size-3.5">
                       {item.icon}
                     </span>
-                    <span className="min-w-0">
-                      <span className="block text-[0.8125rem] font-medium">
-                        {item.label}
-                      </span>
-                      <span className="mt-0.5 block text-[0.75rem] leading-snug text-muted-foreground">
-                        {item.hint}
-                      </span>
+                    <span className="text-[0.8125rem] font-medium">
+                      {item.label}
                     </span>
                   </button>
                 ))}

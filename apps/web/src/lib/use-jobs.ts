@@ -11,6 +11,7 @@ export function useJobs(courseId: string, onFinish?: (job: Job) => void) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const active = useRef(new Set<string>());
   const [finished, setFinished] = useState<string[]>([]);
+  const unread = useRef(true); // the list could not be read yet, so there may be jobs this page does not know of
   const finish = useRef(onFinish);
   finish.current = onFinish;
 
@@ -24,9 +25,11 @@ export function useJobs(courseId: string, onFinish?: (job: Job) => void) {
   const sync = useCallback(async () => {
     try {
       const next = await data.jobs(courseId);
+      unread.current = false;
       setJobs(next);
       next.forEach(see);
     } catch {
+      unread.current = true;
       /* The stream reconnects and the next poll tries again. */
     }
   }, [courseId, see]);
@@ -49,7 +52,10 @@ export function useJobs(courseId: string, onFinish?: (job: Job) => void) {
     });
     // Whatever happened while the connection was down is in the list, not in the stream.
     events?.addEventListener("open", () => void sync());
-    const poll = setInterval(() => active.current.size && void sync(), 5000);
+    const poll = setInterval(
+      () => (active.current.size || unread.current) && void sync(),
+      5000,
+    );
     return () => {
       events?.close();
       clearInterval(poll);

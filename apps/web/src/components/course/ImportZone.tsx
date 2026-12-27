@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm";
 import { data } from "@/lib/data";
-import type { CourseDetail } from "@/lib/types";
+import type { CourseDetail, UploadResult } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 
 const ACCEPT =
@@ -26,9 +26,10 @@ export function ImportZone({
   /** Fraction sent; 1 while the server is unpacking; null when idle. */
   const [sent, setSent] = useState<number | null>(null);
   const [scanning, setScanning] = useState(false);
+  /** What went wrong and the step to do again; the steps before it are done and must not be repeated. */
   const [failed, setFailed] = useState<{
     message: string;
-    files: File[];
+    retry: () => Promise<void>;
   } | null>(null);
   const [rejected, setRejected] = useState<{ name: string; reason: string }[]>(
     [],
@@ -66,15 +67,42 @@ export function ImportZone({
         controller.signal,
       );
       setRejected(result.rejected ?? []);
-      await onImported();
-      if (result.saved.length)
-        toast.success(`已匯入 ${result.saved.length} 個檔案`);
+      report(result);
+      if (result.scanFailed)
+        setFailed({
+          message: "檔案已經存好，但整理時出了問題，還沒有出現在課程裡。",
+          retry: scan,
+        });
+      else await show();
     } catch (error) {
       if (!controller.signal.aborted)
-        setFailed({ message: errorMessage(error), files });
+        setFailed({
+          message: `沒有匯入：${errorMessage(error)}`,
+          retry: () => upload(files),
+        });
     } finally {
       abort.current = null;
       setSent(null);
+    }
+  };
+  const report = ({ saved, unchanged = [] }: UploadResult) => {
+    const same = unchanged.length
+      ? `${unchanged.length} 個檔案課程裡已經有了，沒有重複加入`
+      : undefined;
+    if (saved.length)
+      toast.success(`已匯入 ${saved.length} 個檔案`, { description: same });
+    else if (same) toast(same);
+  };
+  /** The files are safe whatever happens here: only reading the page again is left to repeat. */
+  const show = async () => {
+    try {
+      await onImported();
+      setFailed(null);
+    } catch (error) {
+      setFailed({
+        message: `檔案已經匯入，但畫面沒有更新：${errorMessage(error)}`,
+        retry: show,
+      });
     }
   };
   const choose = (files: File[]) => {
@@ -93,10 +121,10 @@ export function ImportZone({
     setScanning(true);
     try {
       await data.scan(courseId);
-      await onImported();
+      await show();
       toast.success("已重新掃描資料夾");
     } catch (error) {
-      toast.error("掃描失敗", { description: errorMessage(error) });
+      setFailed({ message: `掃描失敗：${errorMessage(error)}`, retry: scan });
     } finally {
       setScanning(false);
     }
@@ -207,11 +235,12 @@ export function ImportZone({
           className="flex flex-wrap items-center gap-2 text-[0.8125rem] text-destructive"
         >
           <CircleAlert className="size-4 shrink-0" aria-hidden />
-          <span className="min-w-0 flex-1">沒有匯入：{failed.message}</span>
+          <span className="min-w-0 flex-1">{failed.message}</span>
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void upload(failed.files)}
+            disabled={busy}
+            onClick={() => void failed.retry()}
           >
             再試一次
           </Button>
@@ -250,7 +279,7 @@ export function ImportZone({
         open={repeated !== null}
         onClose={() => setRepeated(null)}
         title="這門課已經有同名的檔案"
-        description={`${repeated?.names.join("、")}。再匯入一次會多出一份，原本的筆記不會跟著過去。`}
+        description={`${repeated?.names.join("、")}。內容一樣的檔案不會重複加入；內容不同會多出一份，原本的筆記不會跟著過去。`}
         confirm="仍然匯入"
         cancel="不匯入"
         onConfirm={() => void upload(repeated?.files ?? [])}

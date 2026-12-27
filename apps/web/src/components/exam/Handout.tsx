@@ -3,19 +3,36 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useBlocker, useLocation } from "react-router-dom";
 import { toast } from "sonner";
 import { Markdown } from "@/components/Markdown";
+import {
+  bothVersions,
+  ConflictDialog,
+} from "@/components/notes/ConflictDialog";
 import { NoteEditor, type SlidePick } from "@/components/notes/NoteEditor";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
+import { ConflictError, type Saved } from "@/lib/adapter";
 import { type ImageSource, UPLOAD_PLACEHOLDER } from "@/lib/assets";
 import { data } from "@/lib/data";
-import type { ExamDetail, Section } from "@/lib/exam-types";
+import type { ExamDetail, Section, SectionMeta } from "@/lib/exam-types";
 import { useT } from "@/lib/i18n";
-import { keepDraft, keptDraft, places, rememberPlace } from "@/lib/keep";
+import {
+  adoptDraft,
+  keepDraft,
+  keptDraft,
+  places,
+  rememberPlace,
+} from "@/lib/keep";
 import type { CourseDetail } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 
-type Draft = { section: number; markdown: string; saved: string };
+/** An open section; `version` is the text it was opened on, and the server refuses to replace anything newer. */
+type Draft = {
+  section: number;
+  markdown: string;
+  saved: string;
+  version: string | null;
+};
 
 /** The cram handout: a table of contents beside every section in reading order, each editable like a note. */
 export function Handout({
@@ -43,6 +60,10 @@ export function Handout({
   const [saving, setSaving] = useState(false);
   const [active, setActive] = useState<number | null>(null);
   const [slides, setSlides] = useState<SlidePick[]>([]);
+  const [conflict, setConflict] = useState<Saved | null>();
+  const [unkept, setUnkept] = useState(false); // the browser would not store the draft
+  const draftRef = useRef(draft); // what is typed right now, for replies that come back later
+  draftRef.current = draft;
   const main = useRef<HTMLDivElement>(null);
 
   /** What to do once the reader agrees to drop the open draft. */
@@ -58,6 +79,13 @@ export function Handout({
 
   // Once, when the handout first appears: go back to the section being read, and to an edit a reload cut off.
   const placed = useRef(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   useEffect(() => {
     if (!sections || placed.current) return;
     placed.current = true;
@@ -70,17 +98,34 @@ export function Handout({
       document.getElementById(`section-${wanted}`)?.scrollIntoView();
     if (!data.editable) return;
     const next = (sections.at(-1)?.section ?? 0) + 1;
-    for (const section of [...sections.map((s) => s.section), next]) {
-      const kept = keptDraft([courseId, place, section]);
-      if (!kept) continue;
-      setDraft({
-        section,
-        markdown: kept.markdown,
-        saved: sections.find((s) => s.section === section)?.markdown ?? "",
-      });
-      toast(t.restored);
-      break;
-    }
+    (async () => {
+      for (const n of [...sections.map((s) => s.section), next]) {
+        const parts = [courseId, place, n];
+        const kept = keptDraft(parts) ?? (await adoptDraft(parts));
+        // Someone who already opened a section keeps it; this one waits for the next visit.
+        if (!alive.current || draftRef.current) return;
+        if (!kept) continue;
+        const section = sections.find((s) => s.section === n);
+        const saved = section?.markdown ?? "";
+        if (kept.markdown === saved) {
+          keepDraft(parts, null);
+          continue;
+        }
+        setDraft({
+          section: n,
+          markdown: kept.markdown,
+          saved,
+          version: kept.version,
+        });
+        toast(t.restored, {
+          description:
+            kept.version === (section?.version ?? null)
+              ? undefined
+              : t.draftChanged,
+        });
+        return;
+      }
+    })();
   }, [sections, courseId, examId, hash, t]);
 
   // Slide thumbnails for the editor's「插入投影片截圖」, loaded the first time someone edits.
@@ -136,11 +181,21 @@ export function Handout({
   // Switching tabs or leaving the exam is an in-app navigation, which beforeunload does not see.
   const blocker = useBlocker(dirty || saving);
   const keep = (value: Draft | null) => {
-    if (draft)
-      keepDraft(
-        [courseId, `exam:${examId}`, draft.section],
-        value && { markdown: value.markdown, base: value.saved },
+    const now = value ?? draft;
+    if (now)
+      setUnkept(
+        !keepDraft(
+          [courseId, `exam:${examId}`, now.section],
+          value && value.markdown !== value.saved
+            ? {
+                markdown: value.markdown,
+                base: value.saved,
+                version: value.version,
+              }
+            : null,
+        ),
       );
+    draftRef.current = value;
     setDraft(value);
   };
   useEffect(() => {
@@ -157,41 +212,98 @@ export function Handout({
       return;
     }
     setSaving(true);
+    const { section, markdown } = draft;
     try {
-      const meta = await data.saveSection(
+      const result = await data.saveSection(
         courseId,
         examId,
-        draft.section,
-        draft.markdown,
+        section,
+        markdown,
+        draft.version,
       );
-      setSections((old) => {
-        const next = (old ?? []).filter((s) => s.section !== draft.section);
-        next.push({
-          ...meta,
-          section: draft.section,
-          title:
-            old?.find((s) => s.section === draft.section)?.title ?? meta.title,
-          markdown: draft.markdown,
-        });
-        return next.sort((a, b) => a.section - b.section);
-      });
-      keepDraft([courseId, `exam:${examId}`, draft.section], null);
+      showSaved(section, { ...result, markdown });
+      const now = draftRef.current;
+      if (now?.section !== section) return;
       // Keep whatever was typed while the request was on its way.
-      setDraft((now) =>
-        close && now?.markdown === draft.markdown
+      keep(
+        close && now.markdown === markdown
           ? null
-          : now && { ...now, saved: draft.markdown },
+          : { ...now, saved: markdown, version: result.version },
       );
     } catch (reason) {
-      toast.error(t.saveFailed, { description: errorMessage(reason) });
+      if (reason instanceof ConflictError) setConflict(reason.current);
+      else toast.error(t.saveFailed, { description: errorMessage(reason) });
     } finally {
       setSaving(false);
     }
   };
-  const open = (section: number, markdown: string) => {
+  /** Takes over what is saved now; null when the section is gone. */
+  const showSaved = (
+    section: number,
+    saved: (Omit<Saved, "meta"> & { meta: SectionMeta }) | null,
+  ) =>
+    setSections((old) => {
+      const next = (old ?? []).filter((s) => s.section !== section);
+      if (saved)
+        next.push({
+          ...saved.meta,
+          section,
+          title:
+            old?.find((s) => s.section === section)?.title ?? saved.meta.title,
+          markdown: saved.markdown,
+          version: saved.version,
+        });
+      return next.sort((a, b) => a.section - b.section);
+    });
+  const resolveConflict = (choice: "mine" | "theirs" | "both") => {
+    if (!draft || conflict === undefined) return;
+    const mine = draft.markdown;
+    const base: Draft = {
+      section: draft.section,
+      markdown: conflict?.markdown ?? "",
+      saved: conflict?.markdown ?? "",
+      version: conflict?.version ?? null,
+    };
+    setConflict(undefined);
+    showSaved(
+      draft.section,
+      conflict && {
+        ...conflict,
+        meta: conflict.meta as unknown as SectionMeta,
+      },
+    );
+    if (choice === "theirs") {
+      keep(null);
+      toast(t.conflict.replaced, {
+        duration: 10_000,
+        action: {
+          label: t.conflict.undo,
+          onClick: () => draftRef.current ?? keep({ ...base, markdown: mine }),
+        },
+      });
+    } else
+      keep({
+        ...base,
+        markdown:
+          choice === "mine"
+            ? mine
+            : bothVersions(mine, base.markdown, t.conflict.otherVersion),
+      });
+    if (choice === "mine") setSaveNow(true);
+  };
+  // 「用我的」 saves on top of the version just shown, once that is the draft's own.
+  const [saveNow, setSaveNow] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `save` is this render's
+  useEffect(() => {
+    if (!saveNow) return;
+    setSaveNow(false);
+    void save(false);
+  }, [saveNow]);
+  const open = (section: number, markdown: string, version: string | null) => {
     const start = () => {
       if (draft) keepDraft([courseId, `exam:${examId}`, draft.section], null);
-      setDraft({ section, markdown, saved: markdown });
+      setUnkept(false);
+      setDraft({ section, markdown, saved: markdown, version });
     };
     if (dirty) setDiscarding(() => start);
     else start();
@@ -205,7 +317,12 @@ export function Handout({
       saving={saving}
       source={source}
       slides={slides}
-      onChange={(markdown) => keep({ ...draft, markdown })}
+      unkept={unkept}
+      onChange={(markdown) => {
+        // The editor also reports once more while it closes; that must not open the draft again.
+        if (draftRef.current?.section === draft.section)
+          keep({ ...draftRef.current, markdown });
+      }}
       dirty={dirty}
       onSave={() => void save(false)}
       onDone={() => void save(true)}
@@ -304,7 +421,13 @@ export function Handout({
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => open(section.section, section.markdown)}
+                  onClick={() =>
+                    open(
+                      section.section,
+                      section.markdown,
+                      section.version ?? null,
+                    )
+                  }
                 >
                   <PenLine /> {t.edit}
                 </Button>
@@ -329,6 +452,7 @@ export function Handout({
                   open(
                     (sections.at(-1)?.section ?? 0) + 1,
                     `## ${t.newSection}\n\n`,
+                    null,
                   )
                 }
               >
@@ -337,6 +461,16 @@ export function Handout({
             </div>
           ))}
       </div>
+      <ConflictDialog
+        mine={draft?.markdown ?? ""}
+        theirs={conflict}
+        busy={saving}
+        labels={t.conflict}
+        onMine={() => resolveConflict("mine")}
+        onTheirs={() => resolveConflict("theirs")}
+        onBoth={() => resolveConflict("both")}
+        onClose={() => setConflict(undefined)}
+      />
       <ConfirmDialog
         open={blocker.state === "blocked" || discarding !== null}
         onClose={() => {
@@ -365,6 +499,7 @@ function SectionEditor({
   source,
   slides,
   dirty,
+  unkept,
   onChange,
   onSave,
   onDone,
@@ -376,6 +511,7 @@ function SectionEditor({
   source: ImageSource;
   slides: SlidePick[];
   dirty: boolean;
+  unkept: boolean;
   onChange: (markdown: string) => void;
   onSave: () => void;
   onDone: () => void;
@@ -398,8 +534,20 @@ function SectionEditor({
         />
       </div>
       <div className="flex items-center justify-end gap-2 border-t border-hairline px-3 py-2">
-        <span className="mr-auto text-[0.75rem] text-muted-foreground">
-          {saving ? t.saving : dirty ? t.unsaved : ""}
+        <span
+          role="status"
+          className={cn(
+            "mr-auto text-[0.75rem]",
+            unkept && dirty ? "text-destructive" : "text-muted-foreground",
+          )}
+        >
+          {saving
+            ? t.saving
+            : dirty
+              ? unkept
+                ? t.notBackedUp
+                : t.unsaved
+              : ""}
         </span>
         <Button variant="ghost" size="sm" onClick={onCancel}>
           {t.cancel}

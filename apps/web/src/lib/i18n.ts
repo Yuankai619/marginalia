@@ -33,6 +33,9 @@ const zh = {
   scope: "範圍",
   pages: (n: number) => `${n} 頁`,
   selectAll: (n: number, all: number) => `全選（已選 ${n} / ${all} 份）`,
+  notConverted: "尚未轉換",
+  away: "這次考試還包含沒有列在上面的投影片：",
+  deletedDeck: (id: string) => `已刪除的投影片（${id}）`,
   scopeEmpty: "請至少選一份投影片",
   pastPapers: "考古題與練習題",
   pastPapersHint:
@@ -68,6 +71,7 @@ const zh = {
   generateCancelled: "已取消",
   cancelledHint: "已經寫好的部分都還在。",
   startFailed: "無法開始",
+  accountUnknown: (reason: string) => `還無法確認 AI 帳號：${reason}`,
   noAccount: "這台電腦還沒登入 Claude 或 Codex。",
   connect: "連上 AI 帳號",
   contents: "目錄",
@@ -77,6 +81,22 @@ const zh = {
   done: "完成",
   saving: "儲存中…",
   saveFailed: "儲存失敗",
+  conflict: {
+    title: "這份內容在別的地方改過了",
+    hint: "你編輯的時候，另一個分頁存了不同的內容。還沒有蓋掉任何一份，請選要留哪一份。",
+    deleted: "你編輯的時候，這份內容被刪掉了。",
+    mine: "你正在編輯的",
+    theirs: "已經儲存的",
+    useMine: "用我的",
+    useTheirs: "用已儲存的",
+    useBoth: "兩份都放進編輯器",
+    dropMine: "不保留我的",
+    otherVersion: "另一個版本",
+    replaced: "已換成儲存的版本",
+    undo: "換回我的",
+  },
+  draftChanged: "這份內容後來有改過，儲存時可以選要留哪一份。",
+  notBackedUp: "還沒儲存，瀏覽器無法備份草稿，離開前請先儲存",
   unsaved: "還沒儲存",
   unsavedTitle: "放棄還沒儲存的修改？",
   discard: "放棄修改",
@@ -174,6 +194,9 @@ const en: typeof zh = {
   scope: "Scope",
   pages: (n) => `${n} page${n === 1 ? "" : "s"}`,
   selectAll: (n, all) => `Select all (${n} of ${all} selected)`,
+  notConverted: "Not converted yet",
+  away: "This exam also covers slides that are not listed above:",
+  deletedDeck: (id: string) => `Deleted slides (${id})`,
   scopeEmpty: "Pick at least one deck",
   pastPapers: "Past papers & practice questions",
   pastPapersHint:
@@ -209,6 +232,8 @@ const en: typeof zh = {
   generateCancelled: "Cancelled",
   cancelledHint: "Whatever was already written is kept.",
   startFailed: "Could not start",
+  accountUnknown: (reason: string) =>
+    `Could not check your AI account: ${reason}`,
   noAccount: "This computer is not logged in to Claude or Codex.",
   connect: "Connect an AI account",
   contents: "Contents",
@@ -218,6 +243,24 @@ const en: typeof zh = {
   done: "Done",
   saving: "Saving…",
   saveFailed: "Save failed",
+  conflict: {
+    title: "This was changed somewhere else",
+    hint: "Another tab saved different text while you were editing. Nothing has been overwritten. Choose what to keep.",
+    deleted: "This was deleted while you were editing.",
+    mine: "What you are editing",
+    theirs: "What is saved",
+    useMine: "Use mine",
+    useTheirs: "Use the saved one",
+    useBoth: "Put both in the editor",
+    dropMine: "Discard mine",
+    otherVersion: "Other version",
+    replaced: "Switched to the saved version",
+    undo: "Get mine back",
+  },
+  draftChanged:
+    "The text was changed after that. You can choose which to keep when you save.",
+  notBackedUp:
+    "Not saved, and the browser cannot back up your draft. Save before you leave",
   unsaved: "Not saved yet",
   unsavedTitle: "Discard your unsaved changes?",
   discard: "Discard",
@@ -285,7 +328,7 @@ const en: typeof zh = {
   loading: "Loading",
 };
 
-const STRINGS = { "zh-TW": zh, en };
+export const STRINGS = { "zh-TW": zh, en };
 const KEY = "marginalia:lang";
 const listeners = new Set<() => void>();
 

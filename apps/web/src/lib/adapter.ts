@@ -23,7 +23,9 @@ import type {
   ChatSummary,
   Course,
   CourseDetail,
+  DamagedTrash,
   DeckDetail,
+  ExportInfo,
   Job,
   JobRequest,
   Note,
@@ -49,7 +51,9 @@ export type DataAdapter = {
     deckId: string,
     slide: number,
     markdown: string,
-  ): Promise<Note["meta"]>;
+    /** The version this was written on top of. Something newer saved meanwhile rejects with `ConflictError`. */
+    version: string | null,
+  ): Promise<{ meta: Note["meta"]; version: string }>;
   transcript(
     courseId: string,
     videoId: string,
@@ -76,7 +80,7 @@ export type DataAdapter = {
     id: string,
   ): Promise<{ trash: string }>;
   /** Deleted things that can still be restored, newest first. */
-  trash(): Promise<TrashEntry[]>;
+  trash(): Promise<(TrashEntry | DamagedTrash)[]>;
   restore(token: string): Promise<unknown>;
   upload(
     courseId: string,
@@ -95,6 +99,8 @@ export type DataAdapter = {
   createJob(courseId: string, request: JobRequest): Promise<{ id: string }>;
   jobs(courseId: string): Promise<Job[]>;
   cancelJob(id: string): Promise<Job>;
+  /** What an export would publish, and the finished one that can still be downloaded. */
+  exportInfo(courseId: string): Promise<ExportInfo>;
   accounts(): Promise<Account[]>;
   chat(
     request: ChatRequest,
@@ -134,7 +140,8 @@ export type DataAdapter = {
     examId: string,
     section: number,
     markdown: string,
-  ): Promise<SectionMeta>;
+    version: string | null,
+  ): Promise<{ meta: SectionMeta; version: string }>;
   uploadExamAsset(
     courseId: string,
     examId: string,
@@ -179,6 +186,17 @@ export class HttpError extends Error {
   }
 }
 
+export type Saved = { markdown: string; meta: Note["meta"]; version: string };
+/** Refused because the text changed since the version being edited; `current` is what is saved now, null when gone. */
+export class ConflictError extends HttpError {
+  constructor(
+    message: string,
+    readonly current: Saved | null,
+  ) {
+    super(message, 409);
+  }
+}
+
 const OFFLINE = "連不上 Marginalia，請確認程式還開著，再試一次";
 /** `fetch`, with the browser's English network error replaced by one the reader can act on. */
 const request = async (path: string, init?: RequestInit) => {
@@ -191,7 +209,12 @@ const request = async (path: string, init?: RequestInit) => {
 };
 /** The server's own message, or a readable one: validation errors carry a list, a dead backend carries nothing. */
 const failure = (status: number, body: unknown, fallback: string) => {
-  const detail = (body as { detail?: unknown } | null)?.detail;
+  const { detail, current } = (body ?? {}) as {
+    detail?: unknown;
+    current?: Saved | null;
+  };
+  if (status === 409 && current !== undefined)
+    return new ConflictError(String(detail), current);
   if (typeof detail === "string" && detail)
     return new HttpError(detail, status);
   return new HttpError(!body && status >= 500 ? OFFLINE : fallback, status);
@@ -215,6 +238,9 @@ const call = async <T>(path: string, init?: RequestInit): Promise<T> => {
   });
   return (await check(response)).json() as Promise<T>;
 };
+/** The finished export with this job id; the server answers 410 once it no longer matches the course. */
+export const exportUrl = (c: string, job: string) =>
+  `${coursePath(c)}/export/${pathSegment(job)}`;
 /** XMLHttpRequest because fetch cannot report how much of a recording has been sent. */
 const sendFiles = (
   path: string,
@@ -250,6 +276,7 @@ export const emptyNote = (): Note => ({
   markdown: "",
   meta: { status: "skipped" },
   review: null,
+  version: null,
 });
 
 const local: DataAdapter = {
@@ -265,13 +292,11 @@ const local: DataAdapter = {
     if (response.status === 404) return emptyNote();
     return (await check(response, "讀取筆記失敗")).json();
   },
-  saveNote: async (c, d, i, markdown) => {
-    const { meta } = await call<{ meta: Note["meta"] }>(notePath(c, d, i), {
+  saveNote: (c, d, i, markdown, version) =>
+    call(notePath(c, d, i), {
       method: "PUT",
-      body: JSON.stringify({ markdown }),
-    });
-    return meta;
-  },
+      body: JSON.stringify({ markdown, version }),
+    }),
   transcript: (c, v) =>
     call(`${coursePath(c)}/videos/${pathSegment(v)}/transcript`),
   alignment: (c) => call(`${coursePath(c)}/alignment`),
@@ -314,6 +339,7 @@ const local: DataAdapter = {
       body: JSON.stringify(request),
     }),
   jobs: (c) => call(`/api/jobs?course=${pathSegment(c)}`),
+  exportInfo: (c) => call(`${coursePath(c)}/export`),
   cancelJob: (id) =>
     call(`/api/jobs/${pathSegment(id)}/cancel`, { method: "POST" }),
   accounts: () => call("/api/agents/accounts"),
@@ -336,7 +362,11 @@ const local: DataAdapter = {
     }),
   exam: (c, e) => call(examPath(c, e)),
   updateExam: (c, e, patch) =>
-    call(examPath(c, e), { method: "PUT", body: JSON.stringify(patch) }),
+    call(examPath(c, e), {
+      method: "PUT",
+      body: JSON.stringify(patch),
+      keepalive: true, // also sent while the page is going away
+    }),
   uploadExamFiles: async (c, e, files) => {
     const body = new FormData();
     for (const file of files) body.append("files", file);
@@ -357,13 +387,11 @@ const local: DataAdapter = {
     }),
   deleteExam: (c, e) => call(examPath(c, e), { method: "DELETE" }),
   handout: (c, e) => call(`${examPath(c, e)}/handout`),
-  saveSection: async (c, e, n, markdown) =>
-    (
-      await call<{ meta: SectionMeta }>(`${examPath(c, e)}/handout/${n}`, {
-        method: "PUT",
-        body: JSON.stringify({ markdown }),
-      })
-    ).meta,
+  saveSection: (c, e, n, markdown, version) =>
+    call(`${examPath(c, e)}/handout/${n}`, {
+      method: "PUT",
+      body: JSON.stringify({ markdown, version }),
+    }),
   uploadExamAsset: async (c, e, file, signal) => {
     const body = new FormData();
     body.append("file", file);
@@ -456,6 +484,7 @@ const staticAdapter: DataAdapter = {
           status: "skipped",
         },
       review: note.review ?? null,
+      version: null,
     };
   },
   transcript: (c, v) =>
@@ -476,6 +505,7 @@ const staticAdapter: DataAdapter = {
   createJob: readOnly,
   jobs: async () => [],
   cancelJob: readOnly,
+  exportInfo: readOnly,
   chat: readOnly,
   accounts: async () => [],
   chats: async () => [],
@@ -610,10 +640,25 @@ const mock: DataAdapter = {
     markdown: `# ${mockSlides[i - 1]?.title ?? "筆記"}\n\n作業系統是管理電腦資源、提供服務的**中介層**。老師以櫃檯為例，說明應用程式不需直接處理硬體。\n\n> 可回看 [${String(Math.floor(((i - 1) * 75) / 60)).padStart(2, "0")}:${String((i - 1) * 15).padStart(2, "0")}](video:os20260916?t=${(i - 1) * 75})\n\n## 重點\n\n- 抽象化硬體細節\n- 協調 CPU、記憶體與 I/O\n- 提供受保護的系統呼叫\n\n\`\`\`c\nint main(void) { return 0; }\n\`\`\`\n\n$$\nT = T_{cpu} + T_{io}\n$$`,
     meta: { status: "generated", updatedAt: "2026-11-03T10:00:00+08:00" },
     review: i === 3 ? "建議補充 kernel mode 與 user mode 的差別。" : null,
+    version: "mock",
   }),
   saveNote: async () => ({
-    status: "edited",
-    updatedAt: new Date().toISOString(),
+    meta: { status: "edited", updatedAt: new Date().toISOString() },
+    version: "mock",
+  }),
+  exportInfo: async () => ({
+    contents: {
+      decks: 2,
+      slides: 30,
+      notes: 12,
+      editedNotes: 0,
+      speakerNotes: 0,
+      transcripts: 1,
+      unconverted: [],
+      exams: [],
+      videos: [],
+    },
+    latest: null,
   }),
   transcript: async () => ({
     segments: Array.from({ length: 8 }, (_, i) => ({

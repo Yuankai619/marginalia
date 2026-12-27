@@ -34,37 +34,64 @@ export function ConnectDialog({
 const claudeReady = (accounts: Account[]) =>
   accounts.some((item) => item.provider === "claude" && item.loggedIn);
 
+/** Whether Claude can be used: null until the accounts have answered. */
+export type ClaudeState = "ready" | "missing" | "unknown" | null;
+
 /** Shown before work that needs Claude when nobody is logged in, instead of letting the job fail later. */
 export function ConnectNotice({
-  onReady,
+  onState,
 }: {
-  /** Told whether Claude can be used; stays silent while that is unknown. */
-  onReady?: (ready: boolean) => void;
+  onState: (state: ClaudeState) => void;
 }) {
-  const [accounts, setAccounts] = useState<Account[] | null>(null);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [state, setState] = useState<ClaudeState>(null);
   const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
   const [open, setOpen] = useState(false);
   const load = useCallback(async () => {
+    setChecking(true);
     try {
       const next = await data.accounts();
       setAccounts(next);
       setError(null);
-      onReady?.(claudeReady(next));
+      setState(claudeReady(next) ? "ready" : "missing");
     } catch (reason) {
       setError(errorMessage(reason));
+      // Not being able to ask says nothing about the login; an earlier answer still stands.
+      setState((old) => old ?? "unknown");
+    } finally {
+      setChecking(false);
     }
-  }, [onReady]);
+  }, []);
   useEffect(() => void load(), [load]);
-  if (!accounts || claudeReady(accounts)) return null;
+  useEffect(() => onState(state), [onState, state]);
+  if (state === null || state === "ready") return null;
+  const unknown = state === "unknown";
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[8px] bg-warning/10 px-3 py-2.5 text-[0.8125rem]">
+    <div
+      role={unknown ? "alert" : undefined}
+      className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[8px] bg-warning/10 px-3 py-2.5 text-[0.8125rem]"
+    >
       <CircleAlert className="size-4 shrink-0 text-warning" aria-hidden />
       <span className="min-w-0 flex-1 basis-40">
-        寫筆記要用你的 Claude 帳號，這台電腦還沒登入。
+        {unknown
+          ? `還無法確認 Claude 帳號：${error}`
+          : "寫筆記要用你的 Claude 帳號，這台電腦還沒登入。"}
       </span>
-      <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-        連上 Claude
-      </Button>
+      {unknown ? (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={checking}
+          onClick={() => void load()}
+        >
+          {checking ? "檢查中…" : "重新檢查"}
+        </Button>
+      ) : (
+        <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+          連上 Claude
+        </Button>
+      )}
       <ConnectDialog
         open={open}
         onOpenChange={setOpen}

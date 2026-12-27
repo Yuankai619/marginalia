@@ -15,6 +15,9 @@ import { useStored } from "@/lib/use-stored";
 import { cn } from "@/lib/utils";
 import { formatTime } from "@/lib/video";
 
+/** Where playback was, so a player that moves to another part of the page carries on. */
+export type PlayerState = { target: VideoTime; time: number; paused: boolean };
+
 /** Lecture player, floating or docked. Reports where it is so the editor can insert the current time. */
 export function VideoPlayer({
   target,
@@ -24,6 +27,8 @@ export function VideoPlayer({
   onProgress,
   captions,
   docked,
+  compact,
+  memory,
   inset = 0,
 }: {
   captions: Transcript[];
@@ -35,6 +40,9 @@ export function VideoPlayer({
   onProgress?: (at: VideoTime | null) => void;
   /** Phones: part of the page instead of floating over it. */
   docked?: boolean;
+  /** Docked above an editor: lower, to leave room for the text. */
+  compact?: boolean;
+  memory?: React.RefObject<PlayerState | null>;
   /** Width kept free on the right, so the player never covers the assistant's input box. */
   inset?: number;
 }) {
@@ -70,11 +78,25 @@ export function VideoPlayer({
   const seek = () => {
     const element = video.current;
     if (!element?.readyState) return;
-    element.currentTime = target.time;
+    const last = memory?.current;
+    if (last?.target === target) {
+      element.currentTime = last.time;
+      if (last.paused) return;
+    } else element.currentTime = target.time;
     void element.play().catch(() => toast("按播放鍵開始播放"));
   };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `memory` is read, never waited for
   useEffect(seek, [target]);
   useEffect(() => () => onProgress?.(null), [onProgress]);
+  const remember = (paused?: boolean) => {
+    const element = video.current;
+    if (memory && element?.readyState)
+      memory.current = {
+        target,
+        time: element.currentTime,
+        paused: paused ?? element.paused,
+      };
+  };
   return (
     <aside
       aria-label="上課錄影"
@@ -155,7 +177,11 @@ export function VideoPlayer({
             event.currentTarget.defaultPlaybackRate = playbackRate;
             setRate(playbackRate);
           }}
+          onPlay={() => remember(false)}
+          onPause={() => remember(true)}
+          onSeeked={() => remember()}
           onTimeUpdate={(event) => {
+            remember();
             // timeupdate fires ~4×/s; the reader only needs whole seconds (timestamps are whole seconds).
             const time = Math.floor(event.currentTarget.currentTime);
             if (time === reported.current) return;
@@ -166,7 +192,8 @@ export function VideoPlayer({
           onError={() => setFailed(true)}
           className={cn(
             "block w-full bg-black",
-            docked ? "aspect-video max-h-[40dvh]" : "aspect-video",
+            "aspect-video",
+            docked && (compact ? "max-h-[20dvh]" : "max-h-[40dvh]"),
           )}
         >
           {track && (

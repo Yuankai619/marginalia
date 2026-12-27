@@ -538,16 +538,8 @@ span.timestamp {
     opacity: 0.6;
   }
   .rise-in,
-  /* Quick loads finish before this shows, so paging through slides does not flash a loader. */
-@keyframes appear-late {
-  from {
-    opacity: 0;
-  }
-}
-.appear-late {
-  animation: appear-late 200ms 250ms both;
-}
-.line-loader-bar {
+  .appear-late,
+  .line-loader-bar {
     animation: none;
   }
 }

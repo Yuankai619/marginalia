@@ -4,7 +4,8 @@ import { type MenuAction, MoreMenu } from "@/components/ui/menu";
 import type { Video } from "@/lib/types";
 
 const duration = (seconds: number) => {
-  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (Math.round(seconds) < 60) return `${Math.max(1, Math.round(seconds))} 秒`;
+  const minutes = Math.round(seconds / 60);
   const hours = Math.floor(minutes / 60);
   return hours ? `${hours} 小時 ${minutes % 60} 分` : `${minutes} 分鐘`;
 };

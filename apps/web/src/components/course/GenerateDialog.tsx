@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
-import { ConnectNotice } from "@/components/agent/ConnectDialog";
+import { useEffect, useRef, useState } from "react";
+import {
+  type ClaudeState,
+  ConnectNotice,
+} from "@/components/agent/ConnectDialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -31,24 +34,28 @@ export function GenerateDialog({
     false,
     (value) => typeof value === "boolean",
   );
-  const [ready, setReady] = useState(true);
+  const [claude, setClaude] = useState<ClaudeState>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const onReady = useCallback((value: boolean) => setReady(value), []);
+  const starting = useRef(false); // a second click can come before the button is drawn disabled
   // Pick the defaults when the dialog opens; later re-renders of the page must not reset the reader's choice.
   // biome-ignore lint/correctness/useExhaustiveDependencies: decks is read once per opening
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setClaude(null);
     const unfinished = decks.filter(
       (deck) =>
         !deck.rendered ||
+        deck.stale ||
         deck.noteCount === undefined ||
         deck.noteCount < deck.slideCount,
     );
     setSelected((unfinished.length ? unfinished : decks).map(({ id }) => id));
   }, [open]);
   const start = async () => {
+    if (starting.current) return;
+    starting.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -61,6 +68,7 @@ export function GenerateDialog({
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
+      starting.current = false;
       setBusy(false);
     }
   };
@@ -74,10 +82,10 @@ export function GenerateDialog({
             {hasVideos
               ? "錄影會先轉成文字，再逐頁寫筆記。兩小時的錄影大約要半小時以上。"
               : "依投影片內容逐頁寫筆記。"}
-            已有的筆記不會被改掉，離開這一頁也會繼續做。
+            你編輯過的筆記會保留，離開這一頁也會繼續做。
           </DialogDescription>
         </div>
-        {open && <ConnectNotice onReady={onReady} />}
+        {open && <ConnectNotice onState={setClaude} />}
         <fieldset className="min-w-0">
           <legend className="sr-only">要產生筆記的投影片</legend>
           <label className="flex items-center gap-2.5 px-3.5 pb-1.5 text-[0.75rem] text-muted-foreground">
@@ -144,10 +152,10 @@ export function GenerateDialog({
             取消
           </Button>
           <Button
-            disabled={!selected.length || busy || !ready}
+            disabled={!selected.length || busy || claude !== "ready"}
             onClick={() => void start()}
           >
-            {busy ? "開始中…" : "開始產生"}
+            {busy ? "開始中…" : claude ? "開始產生" : "確認帳號中…"}
           </Button>
         </div>
       </DialogContent>

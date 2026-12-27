@@ -11,12 +11,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { AppShell } from "@/components/AppShell";
 import { TrashList } from "@/components/course/TrashList";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Field } from "@/components/ui/input";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { data } from "@/lib/data";
@@ -57,7 +52,6 @@ function CreateCourse({
         <form onSubmit={submit} className="grid gap-4">
           <div className="grid gap-1.5">
             <DialogTitle>新增課程</DialogTitle>
-            <DialogDescription>下一步加入投影片和上課錄影。</DialogDescription>
           </div>
           <Field
             label="課程名稱"
@@ -117,7 +111,8 @@ export function Courses() {
               投影片、錄影和筆記放在一起讀
             </p>
           </div>
-          {data.editable && (
+          {/* The empty page has its own, in the middle of it. */}
+          {data.editable && (!!courses?.length || error) && (
             <Button onClick={() => setCreating(true)}>
               <Plus /> 新增課程
             </Button>
