@@ -567,3 +567,107 @@ Never call a paid API with a key. All model calls go through the user's own logg
 - Codex: `codex exec` with the chosen `CODEX_HOME`.
 
 Speech-to-text runs locally (faster-whisper). Slide/video alignment is local numpy. Neither costs tokens.
+
+## Local recording and speakers (v1)
+
+The web and desktop clients use the same HTTP protocol. Local mode only, same Host and Origin
+checks as course writes. Times are seconds from the start of playback, intervals are half-open,
+dates are ISO 8601 with offset. Recording and voiceprint ids are opaque 32 lowercase hex characters.
+Titles and names are trimmed, nonempty, at most 120 characters. No client supplies a filename,
+a filesystem path, a speaker embedding or a model URL. The default course is created on start.
+
+### Capture, recovery and processing
+
+| Method | Path | Body or query | Result |
+| --- | --- | --- | --- |
+| POST | `/api/recordings` | JSON `{kind:"audio"\|"video", format:"webm"\|"mp4"\|"wav", course?:string\|null, title?:string}` | Recording, initially `recording`. Omit course or pass null for a new course titled like the recording. Omit title for a dated title. |
+| GET | `/api/recordings` | optional `?course=<id>` | Recording[], newest first, including unfinished sessions |
+| GET | `/api/recordings/{r}` | | Recording |
+| PUT | `/api/recordings/{r}/chunks/{index}` | raw bytes, `application/octet-stream`, 1 byte to 16 MiB inclusive | `{nextChunk,bytes}` after durable storage |
+| POST | `/api/recordings/{r}/finish` | JSON `{chunks:integer}`, total including the last flush | Recording with background job. Also retries failed or interrupted processing. |
+| PATCH | `/api/recordings/{r}` | JSON `{title?:string,course?:string}` | Recording. Rename or move to an existing course after completion. Rename the course separately with the existing course PUT. |
+| DELETE | `/api/recordings/{r}` | | 204, discard an unfinished capture before processing |
+| GET | `/api/recordings/{r}/result` | | Result, when ready |
+
+Example Recording (all fields present, `video`, `mediaUrl` and `job` nullable):
+
+```json
+{
+  "id":"7a821ffc52934fcc8db7ef92a826ce11", "course":"networks", "title":"網路實驗",
+  "kind":"video", "format":"webm", "createdAt":"2026-12-28T14:20:30+08:00",
+  "state":"ready", "nextChunk":5, "bytes":912345,
+  "job":"e21b770ceacb4ee294b26725e34fd932",
+  "video":"rec-7a821ffc52934fcc8db7ef92a826ce11",
+  "mediaUrl":"/files/networks/materials/rec-7a821ffc52934fcc8db7ef92a826ce11.webm"
+}
+```
+
+- Capture one continuous muxed stream with synchronized timestamps. Mix microphone and shared
+  sound into **one** audio track. Send WebM (Opus, optional VP8/VP9), fragmented MP4 (AAC,
+  optional H.264), or PCM16 WAV (audio only). Split the bytes, including the header once,
+  in order from index 0. A chunk need not decode by itself. Never append another container
+  after restarting a capture device. Finalize the available prefix and start a new recording.
+- Keep a persistent FIFO on the client until each PUT succeeds. Retry the same bytes at the
+  same index after a lost response. While recording, duplicates with identical contents are
+  idempotent. Conflicting bytes, gaps and finish counts differing from `nextChunk` return 409.
+  On reconnect, GET the recording, replay outstanding chunks, flush the encoder, then finish.
+  After a crash, recover the last contiguous prefix. The last incomplete media packet may be lost.
+  Show source-specific meters before capture. Missing shared audio must be explicit.
+- `recording → processing → ready`, or `processing → failed` on error, cancellation or restart.
+  Repeating finish with the same count while processing or ready returns current state.
+  Use GET recording to poll, and standard `/api/jobs/{job}` or SSE for progress of kind
+  `recording`. Finish serializes with the existing CPU jobs. No slide deck, model login or
+  voiceprint is required. Rejected inputs return 422 (413 for oversize), missing ids 404,
+  wrong state or unsafe move 409. Errors follow the existing detail envelope.
+- Output is seekable WebM or MP4 for video and M4A for audio. Use `mediaUrl` with HTTP Range.
+  The stable `video` id is registered in the usual manifest. Moving preserves that id and
+  transcript. Move before aligning or citing the recording. The server refuses moves with
+  existing alignment references. Scan, align and generate notes normally after adding slides.
+
+### Result, corrections and optional enrollment
+
+```json
+{
+  "speakers":[
+    {"id":"s1","name":"說話者 1","role":"老師","roleInferred":true,
+     "match":"unknown","voiceprint":null,"canEnroll":true}
+  ],
+  "segments":[
+    {"start":0.4,"end":4.8,"text":"今天談 TCP。","speaker":"s1","uncertain":null},
+    {"start":4.8,"end":5.4,"text":"好。","speaker":null,"uncertain":"short"}
+  ]
+}
+```
+
+Speaker ids are scoped to a recording. Roles are editable free text (up to 40 characters,
+empty allowed). A proposed role is a heuristic. `uncertain` is null or one of `overlap`,
+`short`, `ambiguous`, with null speaker on uncertain text. `match` is `unknown` (no match),
+`uncertain` (insufficient separation or evidence), `automatic`, or `manual`.
+`voiceprint` is an id or null. Only explicit enrollment persists a voice embedding.
+
+| Method | Path | Body | Result |
+| --- | --- | --- | --- |
+| PATCH | `/api/recordings/{r}/speakers/{s}` | `{name?:string,role?:string,enroll?:boolean}` | Result. Name edits apply to this session. Pass a name and `enroll:true` to also create a library entry, only when `canEnroll`. |
+| GET | `/api/voiceprints` | | Voiceprint[] |
+| PATCH | `/api/voiceprints/{p}` | `{name:string}` | Voiceprint |
+| POST | `/api/voiceprints/{p}/merge` | `{source:string}` | Voiceprint. Keep p and its name, combine samples and remove source. |
+| DELETE | `/api/voiceprints/{p}` | | 204. Delete the stored embeddings. Historical recording labels and original media remain. |
+
+Voiceprint is `{id,name,createdAt,samples:integer}`. A library rename applies to future
+matches. Results are snapshots. Deleted or merged-away references resolve to null.
+Never expose vectors, samples of speech or similarity matrices through the library API.
+
+### Files
+
+- Under `MARGINALIA_COURSES/.recordings/`, outside every course, each `<r>/` contains
+  `session.json` (recording metadata and processing checkpoints), `chunks/<index>`
+  (binary upload, removed after successful media publication), and `result.json`
+  (Result and clean time ranges for opt-in enrollment). No per-recording vector cache.
+- `voiceprints.json` in this same private root holds versioned model-specific records,
+  each with metadata and an array of unit vectors. Restrict access to the owner. Replace
+  atomically on edits and deletion. Never log vectors or send them to a model service,
+  course agent, static export, or client. Model weights are cached separately outside git.
+- Normal course `materials/rec-<r>.<ext>` and `generated/videos/rec-<r>/transcript.json`
+  keep the existing fingerprint and segment contract. Word timings may be stored for
+  attribution. Public export still allowlists only start, end and text per segment.
+  As with any course, review transcript text before choosing to publish it.
