@@ -166,7 +166,8 @@ cargo test --workspace --locked
 
 ### 發佈前要準備的金鑰與憑證
 
-這些都要由擁有者產生，放進 GitHub 的 `release` environment 或 repository secrets，不要進版控。
+這些都要由擁有者產生，不要進版控。`MARGINALIA_UPDATE_SECRET_KEY` 放在 GitHub 的 `release` environment；其他的放在
+repository 層級的 variables 和 secrets，因為建置的工作不在那個 environment 裡，讀不到放在裡面的值。
 
 | 名稱 | 種類 | 用途 | 沒有的話 |
 | --- | --- | --- | --- |
