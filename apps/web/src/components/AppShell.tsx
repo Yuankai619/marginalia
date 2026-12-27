@@ -2,6 +2,7 @@ import { ChevronLeft, ChevronRight, Moon, Sun } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { LogoutButton } from "@/components/LogoutButton";
+import { SessionNotice } from "@/components/SessionNotice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
@@ -136,6 +137,7 @@ export function AppShell({
           <LogoutButton />
         </div>
       </header>
+      <SessionNotice />
       {children}
     </div>
   );

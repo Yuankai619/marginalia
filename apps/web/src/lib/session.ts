@@ -1,21 +1,30 @@
 // Deployments can put a login in front of the backend (docs/architecture.md, Login). Local development has none.
-let leaving = false;
+let expired = false;
+const listeners = new Set<() => void>();
 
-/** `fetch` for the local API: when the session has expired, reading data leads back to the login page. */
+export const sessionExpired = () => expired;
+
+export function onSessionChange(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/**
+ * Every request to the backend reports its status here, however it was sent. An expired session shows a notice
+ * (SessionNotice) and nothing else: leaving the page could lose a draft or cut off a recording.
+ */
+export function reportStatus(status: number) {
+  if (expired === (status === 401)) return;
+  expired = !expired;
+  for (const listener of listeners) listener();
+}
+
+/** `fetch` for the local API. */
 export async function apiFetch(path: string, init?: RequestInit) {
   const response = await fetch(path, init);
-  // Failed writes keep the page, so a draft is not lost; the server's message says what to do.
-  if (
-    response.status === 401 &&
-    !leaving &&
-    (init?.method ?? "GET") === "GET"
-  ) {
-    leaving = true; // ask once: a page with an unsaved draft may refuse to leave
-    const { pathname, search } = window.location;
-    window.location.assign(
-      `/login?next=${encodeURIComponent(pathname + search)}`,
-    );
-  }
+  reportStatus(response.status);
   return response;
 }
 
@@ -26,6 +35,9 @@ export async function loginEnabled(): Promise<boolean> {
 
 export async function logout() {
   const response = await fetch("/logout", { method: "POST" });
-  if (!response.ok) throw new Error("登出失敗，請再試一次");
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => null))?.detail;
+    throw new Error(detail || "登出失敗，請再試一次");
+  }
   window.location.assign("/login");
 }
