@@ -70,12 +70,16 @@ def use(device: str) -> None:
     global _device
     _device = device
     session.cache_clear()
+    # On CUDA it warns about every layer for every clip, which buries the server log.
+    ort.set_default_logger_severity(3)
 
 
 @lru_cache(maxsize=2)
 def session(name: str) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
+    if _device != "auto":
+        opts.log_severity_level = 3
     # On a shared GPU the server process itself must never hold graphics memory.
     device = "cpu" if _device == "auto" and config.GPU else _device
     providers = ["CPUExecutionProvider"]
