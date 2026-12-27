@@ -47,7 +47,12 @@ impl Export {
         if !self.reader.join("index.html").is_file() {
             return Err("這個版本沒有附上網站檔案".into());
         }
-        let out = fresh_folder(parent, &self.course).map_err(|error| format!("無法在這裡建立資料夾：{error}"))?;
+        // The backend refuses to write through links, and the folder the user picked may be behind one. Windows
+        // would answer with a `\\?\` path, which other programs do not all take.
+        let parent = if cfg!(unix) { parent.canonicalize() } else { Ok(parent.to_owned()) };
+        let out = parent
+            .and_then(|parent| fresh_folder(&parent, &self.course))
+            .map_err(|error| format!("無法在這裡建立資料夾：{error}"))?;
         let result = self.fill(&out);
         if result.is_err()
             && let Err(error) = fs::remove_dir_all(&out)
@@ -319,6 +324,14 @@ mod tests {
         assert!(!out.join("files").exists() && fs::read_to_string(out.join("index.html")).unwrap() == "/x/");
         assert!(export("missing").run(dir.path()).is_err());
         assert!(!dir.path().join("missing-site").exists());
+        #[cfg(unix)]
+        {
+            let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+            fs::create_dir(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            export("demo").run(&link).unwrap();
+            assert!(real.join("demo-site/data/courses.json").is_file());
+        }
     }
 
     #[test]
