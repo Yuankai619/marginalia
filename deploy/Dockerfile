@@ -4,7 +4,7 @@ WORKDIR /src
 RUN npm install --global pnpm@10.17.0
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json apps/web/
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile --filter @marginalia/web
 COPY apps/web apps/web
 # `pnpm build` makes the read-only static site; this one talks to the backend.
 RUN cd apps/web && pnpm exec tsc -b && VITE_MARGINALIA_MODE=local pnpm exec vite build
