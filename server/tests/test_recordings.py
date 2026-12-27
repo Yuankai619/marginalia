@@ -209,7 +209,7 @@ def test_recording_job_move_enroll_recognize_and_export(root, tmp_path, monkeypa
         assert "vectors" not in c.get("/api/jobs").text
         out = tmp_path / "export"
         export_courses(out)
-        public = "".join(p.read_text() for p in out.rglob("*.json"))
+        public = "".join(p.read_text("utf-8") for p in out.rglob("*.json"))
         assert "大家打開課本" in public
         assert all(
             field not in public
