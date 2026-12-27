@@ -23,6 +23,8 @@ VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".m4v"}
 AUDIO_EXTS = {".m4a", ".mp3", ".wav"}
 
 WHISPER_MODEL = os.environ.get("MARGINALIA_WHISPER_MODEL", "large-v3-turbo")
+# Exact Hugging Face commit of the model; when set, it must already be downloaded.
+WHISPER_REVISION = os.environ.get("MARGINALIA_WHISPER_REVISION") or None
 WHISPER_THREADS = int(os.environ.get("MARGINALIA_WHISPER_THREADS", max(1, (os.cpu_count() or 4) - 2)))
 # Shared GPU server: run speech models in a child process on CUDA, with a CPU fallback (see gpu.py).
 GPU = os.environ.get("MARGINALIA_GPU") == "1"

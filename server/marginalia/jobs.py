@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import align, config, ingest, slides, transcribe
+from . import align, cancel, config, ingest, slides, transcribe
 from .course_access import check_course
 from .llm.accounts import SignedOut, raise_if_signed_out
 from .store import Course, list_courses, read_json, write_json
@@ -211,6 +211,12 @@ class JobRunner:
         self._checkpoint(job)
         params = job["params"]
         kind = job["kind"]
+        cancel.install(lambda: self._checkpoint(job))
+
+        def checked(fraction: float, message: str) -> None:
+            self._checkpoint(job)
+            progress(fraction, message)
+
         if kind == "scan":
             await asyncio.to_thread(ingest.scan, course)
         elif kind == "exam":
@@ -219,14 +225,10 @@ class JobRunner:
 
             options = params.get("options") or {}
 
-            def exam_progress(fraction: float, message: str) -> None:
-                self._checkpoint(job)
-                progress(fraction, message)
-
             engine = Engine(options.get("account") or "claude", options.get("model"), options.get("effort"))
             return await asyncio.to_thread(
                 run.generate_exam, course, options["exam"], parts=options.get("parts"),
-                force=bool(options.get("force")), engine=engine, progress=exam_progress,
+                force=bool(options.get("force")), engine=engine, progress=checked,
             )  # fmt: skip
         elif kind == "render":
             decks = params.get("decks") or [d["id"] for d in course.manifest()["decks"]]
@@ -236,7 +238,7 @@ class JobRunner:
                     slides.render_deck,
                     course,
                     deck,
-                    lambda f, m, n=n: progress((n - 1 + f) / len(decks), m),
+                    lambda f, m, n=n: checked((n - 1 + f) / len(decks), m),
                 )
         elif kind == "align":
             videos = params.get("videos") or [
@@ -247,7 +249,7 @@ class JobRunner:
                 await asyncio.to_thread(
                     align.align_course,
                     course,
-                    lambda f, m, n=n: progress((n - 1 + f) / len(videos), m),
+                    lambda f, m, n=n: checked((n - 1 + f) / len(videos), m),
                     [video],
                 )
         elif kind == "transcribe":
@@ -260,20 +262,16 @@ class JobRunner:
                     transcribe.transcribe_video,
                     course,
                     video,
-                    lambda f, m, n=n: progress((n - 1 + f) / len(videos), m),
+                    lambda f, m, n=n: checked((n - 1 + f) / len(videos), m),
                 )
         elif kind == "pipeline":
             module = importlib.import_module("marginalia.pipeline")
-
-            def pipeline_progress(fraction: float, message: str) -> None:
-                self._checkpoint(job)
-                progress(fraction, message)
 
             await asyncio.to_thread(
                 module.process,
                 course,
                 decks=params.get("decks"),
-                progress=pipeline_progress,
+                progress=checked,
             )
         else:
             module_name = (
@@ -299,7 +297,7 @@ class JobRunner:
                         fn,
                         course,
                         deck,
-                        progress=lambda f, m, n=n: progress((n - 1 + f) / len(decks), m),
+                        progress=lambda f, m, n=n: checked((n - 1 + f) / len(decks), m),
                         **{**params.get("options", {}), "slides": params.get("slides")},
                     )
                 except Exception as exc:

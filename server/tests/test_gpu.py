@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import multiprocessing
 import os
 import signal
 import threading
@@ -7,7 +9,8 @@ import time
 
 import pytest
 
-from marginalia import config, gpu, media, transcribe
+from marginalia import cancel, config, gpu, media, transcribe
+from marginalia.jobs import JobRunner
 from marginalia.store import read_json
 
 
@@ -150,3 +153,77 @@ def test_transcript_from_a_fallback_has_no_duplicates(course, monkeypatch):
     assert [s["text"] for s in saved["segments"]] == ["first", "second"]
     assert saved["duration"] == 8.0
     assert any("處理器" in message for message in messages)
+
+
+def one_line(device, *_):
+    yield "info", "en", 8.0
+    yield "segment", 0.0, 2.0, "written after cancel"
+
+
+def silent(device, *_):
+    time.sleep(60)
+    yield "info", "en", 8.0
+
+
+@pytest.fixture
+def recording(course, monkeypatch):
+    monkeypatch.setattr(config, "GPU", True)
+    monkeypatch.setattr(media, "extract_audio", lambda source, wav, root: wav.parent.mkdir(parents=True, exist_ok=True))
+    (course.materials / "a.mp4").write_bytes(b"x")
+    course.save_manifest({"decks": [], "videos": [{"id": "a", "source": "materials/a.mp4"}]})
+    return course
+
+
+async def cancel_when(runner, course, message):
+    job = await runner.create(course, "transcribe")
+    task = runner.tasks[job["id"]]
+    for _ in range(200):
+        if message in runner.get(job["id"])["message"]:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError(runner.get(job["id"]))
+    await runner.cancel(job["id"])
+    return job["id"], task
+
+
+def test_cancelled_while_queued_for_the_gpu_never_starts(recording, monkeypatch):
+    monkeypatch.setattr(transcribe, "_decode", one_line)
+    started = []
+    monkeypatch.setattr(gpu, "_items", lambda *args: started.append(args) or iter(()))
+
+    async def run():
+        runner = JobRunner()
+        with gpu._exclusive(lambda: None):
+            job, task = await cancel_when(runner, recording, "排隊")
+            await asyncio.wait_for(asyncio.shield(task), 10)  # stops without waiting for the card
+        return runner.get(job)
+
+    assert asyncio.run(run())["state"] == "cancelled"
+    assert not started
+    assert recording.transcript("a") is None
+
+
+def test_cancelling_a_silent_model_stops_it_soon(recording, monkeypatch):
+    monkeypatch.setattr(transcribe, "_decode", silent)
+
+    async def run():
+        runner = JobRunner()
+        job, task = await cancel_when(runner, recording, "載入")
+        started = time.monotonic()
+        await asyncio.wait_for(asyncio.shield(task), 30)
+        return runner.get(job), time.monotonic() - started
+
+    job, seconds = asyncio.run(run())
+    assert job["state"] == "cancelled"
+    assert seconds < 15
+    assert recording.transcript("a") is None
+    assert not multiprocessing.active_children()
+
+
+def test_result_is_not_committed_after_a_cancel(recording, monkeypatch):
+    monkeypatch.setattr(gpu, "run", lambda *_, on_item, **__: on_item(("segment", 0, 1, "x")) or "cuda")
+    monkeypatch.setattr(cancel, "checkpoint", lambda: (_ for _ in ()).throw(asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        transcribe.transcribe_video(recording, "a")
+    assert recording.transcript("a") is None

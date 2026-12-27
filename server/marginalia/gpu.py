@@ -1,9 +1,10 @@
 """Run model work on a shared GPU without letting it take the server down.
 
-Only used when config.GPU is set (MARGINALIA_GPU=1). Each run gets its own child process: the model is loaded when the work starts, and
-the driver takes back every byte of its memory when the process ends, however it ends. A lock file keeps it to one
-GPU run at a time, including runs started from the CLI. When the card has no room the work waits and retries, and
-after that, or when CUDA is unusable, it runs on the CPU.
+Only used when config.GPU is set (MARGINALIA_GPU=1). Each run gets its own child process: the model is loaded when the
+work starts, and the driver takes back every byte of its memory when the process ends, however it ends. A lock file
+keeps it to one GPU run at a time, including runs started from the CLI. When the card has no room the work waits and
+retries, and after that, or when CUDA is unusable, it runs on the CPU. A cancelled job stops within about a second,
+whether it is waiting, loading or decoding.
 """
 
 from __future__ import annotations
@@ -19,10 +20,13 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from . import cancel
+
 log = logging.getLogger("uvicorn.error")
 
 RETRIES = 4  # attempts on the GPU before giving up on it
 RETRY_SECONDS = 30.0
+POLL_SECONDS = 0.5  # how often waiting work looks for a cancelled job
 MEMORY_ERRORS = ("out of memory", "cublas_status_alloc_failed", "memory allocation")
 
 
@@ -38,14 +42,18 @@ class WorkFailed(RuntimeError):
 def _exclusive(on_wait: Callable[[], None]) -> Iterator[None]:
     path = Path(os.environ.get("MARGINALIA_GPU_LOCK") or Path(tempfile.gettempdir()) / f"marginalia-gpu-{os.getuid()}.lock")
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    waiting = False
     try:
         while True:
+            cancel.checkpoint()
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                on_wait()  # may raise to cancel
-                time.sleep(1)
+                if not waiting:
+                    on_wait()
+                    waiting = True
+                time.sleep(POLL_SECONDS)
         yield
     finally:
         os.close(fd)
@@ -63,6 +71,7 @@ def _child(pipe, work: Callable[..., Iterator[Any]], device: str, args: tuple) -
 
 
 def _items(work: Callable[..., Iterator[Any]], device: str, args: tuple) -> Iterator[Any]:
+    cancel.checkpoint()
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(target=_child, args=(sender, work, device, args), daemon=True)
@@ -71,6 +80,9 @@ def _items(work: Callable[..., Iterator[Any]], device: str, args: tuple) -> Iter
     finished = False
     try:
         while True:
+            cancel.checkpoint()
+            if not receiver.poll(POLL_SECONDS):  # also true once the child is gone; recv() then raises EOFError
+                continue
             try:
                 kind, value = receiver.recv()
             except EOFError:
@@ -114,10 +126,11 @@ def run(
             if not exc.out_of_memory:
                 break
         if attempt < RETRIES:
+            on_wait()
             until = time.monotonic() + RETRY_SECONDS
             while time.monotonic() < until:
-                on_wait()
-                time.sleep(1)
+                cancel.checkpoint()
+                time.sleep(min(POLL_SECONDS, RETRY_SECONDS))
     log.warning("Falling back to the CPU")
     on_start("cpu")
     with closing(_items(work, "cpu", args)) as items:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterator
 
-from . import config, media
+from . import cancel, config, media
 from .store import Course, read_json, unlink_output, write_json
 
 Progress = Callable[[float, str], None]
@@ -31,7 +31,9 @@ def _decode(device: str, wav: str, model_name: str, threads: int, prompt: str) -
     from faster_whisper import WhisperModel
 
     compute_type = "int8_float16" if device == "cuda" else "int8"
-    model = WhisperModel(model_name, device=device, compute_type=compute_type, cpu_threads=threads)
+    # A pinned revision was downloaded and verified beforehand (deploy/fetch_model.py); never swap it at run time.
+    pinned = {"revision": config.WHISPER_REVISION, "local_files_only": True} if config.WHISPER_REVISION else {}
+    model = WhisperModel(model_name, device=device, compute_type=compute_type, cpu_threads=threads, **pinned)
     segments, info = model.transcribe(
         wav,
         multilingual=True,
@@ -77,6 +79,7 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
 
     def receive(item: tuple) -> None:
         nonlocal language, total
+        cancel.checkpoint()
         if item[0] == "info":
             language, total = item[1], item[2] or total
             return
@@ -103,6 +106,7 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
         start("auto")
         for item in _decode("auto", *args):
             receive(item)
+    cancel.checkpoint()  # a cancelled job must not replace the transcript
     out = {"model": model_name, "language": language, "duration": total, "segments": segs, "sourceFingerprint": fingerprint}
     write_json(transcript, out)
     unlink_output(partial)
