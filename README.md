@@ -23,7 +23,7 @@ The interface, generated notes, and agent replies use Traditional Chinese (Taiwa
 
 ## Desktop app
 
-`apps/desktop` is a native app (Rust + GPUI) with the same features, which starts the local backend by itself. Courses stay on your computer; writing notes, exam prep and the assistant send the related content to the Claude or Codex account you are signed in to. There is no release yet: [docs/desktop.md](docs/desktop.md) explains how to build it, and [docs/desktop-parity.md](docs/desktop-parity.md) compares it with the web app.
+`apps/desktop` is a native app (Rust + GPUI) with the web app's features except recording and speaker recognition, which starts the local backend by itself. Courses stay on your computer; writing notes, exam prep and the assistant send the related content to the Claude or Codex account you are signed in to. There is no release yet: [docs/desktop.md](docs/desktop.md) explains how to build it, and [docs/desktop-parity.md](docs/desktop-parity.md) compares it with the web app.
 
 ![The desktop app with synthetic demo content: slide, note and study assistant side by side](docs/images/desktop.png)
 
