@@ -41,6 +41,19 @@ jobs:
           fi
           exit "$status"
 
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Lint scripts
+        run: shellcheck deploy/*.sh
+      - name: Build image
+        run: docker build --file deploy/Dockerfile --tag marginalia:ci .
+      - name: Smoke test
+        run: deploy/smoke.sh marginalia:ci
+
   web:
     runs-on: ubuntu-latest
     steps:

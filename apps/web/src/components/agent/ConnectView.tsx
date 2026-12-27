@@ -86,10 +86,13 @@ export function ConnectView({
             {!account.loggedIn && (
               <div className="mt-2.5 flex flex-col gap-1.5">
                 <p className="flex items-center gap-1 text-[11.5px] text-muted-foreground">
-                  <Terminal className="size-3" aria-hidden /> 在終端機執行：
+                  <Terminal className="size-3" aria-hidden />
+                  {account.loginCommand
+                    ? "在伺服器的安裝資料夾執行："
+                    : "在終端機執行："}
                 </p>
                 <code className="block overflow-x-auto rounded-[5px] bg-muted px-2 py-1.5 font-mono text-[11.5px] whitespace-nowrap select-all">
-                  {LOGIN[account.provider]}
+                  {account.loginCommand ?? LOGIN[account.provider]}
                 </code>
               </div>
             )}

@@ -35,7 +35,7 @@ compose() {
 
 check_image() {
   [[ "$1" == marginalia:* ]] || die "The image must be named marginalia:<version>."
-  docker image inspect "$1" >/dev/null 2>&1 || die "Image $1 is not loaded. Run: docker load < image.tar.gz"
+  docker image inspect "$1" >/dev/null 2>&1 || die "Image $1 is not loaded. Run: docker load --input marginalia.tar"
 }
 
 wait_healthy() {

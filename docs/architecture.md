@@ -229,7 +229,7 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | GET | `/api/jobs/{id}` | | job |
 | POST | `/api/jobs/{id}/cancel` | | job |
 | GET | `/api/events` | SSE | `event: job` `data: job` on every progress change |
-| GET | `/api/agents/accounts` | | `[{id, provider:"claude"|"codex", label, plan?, loggedIn, models:[{id,label}], efforts:[...]}]` |
+| GET | `/api/agents/accounts` | | `[{id, provider:"claude"|"codex", label, plan?, loggedIn, models:[{id,label}], efforts:[...], loginCommand?}]` |
 | POST | `/api/agents/chat` | see below | SSE stream |
 | GET | `/api/courses/{c}/chats` | | `[{id,title,mode,updatedAt}]` |
 | GET | `/api/courses/{c}/chats/{id}` | | `{id,title,mode,messages}` |
@@ -575,6 +575,7 @@ desktop app behave as before.
 | `MARGINALIA_AUTH_PASSWORD_FILE` | Require a login. The server refuses to start if the file is missing or holds fewer than 16 characters. |
 | `MARGINALIA_WEB_DIST` | Serve this web build; unknown paths outside `/api`, `/files` and `/assets` return `index.html`. |
 | `MARGINALIA_MIN_FREE_GB` | Refuse request bodies (507) that would leave less free space on the courses disk. Bodies need a `Content-Length` (411). |
+| `MARGINALIA_CLAUDE_LOGIN_COMMAND` | Adds `loginCommand` to the Claude account, shown in place of `claude auth login`. |
 | `MARGINALIA_GPU=1` | Run speech models through `gpu.py`. |
 
 ### Login

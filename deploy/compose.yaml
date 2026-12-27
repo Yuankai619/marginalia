@@ -9,6 +9,7 @@ services:
     ports:
       - "127.0.0.1:${MARGINALIA_PORT:?}:8765" # reach it through an SSH tunnel; never publish on another address
     environment:
+      MARGINALIA_CLAUDE_LOGIN_COMMAND: ./marginalia.sh claude-login
       MARGINALIA_MIN_FREE_GB: ${MARGINALIA_MIN_FREE_GB:-20}
       MARGINALIA_WHISPER_THREADS: ${MARGINALIA_CPUS:-8}
       OMP_NUM_THREADS: ${MARGINALIA_CPUS:-8}

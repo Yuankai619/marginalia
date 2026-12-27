@@ -9,10 +9,11 @@ Requirements on the server: x86-64 Linux, Docker with Compose v2, membership of 
 On your own computer, from a clean checkout:
 
 ```sh
-deploy/build.sh marginalia.tar.gz        # prints the image name, marginalia:<commit>
+deploy/build.sh marginalia.tar           # prints the image name, marginalia:<commit>
 ssh SERVER 'mkdir -p -m 700 ~/marginalia'
 scp deploy/{marginalia.sh,compose.yaml,compose.gpu.yaml,gpu-requirements.txt} SERVER:marginalia/
-ssh SERVER 'docker load' < marginalia.tar.gz
+rsync --inplace --partial marginalia.tar SERVER:marginalia/marginalia.tar
+ssh SERVER 'docker load --input marginalia/marginalia.tar'
 ```
 
 Build elsewhere rather than on a shared server: a build there can push other people's layers out of the build cache.
@@ -65,7 +66,7 @@ The speech model is loaded for each transcription and its GPU memory is returned
 
 ## Update and roll back
 
-Load the new image as in Install and copy the files from `deploy/` again if they changed, then:
+Build, copy and load the new image as in Install, and copy the files from `deploy/` again if they changed. While the old `marginalia.tar` is still on the server, `rsync` sends only what changed. Then:
 
 ```sh
 ./marginalia.sh update marginalia:<new commit>
