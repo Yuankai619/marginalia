@@ -268,6 +268,9 @@ fn run_child(
             if let Some(reason) = watch.timeout(Instant::now(), ticks, stop.load(Ordering::Acquire), disk_wait) {
                 let _ = child.kill();
                 child.wait()?;
+                // A blocked sync can outlive the encoder. Report the stop before joining storage.
+                stop.store(true, Ordering::Release);
+                progress.lock().unwrap().end = Some(reason);
                 break Err(reason);
             }
             thread::sleep(Duration::from_millis(50));
@@ -419,6 +422,11 @@ mod tests {
             if kept == 1 {
                 assert!(Command::new("kill").args(["-STOP", &pid.to_string()]).status()?.success());
                 stop.store(true, Ordering::Release);
+                // The page must see the timeout before this write returns.
+                while progress.lock().unwrap().end.is_none() && start.elapsed() < Duration::from_secs(10) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                assert_eq!(progress.lock().unwrap().end, Some(End::EncoderTimeout));
             }
             Ok(())
         })

@@ -22,6 +22,40 @@ pub(super) struct Picture {
     image: Arc<RenderImage>,
 }
 
+const DISK_STOP: &str = "磁碟寫入逾時，錄製已停止";
+const DISK_KEEP: &str = "已保留錄到的完整分段。正在等候磁碟恢復，請保持應用程式開啟。";
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum CaptureStatus {
+    Recording,
+    Interrupted,
+    AllLost,
+    Saving,
+    DiskTimeout,
+}
+
+impl CaptureStatus {
+    fn for_recording(end: Option<End>, stopping: bool, lost: Option<bool>) -> Self {
+        match (end, stopping, lost) {
+            (Some(End::DiskTimeout), ..) => Self::DiskTimeout,
+            (_, true, _) => Self::Saving,
+            (_, _, Some(true)) => Self::AllLost,
+            (_, _, Some(false)) => Self::Interrupted,
+            _ => Self::Recording,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Recording => "錄製中 — Marginalia",
+            Self::Interrupted => "錄製中，部分來源已中斷 — Marginalia",
+            Self::AllLost => "所有來源已中斷，等待恢復 — Marginalia",
+            Self::Saving => "已停止錄製，儲存中 — Marginalia",
+            Self::DiskTimeout => "錄製已停止，磁碟寫入逾時 — Marginalia",
+        }
+    }
+}
+
 fn needs_confirmation(video: bool, levels: Levels) -> bool {
     video && (levels.system != State::Live || !levels.system_heard)
 }
@@ -113,13 +147,13 @@ impl RecordingPage {
         }
         let Some(preview) = self.preview.take() else { return };
         self.drop_preview_picture(cx);
-        self.source_lost = None;
+        self.status = CaptureStatus::Recording;
         self.working = Some(Working::start("錄製", cx));
         let (queue, course) = (self.queue.clone(), self.course.clone());
         let work = async move { preview.start(client, queue, ffmpeg, course.as_deref(), &title).await };
         self.request = Some(net::load(window, cx, work, |page, res, window, cx| match res {
             Ok(active) => {
-                window.set_window_title("錄製中 — Marginalia");
+                window.set_window_title(page.status.title());
                 page.active = Some(active);
             }
             Err(e) => {
@@ -164,19 +198,32 @@ impl RecordingPage {
         self.picture = Some(Picture { source, image });
     }
 
+    pub fn recording_label(&self) -> Option<&'static str> {
+        self.active.as_ref().map(|_| match self.status {
+            CaptureStatus::DiskTimeout => "錄製已停止",
+            CaptureStatus::Saving => "儲存中…",
+            _ => "錄製中",
+        })
+    }
+
     pub(super) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_preview(cx);
         if let Some(active) = &self.active {
             let lost = active.source_lost().then(|| active.all_lost());
-            if self.source_lost != lost {
-                self.source_lost = lost;
-                window.set_window_title(match lost {
-                    Some(true) => "所有來源已中斷，等待恢復 — Marginalia",
-                    Some(false) => "錄製中，部分來源已中斷 — Marginalia",
-                    None => "錄製中 — Marginalia",
-                });
-                if lost == Some(false) {
-                    ui::notify_error("部分錄製來源已中斷", "其他來源繼續錄製。請回錄製頁檢查訊號。", window, cx);
+            let status = CaptureStatus::for_recording(active.end(), active.stopping(), lost);
+            if self.status != status {
+                self.status = status;
+                window.set_window_title(status.title());
+                // The recording page can be in the background. Redraw the return button too.
+                window.refresh();
+                match status {
+                    CaptureStatus::Interrupted => {
+                        ui::notify_error("部分錄製來源已中斷", "其他來源繼續錄製。請回錄製頁檢查訊號。", window, cx);
+                    }
+                    CaptureStatus::DiskTimeout => {
+                        window.push_notification(Notification::warning(DISK_KEEP).title(DISK_STOP), cx);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -185,7 +232,7 @@ impl RecordingPage {
             let reason = match active.end() {
                 Some(End::NoSources) => Some("所有來源都已中斷，錄製已結束"),
                 Some(End::EncoderTimeout) => Some("編碼器沒有回應，錄製已結束"),
-                Some(End::DiskTimeout) => Some("磁碟寫入逾時，錄製已結束"),
+                Some(End::DiskTimeout) => Some(DISK_STOP),
                 _ => None,
             };
             let gaps = interruptions(active);
@@ -253,7 +300,10 @@ impl RecordingPage {
                         ),
                 )
                 .when(!stopping, |v| v.child(self.meters(levels.unwrap(), cx)))
-                .when(active.waiting_for_disk(), |v| {
+                .when(self.status == CaptureStatus::DiskTimeout, |v| {
+                    v.child(div().text_color(t.danger).child(format!("{DISK_STOP}。{DISK_KEEP}")))
+                })
+                .when(self.status != CaptureStatus::DiskTimeout && active.waiting_for_disk(), |v| {
                     v.child(div().text_color(t.warning).child("正在等候磁碟寫入，請檢查儲存裝置。"))
                 })
                 .when(active.sleep_possible(), |v| v.child(hint("系統無法暫停自動睡眠，請保持電腦喚醒。", cx)))
@@ -370,6 +420,8 @@ impl RecordingPage {
                 v.child(div().font_px(13.).text_color(tokens(cx).warning).child(
                     if self.active.as_ref().is_some_and(Active::all_lost) {
                         "所有來源都已中斷。等待 5 秒，若沒有恢復會結束錄製。"
+                    } else if cfg!(target_os = "linux") && self.video && levels.system == State::Lost {
+                        "正在重新連接系統聲音，請檢查預設輸出裝置。"
                     } else if self.recording() {
                         "部分來源沒有訊號，其餘來源繼續錄製。"
                     } else {
@@ -394,6 +446,15 @@ fn interruptions(active: &Active) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_timeout_takes_priority_while_the_queue_is_still_saving() {
+        let status = CaptureStatus::for_recording(Some(End::DiskTimeout), true, Some(true));
+        assert_eq!(status, CaptureStatus::DiskTimeout);
+        assert!(status.title().contains("已停止"));
+        assert!(!status.title().contains("錄製中"));
+        assert_eq!(CaptureStatus::for_recording(None, true, None), CaptureStatus::Saving);
+    }
 
     #[test]
     fn a_missing_shared_track_must_be_acknowledged_for_each_preview() {
