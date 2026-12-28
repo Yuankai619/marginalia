@@ -343,7 +343,8 @@ impl Shell {
                         ),
                     ),
                 };
-                ui::notify_error(title, text, window, cx);
+                // Until it is closed: nothing else says so.
+                window.push_notification(Notification::error(text).title(title).autohide(false), cx);
             });
         }
         if updates::courses_in_the_way(cx).is_some() {

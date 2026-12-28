@@ -95,6 +95,13 @@ pub fn came_up(paths: &Paths) {
     }
 }
 
+/// This process ends because the app is open already.
+pub fn open_already(paths: &Paths) {
+    if let (Some(versions), Some(install)) = (paths.versions(paths.data.clone()), &paths.install) {
+        install::open_already(&versions, install);
+    }
+}
+
 pub fn init(instead: Option<Instead>, cx: &mut App) {
     let install = session(cx).read(cx).paths.install.clone();
     // Another address, for trying updates against a local server; the signature has to match all the same.
