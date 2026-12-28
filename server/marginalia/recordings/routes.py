@@ -40,7 +40,20 @@ class Correction(Body):
     name: Name | None = None
     role: str | None = Field(None, max_length=40)
     enroll: bool = False
-    addTo: Name | None = None
+    add_to: Name | None = Field(None, alias="addTo")
+
+
+class ConfirmSuggestion(Body):
+    confirm: Name = Field(alias="confirmSuggestion")
+    enroll: Literal[True]
+
+
+class DismissSuggestion(Body):
+    dismiss: Name = Field(alias="dismissSuggestion")
+
+
+class UndoConfirmation(Body):
+    undo: Name = Field(alias="undoConfirmation")
 
 
 class Rename(Body):
@@ -96,7 +109,8 @@ def router(jobs) -> APIRouter:
                 try:
                     record = store.describe(current(path.parent.name))
                 except (HTTPException, OSError):
-                    damaged += 1
+                    if path.exists():
+                        damaged += 1
                     continue
                 if course is None or course == record["course"]:
                     records.append(record)
@@ -181,14 +195,17 @@ def router(jobs) -> APIRouter:
     @api.get("/recordings/{rid}/result")
     def result(rid: str):
         ready(rid)
-        return analyze.public(analyze.result(rid))
+        with library.lock:
+            return analyze.public(analyze.result(rid))
 
     @api.patch("/recordings/{rid}/speakers/{sid}")
-    def correct(rid: str, sid: str, body: Correction):
+    def correct(
+        rid: str,
+        sid: str,
+        body: Correction | ConfirmSuggestion | DismissSuggestion | UndoConfirmation,
+    ):
         with changing(rid):
-            return analyze.correct(
-                ready(rid), sid, body.name, body.role, body.enroll, body.addTo
-            )
+            return analyze.correct(ready(rid), sid, **body.model_dump())
 
     @api.get("/voiceprints")
     def voiceprints():

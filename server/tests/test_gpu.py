@@ -232,7 +232,7 @@ def test_result_is_not_committed_after_a_cancel(recording, monkeypatch):
     assert recording.transcript("a") is None
 
 
-def clip_twice(device, pcm, spans, model, prompt):
+def clip_twice(device, pcm, spans, model):
     yield 2.0, "zh", [(0.0, 2.0, "网络", [(0.0, 2.0, "网络")])]
     if device == "cuda":
         raise RuntimeError("CUDA failed with error out of memory")

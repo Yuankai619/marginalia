@@ -27,6 +27,7 @@ export type Speaker = {
   voiceprint: string | null;
   canEnroll: boolean;
   suggestion?: string;
+  undoConfirmation?: string;
 };
 
 export type Result = {
