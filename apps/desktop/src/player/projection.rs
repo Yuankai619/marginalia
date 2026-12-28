@@ -61,6 +61,9 @@ impl PlayerView {
                             let _ = player.update(cx, |view, cx| {
                                 view.projection = None;
                                 view.reshape(previous, window, cx);
+                                let focus = view.focus.clone();
+                                window.activate_window();
+                                window.on_next_frame(move |window, cx| focus.focus(window, cx));
                                 cx.notify();
                             });
                         });

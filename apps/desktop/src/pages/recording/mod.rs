@@ -47,22 +47,8 @@ pub(super) fn queue(cx: &App) -> Queue {
     Queue::new(&queue_path(cx))
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Access {
-    Mine,
-    Active,
-    Force,
-}
-
-pub(super) fn access(record: &Recording, local: Option<&Pending>) -> Access {
-    if local.is_some_and(|p| p.has_writer) {
-        Access::Mine
-    } else if record.active {
-        Access::Active
-    } else {
-        Access::Force
-    }
-}
+mod recovery;
+pub(super) use recovery::Recovery;
 
 pub fn button(course: Option<String>) -> Button {
     ui::outline("record", "錄製")
@@ -122,10 +108,11 @@ pub struct RecordingPage {
     selected: Option<usize>,
     listing: Option<Task<()>>,
     preview: Option<Preview>,
+    picture: Option<capture::Picture>,
     active: Option<Active>,
     working: Option<Working>,
     quit_after_save: bool,
-    source_lost: bool,
+    source_lost: Option<bool>,
     filter: Option<String>,
     page: usize,
     samples: Option<(String, Vec<VoiceSample>)>,
@@ -211,10 +198,11 @@ impl RecordingPage {
             selected: None,
             listing: None,
             preview: None,
+            picture: None,
             active: None,
             working: None,
             quit_after_save: false,
-            source_lost: false,
+            source_lost: None,
             filter: None,
             page: 0,
             samples: None,
@@ -223,6 +211,7 @@ impl RecordingPage {
             request: None,
             timer: None,
         };
+        cx.on_release(|page, cx| page.drop_preview_picture(cx)).detach();
         page.reload(window, cx);
         page.timer = Some(cx.spawn_in(window, async move |this, cx| {
             let mut n = 0u8;
@@ -231,7 +220,7 @@ impl RecordingPage {
                 n = (n + 1) % 24;
                 if this
                     .update_in(cx, |page, window, cx| {
-                        if page.active.is_some() || page.preview.is_some() {
+                        if page.active.is_some() || page.preview.is_some() || page.picture.is_some() {
                             page.poll(window, cx);
                         }
                         if n == 0
@@ -320,6 +309,9 @@ impl RecordingPage {
                 }
                 Ok(Change::Report(record, report, text)) => {
                     if matches!(&page.view, View::Result(r, _) if r.id == record.id) {
+                        if let Some((player, _)) = &page.player {
+                            player.update(cx, |view, cx| view.set_captions(speakers::captions(&report), cx));
+                        }
                         page.view = View::Result(record, report);
                         page.form = None;
                     } else {

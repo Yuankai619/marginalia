@@ -11,7 +11,7 @@ use gpui_kit::{
 use marginalia_capture::{Pending, Queue};
 use marginalia_client::{Recording, RecordingState};
 
-use super::recording::{self, Access, access};
+use super::recording::{self, Recovery};
 
 use crate::{
     clock, net,
@@ -118,41 +118,35 @@ impl Render for List {
                         .child(div().font_px(12.).quiet(cx).children(clock::date_time(&recording.created_at))),
                 );
             let local = self.pending.iter().find(|p| p.id == recording.id);
-            let who = access(recording, local);
-            let force = who == Access::Force;
-            let can_upload = (!force || !recording.protected) && local.is_some_and(|p| p.parts > 0);
-            if who == Access::Active {
-                return row.child(div().font_px(12.5).child("正在錄製，請在錄製的裝置上結束"));
+            let recovery = Recovery::new(recording, local);
+            let force = recovery.force;
+            if recovery.active {
+                return row.child(div().font_px(12.5).child(recovery.status(recording)));
             }
             row.child(ui::ghost(("discard-recording", n), "捨棄").small().disabled(busy).on_click(cx.listener(
                 move |_, _, window, cx| {
                     let (list, drop) = (cx.entity(), drop.clone());
-                    let text = format!("「{}」的分段會永久刪除。其他裝置尚未送達的分段也無法再補傳。", drop.title);
-                    ui::confirm("要捨棄這份錄製嗎？", text, "捨棄", window, cx, move |window, cx| {
-                        list.update(cx, |list, cx| list.end(drop.clone(), false, force, window, cx));
-                    });
+                    ui::confirm(
+                        "確定捨棄錄製？",
+                        recovery.discard_warning(),
+                        "捨棄",
+                        window,
+                        cx,
+                        move |window, cx| {
+                            list.update(cx, |list, cx| list.end(drop.clone(), false, force, window, cx));
+                        },
+                    );
                 },
             )))
             .child(
-                ui::outline(("keep-recording", n), if force { "儲存已收到的部分" } else { "復原並儲存" })
+                ui::outline(("keep-recording", n), recovery.label())
                     .small()
-                    .disabled(busy || (recording.next_chunk == 0 && !can_upload))
-                    .on_click(cx.listener(move |list, _, window, cx| {
-                        if force {
-                            let (list, keep) = (cx.entity(), keep.clone());
-                            ui::confirm(
-                                "確定只儲存已收到的部分？",
-                                "其他裝置尚未送達的分段將無法再補傳。",
-                                "儲存",
-                                window,
-                                cx,
-                                move |window, cx| {
-                                    list.update(cx, |list, cx| list.end(keep.clone(), true, true, window, cx));
-                                },
-                            );
-                        } else {
-                            list.end(keep.clone(), true, false, window, cx);
-                        }
+                    .disabled(busy || !recovery.can_save)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let (list, keep) = (cx.entity(), keep.clone());
+                        recovery.save(window, cx, move |window, cx| {
+                            list.update(cx, |list, cx| list.end(keep.clone(), true, force, window, cx));
+                        });
                     })),
             )
         });

@@ -73,3 +73,81 @@ fn an_update_recovers_the_local_tail_even_before_the_first_put(cx: &mut TestAppC
     assert_ne!(stored.state, RecordingState::Recording);
     driver.close();
 }
+
+#[gpui_kit::test]
+fn a_failed_recording_offers_its_file_but_a_foreign_writer_cannot_be_interrupted(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = driver.act(|_, cx| crate::session::client(cx).unwrap());
+    let other = runtime
+        .block_on(client.begin_recording(Some("demo"), "另一台", false, "0123456789abcdef0123456789abcdef"))
+        .unwrap();
+    let id = "a".repeat(32);
+    let folder = dir.path().join("courses/.recordings").join(&id);
+    fs::create_dir_all(&folder).unwrap();
+    let session = json!({
+        "id": id, "title": "未完成", "course": "demo", "kind": "audio", "format": "mp4",
+        "createdAt": "2026-01-01T00:00:00+08:00", "nextChunk": 1, "bytes": 1, "job": null, "video": null,
+        "mediaUrl": "/files/demo/materials/source.m4a", "state": "failed",
+    });
+    fs::write(folder.join("session.json"), session.to_string()).unwrap();
+    driver.act(|window, cx| go(Route::Recording(None), window, cx));
+    driver.until("retry", |window, _| window.try_find(("retry-recording", 1usize)));
+    driver.act(|window, _| {
+        assert!(window.try_find(("download-failed", 1usize)).is_some());
+        assert!(window.try_find(("recover", 0usize)).is_none());
+        assert!(window.try_find(("delete-recording", 0usize)).is_none());
+    });
+    driver.act(|window, cx| shell.update(cx, |shell, cx| shell.restart_to_update(window, cx)));
+    driver.until("blocked", |window, _| window.try_find("update-later"));
+    driver.act(|window, _| {
+        assert!(window.try_find(("keep-recording", 0usize)).is_none());
+        assert!(window.try_find(("discard-recording", 0usize)).is_none());
+    });
+    assert!(runtime.block_on(client.recording(&other.id)).unwrap().active);
+    driver.close();
+}
+
+/// Opt in only with a private PulseAudio daemon providing a synthetic default source.
+/// Use an empty local model folder for this test, which does not exercise transcription.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+#[ignore = "requires an isolated PulseAudio fixture"]
+fn an_active_recording_blocks_update_and_switching_folders(cx: &mut TestAppContext) {
+    use crate::session::{session, settings};
+    let server = std::env::var("MARGINALIA_TEST_PULSE").expect("point to an isolated audio socket");
+    assert!(server.starts_with("unix:/"));
+    assert_eq!(std::env::var("PULSE_SERVER").unwrap(), server);
+    assert!(std::env::var_os("MARGINALIA_COURSES").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    driver.act(|window, cx| go(Route::Recording(Some("demo".into())), window, cx));
+    driver.click("probe");
+    driver.until("live input", |window, cx| {
+        if window.try_find("start-recording").is_some() {
+            window.click("start-recording", cx);
+        }
+        window.try_find("stop-recording")
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let chunks = |cx: &mut App| {
+        let client = crate::session::client(cx).unwrap();
+        runtime.block_on(client.recordings()).unwrap().items[0].next_chunk
+    };
+    driver.until("first acknowledgement", |_, cx| (chunks(cx) > 0).then_some(()));
+    driver.act(|window, cx| {
+        assert!(session(cx).read(cx).busy().is_some());
+        shell.update(cx, |shell, cx| shell.restart_to_update(window, cx));
+    });
+    driver.until("refused update", |window, cx| (!window.notifications(cx).is_empty()).then_some(()));
+    driver.act(|window, cx| {
+        crate::pages::settings::use_courses(Some(dir.path().join("other")), window, cx);
+        assert_eq!(settings(cx).courses, Some(dir.path().join("courses")));
+    });
+    driver.until("refused switch", |window, cx| (window.notifications(cx).len() >= 2).then_some(()));
+    driver.until("still uploading", |_, cx| (chunks(cx) >= 3).then_some(()));
+    driver.click("stop-recording");
+    driver.until("saved", |window, _| window.try_find("probe"));
+    driver.close();
+}

@@ -23,6 +23,32 @@ fn correction(speaker: &Speaker, name: String, role: String, enroll: bool, profi
     }
 }
 
+fn placeholder(name: &str) -> bool {
+    name.trim().strip_prefix("說話者 ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn identification(person: &Speaker) -> &'static str {
+    match person.identification.as_str() {
+        "automatic" => "聲紋自動辨識",
+        "uncertain" => "辨識結果不確定",
+        "manual" if person.voiceprint.is_some() => "已儲存聲紋",
+        "manual" => "已手動確認",
+        _ => "",
+    }
+}
+
+pub(super) fn captions(report: &Report) -> Vec<marginalia_client::Line> {
+    report
+        .segments
+        .iter()
+        .map(|line| {
+            let mut caption = line.line.clone();
+            caption.text = format!("{}：{}", attribution(report, line), caption.text);
+            caption
+        })
+        .collect()
+}
+
 fn attribution(report: &Report, line: &Utterance) -> String {
     if let Some(person) = report.speakers.iter().find(|s| Some(&s.id) == line.speaker.as_ref()) {
         return person.name.clone();
@@ -63,7 +89,7 @@ impl RecordingPage {
         let ffmpeg = shared.read(cx).ffmpeg.clone();
         let target = VideoTime { video: video.clone(), time };
         let player = cx.new(|cx| PlayerView::new(target, record.title.clone(), file, ffmpeg, window, cx));
-        player.update(cx, |view, cx| view.set_captions(report.segments.iter().map(|s| s.line.clone()).collect(), cx));
+        player.update(cx, |view, cx| view.set_captions(captions(report), cx));
         let close = cx.subscribe(&player, |page, _, event, cx| {
             if let crate::player::Event::Close = event {
                 page.player = None;
@@ -95,6 +121,9 @@ impl RecordingPage {
         let role = edit.role.read(cx).value().trim().to_owned();
         if name.is_empty() || name.chars().count() > 120 || role.chars().count() > 40 {
             return ui::notify_error("請檢查姓名與角色", "姓名請填 1 到 120 個字，角色最多 40 個字。", window, cx);
+        }
+        if edit.enroll && placeholder(&name) {
+            return ui::notify_error("請先更改姓名", "儲存聲紋前，請把預設名稱改成能辨識的姓名。", window, cx);
         }
         let id = edit.speaker.id.clone();
         let change = correction(&edit.speaker, name.clone(), role, edit.enroll, &self.library.profiles);
@@ -165,12 +194,7 @@ impl RecordingPage {
 
     fn speaker(&self, n: usize, person: &Speaker, cx: &Context<Self>) -> gpui_kit::Div {
         let role = if person.role_inferred { format!("{}（推測）", person.role) } else { person.role.clone() };
-        let matched = match person.identification.as_str() {
-            "automatic" => "聲紋自動辨識",
-            "uncertain" => "辨識結果不確定",
-            "manual" => "已手動確認",
-            _ => "",
-        };
+        let matched = identification(person);
         let busy = self.busy();
         let item = person.clone();
         let mut bar = row()
@@ -329,6 +353,22 @@ impl RecordingPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enrolment_needs_a_real_name_and_manual_changes_refresh_captions() {
+        for generated in ["說話者 1", " 說話者 321 "] {
+            assert!(placeholder(generated));
+        }
+        for name in ["說話者", "說話者 2 班", "老師 1"] {
+            assert!(!placeholder(name));
+        }
+        let report: Report = serde_json::from_value(serde_json::json!({
+            "speakers":[{"id":"s1","name":"Ada","role":"","roleInferred":false,"match":"manual","voiceprint":"p","canEnroll":false}],
+            "segments":[{"start":1.0,"end":2.0,"text":"Hello","speaker":"s1"}]
+        })).unwrap();
+        assert_eq!(identification(&report.speakers[0]), "已儲存聲紋");
+        assert_eq!(captions(&report)[0].text, "Ada：Hello");
+    }
 
     #[test]
     fn duplicate_only_targets_a_profile_after_this_edits_opt_in() {

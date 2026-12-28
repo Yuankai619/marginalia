@@ -57,12 +57,11 @@ impl RecordingPage {
 
     fn entry(&self, n: usize, record: &Recording, cx: &mut Context<Self>) -> gpui_kit::Div {
         let local = self.library.pending.iter().find(|p| p.id == record.id);
-        let who = access(record, local);
+        let recovery = Recovery::new(record, local);
         let shared = session(cx);
         let job = record.job.as_ref().and_then(|id| shared.read(cx).jobs.get(id));
         let status = match record.state {
-            RecordingState::Recording if who == Access::Active => "其他裝置錄製中".to_string(),
-            RecordingState::Recording => format!("錄製中斷，後端收到 {} 段", record.next_chunk),
+            RecordingState::Recording => recovery.status(record),
             RecordingState::Processing => {
                 job.map_or_else(|| "正在處理".into(), |job| format!("{}　{:.0}%", job.message, job.progress * 100.))
             }
@@ -96,39 +95,34 @@ impl RecordingPage {
         let mut body = row().child(details);
         let id = record.id.clone();
         let pending = record.state == RecordingState::Recording;
-        let force = who == Access::Force;
+        let force = recovery.force;
         match record.state {
             RecordingState::Recording => {
                 if let Some(item) = local {
                     body = body.children(self.export_parts(n + self.library.pending.len(), item, cx));
                 }
-                if who != Access::Active
-                    && (record.next_chunk > 0 || ((!force || !record.protected) && local.is_some_and(|p| p.parts > 0)))
-                {
+                if recovery.can_save {
                     let recover_id = id.clone();
-                    body = body.child(ui::outline(("recover", n), "復原並儲存").on_click(cx.listener(
-                        move |page, _, window, cx| {
-                            let id = recover_id.clone();
-                            if force {
-                                let page = cx.entity();
-                                ui::confirm(
-                                    "只復原後端收到的部分？",
-                                    "缺少原本的寫入資訊。原裝置未送達的分段不會合併，之後只能另外匯出。",
-                                    "復原",
-                                    window,
-                                    cx,
-                                    move |window, cx| {
-                                        page.update(cx, |page, cx| page.recover(id.clone(), true, window, cx))
-                                    },
-                                );
-                            } else {
-                                page.recover(id, false, window, cx);
-                            }
+                    body = body.child(ui::outline(("recover", n), recovery.label()).on_click(cx.listener(
+                        move |_, _, window, cx| {
+                            let (page, id) = (cx.entity(), recover_id.clone());
+                            recovery.save(window, cx, move |window, cx| {
+                                page.update(cx, |page, cx| page.recover(id.clone(), force, window, cx));
+                            });
                         },
                     )));
                 }
             }
             RecordingState::Failed => {
+                if let Some(url) = record.media_url.clone() {
+                    let rid = id.clone();
+                    body =
+                        body.child(ui::outline(("download-failed", n), "下載原始錄製").disabled(self.busy()).on_click(
+                            cx.listener(move |page, _, window, cx| {
+                                page.save_file(rid.clone(), Some(url.clone()), window, cx)
+                            }),
+                        ));
+                }
                 let rec = record.clone();
                 body = body.child(ui::outline(("retry-recording", n), "重試").on_click(cx.listener(
                     move |page, _, window, cx| {
@@ -164,15 +158,13 @@ impl RecordingPage {
             }
             RecordingState::Processing => {}
         }
-        if record.state != RecordingState::Processing && (!pending || who != Access::Active) {
+        if record.state != RecordingState::Processing && (!pending || !recovery.active) {
             let label = if pending { "捨棄" } else { "刪除" };
             body =
                 body.child(ui::ghost(("delete-recording", n), label).on_click(cx.listener(move |_, _, window, cx| {
                     let (page, id) = (cx.entity(), id.clone());
-                    let warning = if pending && force {
-                        "缺少原本的寫入資訊。捨棄後，無法再從原裝置補傳分段。"
-                    } else if pending {
-                        "本機與後端的錄製分段都會刪除，無法復原。"
+                    let warning = if pending {
+                        recovery.discard_warning()
                     } else {
                         "錄製檔、逐字稿與投影片的對應會永久刪除。已儲存的聲紋與樣本來源資料仍會保留。"
                     };
@@ -265,7 +257,16 @@ impl RecordingPage {
             prompt: Some("存在這裡".into()),
         });
         cx.spawn_in(window, async move |page, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let paths = match paths.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                _ => {
+                    let _ = page.update_in(cx, |_, window, cx| {
+                        ui::notify_error("無法開啟資料夾選擇視窗", "請檢查系統的檔案選擇服務，再試一次。", window, cx);
+                    });
+                    return;
+                }
+            };
             let Some(folder) = paths.into_iter().next() else { return };
             let _ = page.update_in(cx, |page, window, cx| {
                 let queue = page.queue.clone();
