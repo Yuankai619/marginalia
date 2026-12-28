@@ -245,10 +245,11 @@ impl Handout {
         true
     }
 
-    /// The user gave the text up.
+    /// The user gave the text up. A save still waiting for an image finds the edit gone.
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         if let Some(draft) = &self.draft {
             drafts::forget(&self.draft_key(draft.section), cx);
+            self.close(cx);
         }
     }
 
@@ -339,7 +340,6 @@ impl Handout {
         ui::confirm_or(s.cancel, s.unsaved_leave, s.done, s.edit, window, cx, move |_, cx| {
             handout.update(cx, |handout, cx| {
                 handout.discard(cx);
-                handout.close(cx);
             });
         });
     }
@@ -348,6 +348,11 @@ impl Handout {
         self.draft = None;
         self.list.remeasure();
         cx.notify();
+    }
+
+    /// Whether the edit `editor` belongs to is still under way: opening the same section again starts another one.
+    fn is_open(&self, editor: &Entity<NoteEditor>) -> bool {
+        self.draft.as_ref().is_some_and(|draft| draft.editor == *editor)
     }
 
     /// Resolves to whether the text on screen is on disk.
@@ -373,8 +378,13 @@ impl Handout {
             }
             let text = editor.read_with(cx, |editor, cx| editor.text(cx));
             let markdown = text.clone();
-            let version =
-                handout.read_with(cx, |handout, _| handout.draft.as_ref().and_then(|draft| draft.version.clone()));
+            let open = handout.read_with(cx, |handout, _| {
+                handout.draft.as_ref().filter(|_| handout.is_open(&editor)).map(|draft| draft.version.clone())
+            });
+            // Given up while an image was uploading.
+            let Some(version) = open else {
+                return false;
+            };
             let request = net::send(async move {
                 let result = client.save_section(&course, &exam, section, &markdown, version.as_deref()).await;
                 let gone = match &result {
@@ -388,6 +398,20 @@ impl Handout {
             let (result, now) = request.await;
             handout
                 .update_in(cx, |handout, window, cx| {
+                    if !handout.is_open(&editor) {
+                        // Given up meanwhile; another section may be open by now, or this one again.
+                        return match result {
+                            Ok(Outcome::Saved { meta, version }) => {
+                                handout.saved(section, meta.title, text, version, cx);
+                                true
+                            }
+                            Ok(Outcome::Conflict(_)) => false,
+                            Err(error) => {
+                                ui::notify_error(failed, error, window, cx);
+                                false
+                            }
+                        };
+                    }
                     if let Some(draft) = &mut handout.draft {
                         draft.saving = false;
                         cx.notify();
@@ -432,13 +456,13 @@ impl Handout {
         cx: &mut Context<Self>,
     ) {
         let handout = cx.entity();
-        let Some(section) = self.draft.as_ref().map(|draft| draft.section) else {
+        let Some(editor) = self.draft.as_ref().map(|draft| draft.editor.clone()) else {
             return;
         };
         let theirs = current.as_ref().map(|current| current.markdown.clone());
         conflict::ask(strings(cx), mine.clone(), theirs, window, cx, move |choice, window, cx| {
             handout.update(cx, |handout, cx| {
-                if handout.draft.as_ref().is_some_and(|draft| draft.section == section) {
+                if handout.is_open(&editor) {
                     handout.settle(choice, &mine, current.clone(), close, window, cx);
                 }
             });
@@ -481,7 +505,6 @@ impl Handout {
             }
             Choice::Theirs => {
                 self.discard(cx);
-                self.close(cx);
                 let (handout, mine) = (cx.entity(), mine.to_owned());
                 conflict::offer_undo(s.replaced, s.take_back, true, window, cx, move |window, cx| {
                     handout.update(cx, |handout, cx| {

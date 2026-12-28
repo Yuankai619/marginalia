@@ -555,10 +555,11 @@ impl ReaderPage {
         ui::notify_done(if changed { ZH.draft_changed } else { ZH.draft_restored }, window, cx);
     }
 
-    /// The user gave the text up.
+    /// The user gave the text up. A save still waiting for an image finds the edit gone.
     pub fn discard(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_some() {
+        if self.editing.take().is_some() {
             drafts::forget(&self.draft_key(), cx);
+            cx.notify();
         }
     }
 
@@ -617,12 +618,16 @@ impl ReaderPage {
             move |window, cx| {
                 page.update(cx, |page, cx| {
                     page.discard(cx);
-                    page.editing = None;
                     page.focus.focus(window, cx);
                     cx.notify();
                 });
             },
         );
+    }
+
+    /// Whether the edit `editor` belongs to is still under way: opening the same page again starts another one.
+    fn is_open(&self, editor: &Entity<NoteEditor>) -> bool {
+        self.editing.as_ref().is_some_and(|editing| editing.editor == *editor)
     }
 
     /// Resolves to whether the text on screen is on disk.
@@ -646,9 +651,15 @@ impl ReaderPage {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
             }
             let text = editor.read_with(cx, |editor, cx| editor.text(cx));
-            let (unchanged, version) = page.read_with(cx, |page, _| {
-                page.editing.as_ref().map_or((true, None), |editing| (editing.base == text, editing.version.clone()))
+            let open = page.read_with(cx, |page, _| {
+                let editing = page.editing.as_ref().filter(|_| page.is_open(&editor))?;
+                Some((editing.base == text, editing.version.clone()))
             });
+            // Given up while an image was uploading.
+            let Some((unchanged, version)) = open else {
+                return false;
+            };
+            let at = (deck.clone(), slide);
             let result = if unchanged {
                 // Saving marks the note as edited, and generation never overwrites it again: only save real changes.
                 Ok(None)
@@ -660,6 +671,23 @@ impl ReaderPage {
                     .map_err(|error| ("儲存失敗", error.to_string()))
             };
             page.update_in(cx, |page, window, cx| {
+                if !page.is_open(&editor) {
+                    // Given up meanwhile. What was written shows where nothing else is being edited; a new edit of this
+                    // page finds out when it is saved.
+                    return match result {
+                        Ok(Some(Outcome::Saved { meta, version })) => {
+                            if page.editing.is_none() && at == (page.deck_id.clone(), page.slide) {
+                                page.saved(text, meta, version, window, cx);
+                            }
+                            true
+                        }
+                        Err((title, why)) => {
+                            ui::notify_error(title, why, window, cx);
+                            false
+                        }
+                        _ => false,
+                    };
+                }
                 if let Some(editing) = &mut page.editing {
                     editing.saving = false;
                 }
@@ -692,11 +720,11 @@ impl ReaderPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (page, slide) = (cx.entity(), self.slide);
+        let (page, editor) = (cx.entity(), self.editing.as_ref().map(|editing| editing.editor.clone()));
         let theirs = current.as_ref().map(|current| current.markdown.clone());
         conflict::ask(&ZH, mine.clone(), theirs, window, cx, move |choice, window, cx| {
             page.update(cx, |page, cx| {
-                if page.slide == slide && page.editing.is_some() {
+                if editor.as_ref().is_some_and(|editor| page.is_open(editor)) {
                     page.settle(choice, &mine, current.clone(), window, cx);
                 }
             });
@@ -739,7 +767,6 @@ impl ReaderPage {
             }
             Choice::Theirs => {
                 self.discard(cx);
-                self.editing = None;
                 self.focus.focus(window, cx);
                 let (page, slide, mine) = (cx.entity(), self.slide, mine.to_owned());
                 conflict::offer_undo(ZH.replaced, ZH.take_back, true, window, cx, move |window, cx| {

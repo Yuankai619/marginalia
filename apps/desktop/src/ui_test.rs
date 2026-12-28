@@ -276,22 +276,71 @@ fn an_image_is_one_step_whatever_is_typed_while_it_uploads(cx: &mut TestAppConte
     driver.close();
 }
 
-#[gpui_kit::test]
-fn text_of_a_section_that_is_gone_becomes_the_last_one(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let exam = dir.path().join("courses/demo/exams/midterm");
-    make_course(&dir.path().join("courses"));
+/// Three sections in the handout of an exam of the made-up course.
+fn make_handout(dir: &Path) -> impl Fn(u32) -> PathBuf {
+    let exam = dir.join("courses/demo/exams/midterm");
+    make_course(&dir.join("courses"));
     fs::create_dir_all(exam.join("handout")).unwrap();
     fs::write(exam.join("exam.json"), r#"{"title": "期中考", "scope": {"decks": ["ch1"]}}"#).unwrap();
-    let file = |section: u32| exam.join(format!("handout/{section:03}.md"));
-    let make = |section: u32| {
+    let file = move |section: u32| exam.join(format!("handout/{section:03}.md"));
+    for section in 1..=3 {
         let text =
             format!("---\nsection: {section}\ntitle: 第 {section} 節\nstatus: generated\n---\n\n內容 {section}\n");
         fs::write(file(section), text).unwrap();
-    };
-    (1..=3).for_each(make);
-    let handout =
-        || Route::Exam { course: "demo".into(), exam: "midterm".into(), tab: Some(crate::pages::exam::Tab::Handout) };
+    }
+    file
+}
+
+fn handout() -> Route {
+    Route::Exam { course: "demo".into(), exam: "midterm".into(), tab: Some(crate::pages::exam::Tab::Handout) }
+}
+
+#[gpui_kit::test]
+fn a_save_that_was_given_up_leaves_the_next_page_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    fs::write(dir.path().join("courses/demo/notes/ch1/002.md"), NOTE).unwrap();
+    let editor = type_into_note(&mut driver, &shell, "first ");
+    let (done, request) = tokio::sync::oneshot::channel::<String>();
+    driver.act(|window, cx| {
+        editor.update(cx, |editor, cx| editor.start_upload("a.png".into(), request, window, cx));
+        window.press("secondary-s", cx);
+    });
+    // The save waits for the image; the user does not.
+    driver.act(|window, cx| go(reader_page(2), window, cx));
+    driver.until("the question", |window, cx| {
+        if window.try_find("drop").is_some() {
+            window.click("drop", cx);
+        }
+        (!window.has_active_dialog(cx)).then_some(())
+    });
+    driver.until("the second page", |window, cx| {
+        (shell.read(cx).reader()?.read(cx).route() == reader_page(2)).then_some(())?;
+        window.try_find("edit")
+    });
+    driver.act(|window, cx| window.click("edit", cx));
+    driver.until("its editor", |_, cx| shell.read(cx).reader()?.read(cx).editor().filter(|now| *now != editor));
+    driver.act(|window, cx| window.input("second ", cx));
+    done.send("assets/a.png".into()).unwrap();
+    driver.until("the end of the upload", |_, cx| (!editor.read(cx).uploading()).then_some(()));
+    for _ in 0..20 {
+        driver.cx.executor().advance_clock(Duration::from_millis(50));
+        driver.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    driver.act(|window, cx| window.press("secondary-s", cx));
+    let note = |page: u32| fs::read_to_string(dir.path().join(format!("courses/demo/notes/ch1/{page:03}.md")));
+    driver.until("the second note", |_, _| note(2).ok()?.contains("second").then_some(()));
+    assert_eq!(note(1).unwrap(), NOTE);
+    assert!(!note(2).unwrap().contains("first"));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn text_of_a_section_that_is_gone_becomes_the_last_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = make_handout(dir.path());
     let saved = |section: u32, text: &str| fs::read_to_string(file(section)).is_ok_and(|saved| saved.contains(text));
 
     let (mut driver, _) = open(dir.path(), cx);
