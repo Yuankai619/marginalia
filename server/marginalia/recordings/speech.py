@@ -57,11 +57,15 @@ _PRESERVE = re.compile(
     r"(?<=姓).|[余于范干岳云游朴郁涂咸](?=教授|老[师師]|同[学學]|先生|女士|主任|博士|助教|[医醫][生師师])"
     r"|后里(?!面|边|头)|只(?=影响)"
 )
-# Words ending in one of those surnames, as in 对于老师 and 示范同学. The
-# lookbehinds keep the surname in 作业余老师, 表示范老师 and 最终于老师.
+# Words ending in one of those surnames, as in 对于老师 and 示范同学. Each
+# lookbehind lists characters that take the first one into their own word and
+# leave a surname, as in 比对于老师, 展示范同学 and 作业余老师.
 _NOT_SURNAME = re.compile(
-    r"[对由关至基属]于|(?<![最始])终于|(?<![表显提指])示范|规范|(?<!规)模范"
-    r"|[其剩]余|(?<![作毕专企])业余"
+    r"(?<![比核反针針面校配查应應])[对對]于|(?<![理自经經事缘緣])由于"
+    r"|(?<![机機海开開])[关關]于|(?<!甚)至于|基于|(?<![家下亲親])[属屬]于"
+    r"|(?<![最始年])[终終]于|(?<![表显顯提指展演暗])示范|(?<![法校常])[规規]范"
+    r"|(?<![规規])模范|(?<!尤)其余|剩余"
+    r"|(?<![作毕畢专專企学學行事产產工农農商创創就失结結营營职職])[业業]余"
 )
 
 
@@ -89,7 +93,11 @@ def traditional(text: str) -> str:
     common = {m.end() - 1 for m in _NOT_SURNAME.finditer(text)}
     for match in _PRESERVE.finditer(text):
         for i in range(*match.span()):
-            if text[i] not in simplified and i not in common:
+            if i in common:
+                # In a mixed line, a simplified title is the local evidence.
+                if not simplified.isdisjoint(text[i + 1 : i + 3]):
+                    change.add(i)
+            elif text[i] not in simplified:
                 change.discard(i)
     return "".join(
         converted[i] if i in change and (c, converted[i]) != ("台", "臺") else c

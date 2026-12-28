@@ -389,6 +389,20 @@ def test_traditional_text_is_unchanged(text):
         ("交作业余老师会看", "交作業余老師會看"),
         ("他表示范老师会来", "他表示范老師會來"),
         ("最终于老师同意了", "最終于老師同意了"),
+        ("请展示范同学的作品", "請展示范同學的作品"),
+        ("请比对于老师和范老师的答案", "請比對于老師和范老師的答案"),
+        ("他核对于老师的名单，也反对于医生", "他核對于老師的名單，也反對于醫生"),
+        ("先演示范同学的程序，尤其余老师那份", "先演示范同學的程序，尤其余老師那份"),
+        # Mixed scripts: a simplified title is enough evidence.
+        (
+            "醫院通知，由于医生请假，今天停诊",
+            "醫院通知，由於醫生請假，今天停診",
+        ),
+        ("我想問，示范同学的作业", "我想問，示範同學的作業"),
+        ("醫院說，對于医生和其余同学", "醫院說，對於醫生和其餘同學"),
+        ("我們請展示范同学的作品", "我們請展示范同學的作品"),
+        ("我們比對于老师的答案", "我們比對于老師的答案"),
+        ("醫院請于醫生、范同學和余老師说明", "醫院請于醫生、范同學和余老師說明"),
     ],
 )
 def test_only_simplified_parts_are_converted(source, expected):
@@ -725,75 +739,30 @@ def test_removing_a_library_sample_keeps_the_recording_label(suggested, confirme
     assert "undoConfirmation" not in speaker and "sampleId" not in speaker
 
 
-def as_legacy(rid, pid):
-    """Rewrite one enrollment the way the versions before sample ids stored it."""
-    path = store.private(rid, "result.json")
-    data = read_json(path)
-    data["speakers"][0].pop("sampleId")
-    write_json(path, data)
-    entries = library.read()
-    entries[pid].pop("sampleInfo")
-    library.write(entries)
-    analyze._enrolled.clear()
-    return path
-
-
-@pytest.fixture
-def legacy(completed):
+def test_manual_label_without_a_sample_id_is_not_saved(completed, monkeypatch):
+    """Development versions before sample ids wrote these labels."""
     c, path, record, _ = completed
-    edit = f"{path}/speakers/s1"
-    speaker = c.patch(edit, json={"name": "王老師", "enroll": True}).json()["speakers"]
-    pid = speaker[0]["voiceprint"]
-    # Another recording of the same person: similar, but not the same audio.
-    library.enroll("王老師", np.array([0.95, np.sqrt(1 - 0.95**2)]), add_to=pid)
-    file = as_legacy(record["id"], pid)
-    return c, path, f"/api/voiceprints/{pid}/samples", file
-
-
-@pytest.mark.parametrize("removed", [0, 1])
-def test_legacy_label_follows_its_own_sample(legacy, removed):
-    c, path, samples, file = legacy
+    body = {"name": "王老師", "enroll": True}
+    speaker = c.patch(f"{path}/speakers/s1", json=body).json()["speakers"][0]
+    pid = speaker["voiceprint"]
+    assert pid and not speaker["canEnroll"]
+    file = store.private(record["id"], "result.json")
+    data = read_json(file)
+    del data["speakers"][0]["sampleId"]
+    write_json(file, data)
     before = file.read_bytes()
 
-    def speaker():
-        return c.get(f"{path}/result").json()["speakers"][0]
-
-    assert speaker()["voiceprint"] and not speaker()["canEnroll"]
-    sample = c.get(samples).json()[removed]
-    assert c.delete(f"{samples}/{sample['id']}").status_code == 204
-    for _ in range(2):  # The second round has no cached answer to rely on.
-        assert speaker()["name"] == "王老師" and speaker()["match"] == "manual"
-        assert bool(speaker()["voiceprint"]) == (removed == 1)
-        assert speaker()["canEnroll"] == (removed == 0)
-        analyze._enrolled.clear()
+    with monkeypatch.context() as m:
+        m.setattr(analyze, "samples", lambda *_: pytest.fail("read the recording"))
+        speaker = c.get(f"{path}/result").json()["speakers"][0]
+    assert speaker["name"] == "王老師" and speaker["match"] == "manual"
+    assert speaker["voiceprint"] is None and speaker["canEnroll"]
     assert file.read_bytes() == before
+    assert len(c.get(f"/api/voiceprints/{pid}/samples").json()) == 1
 
-
-def test_removed_legacy_sample_can_be_enrolled_again(legacy):
-    c, path, samples, _ = legacy
-    sample = c.get(samples).json()[0]
-    assert c.delete(f"{samples}/{sample['id']}").status_code == 204
-    pid = samples.split("/")[3]
-    body = {"name": "王老師", "enroll": True, "addTo": pid}
+    body["addTo"] = pid
     speaker = c.patch(f"{path}/speakers/s1", json=body).json()["speakers"][0]
     assert speaker["voiceprint"] == pid and not speaker["canEnroll"]
-    assert len(c.get(samples).json()) == 2
-
-
-def test_legacy_label_is_encoded_once_and_kept_when_it_cannot_be(legacy, monkeypatch):
-    c, path, *_ = legacy
-    calls = []
-    real = analyze.evidence
-
-    def broken(*args):
-        raise analyze.Missing("no model")
-
-    monkeypatch.setattr(analyze, "evidence", broken)
-    assert c.get(f"{path}/result").json()["speakers"][0]["voiceprint"]
-    monkeypatch.setattr(analyze, "evidence", lambda *a: calls.append(1) or real(*a))
-    for _ in range(2):
-        assert c.get(f"{path}/result").json()["speakers"][0]["voiceprint"]
-    assert len(calls) == 1
 
 
 def test_manual_sample_source_survives_merge_and_deleting_last_removes_profile(
