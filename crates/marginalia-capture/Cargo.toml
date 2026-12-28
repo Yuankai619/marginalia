@@ -15,12 +15,17 @@ tokio = { workspace = true, features = ["sync", "time", "macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "=0.14.3", default-features = false, features = ["async-io", "screencast"] }
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
 x11rb = { version = "0.13", features = ["composite"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+cpal = "=0.18.2"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = "=0.18.2"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
 windows-capture = "=1.5.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]

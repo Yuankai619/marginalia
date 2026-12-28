@@ -99,7 +99,7 @@ fn capture(item: Source, bus: &Arc<Bus>) -> Option<SCStream> {
 }
 
 pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
-    let _mic = audio::open(&bus, MIC);
+    let mut mic = audio::Device::open(&bus, MIC);
     let screen = source.and_then(|item| {
         let stream = capture(item, &bus);
         if stream.is_none() {
@@ -109,6 +109,7 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
         stream
     });
     while !stop.load(Ordering::Acquire) {
+        mic.poll();
         thread::sleep(Duration::from_millis(50));
     }
     if let Some(stream) = screen {

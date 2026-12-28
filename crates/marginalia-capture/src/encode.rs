@@ -5,15 +5,17 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::{Command, Stdio},
+    sync::{Mutex, atomic::Ordering, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Result, ensure};
 
-use crate::{HEIGHT, Preview, RATE, WIDTH};
-
-const PERIOD: Duration = Duration::from_millis(100);
+use crate::{
+    End, HEIGHT, Preview, Progress, RATE, WIDTH,
+    timing::{Loss, PERIOD, Watch},
+};
 
 fn size(out: &mut Vec<u8>, length: usize) {
     // Four-byte EBML vint, enough for an uncompressed frame.
@@ -121,6 +123,8 @@ fn encoder(ffmpeg: &Path, video: bool) -> io::Result<std::process::Child> {
             "zerolatency",
             "-g",
             "10",
+            "-sc_threshold",
+            "0",
             "-b:v",
             "2200k",
             "-maxrate",
@@ -176,40 +180,96 @@ fn fragments(mut input: impl Read, mut save: impl FnMut(&[u8]) -> Result<()>) ->
     Ok(())
 }
 
-pub(crate) fn run(preview: Preview, ffmpeg: &Path, save: impl FnMut(&[u8]) -> Result<()> + Send) -> Result<()> {
-    let video = preview.video;
-    let mut child = encoder(ffmpeg, video)?;
-    let mut input = child.stdin.take().unwrap();
+pub(crate) fn run(
+    preview: Preview,
+    ffmpeg: &Path,
+    progress: &Mutex<Progress>,
+    save: impl FnMut(&[u8]) -> Result<()> + Send,
+) -> Result<End> {
+    let awake = crate::awake::hold();
+    progress.lock().unwrap().sleep_possible = awake.is_none();
+    let child = encoder(ffmpeg, preview.video)?;
+    run_child(preview, child, progress, save)
+}
+
+fn feed(preview: Preview, mut input: impl Write, progress: &Mutex<Progress>) -> Result<End> {
+    input.write_all(&header(preview.video))?;
+    preview.bus.reset();
+    let black = preview.video.then(|| vec![0; WIDTH * HEIGHT * 4]);
+    let mut loss = Loss::default();
+    let (mut last, mut wall) = (Instant::now(), SystemTime::now());
+    let mut next = last + PERIOD;
+    for n in 0.. {
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+        let data = preview.bus.mix();
+        let frame = preview.bus.frame();
+        tick(&mut input, n, &data, frame.as_deref().or(black.as_deref()))?;
+        let (now, time) = (Instant::now(), SystemTime::now());
+        progress.lock().unwrap().timeline.written(time.duration_since(wall).unwrap_or_default(), now - last);
+        (last, wall) = (now, time);
+        // Never catch up a suspension by encoding hours of silence.
+        next = if now.saturating_duration_since(next) >= Duration::from_secs(1) { now } else { next } + PERIOD;
+        if preview.stopped() {
+            return Ok(End::Stopped);
+        }
+        if loss.expired(preview.bus.any_live(), now) {
+            return Ok(End::NoSources);
+        }
+    }
+    unreachable!()
+}
+
+fn run_child(
+    preview: Preview,
+    mut child: std::process::Child,
+    progress: &Mutex<Progress>,
+    mut save: impl FnMut(&[u8]) -> Result<()> + Send,
+) -> Result<End> {
+    let input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
-    let result = thread::scope(|scope| {
-        let drain = scope.spawn(move || fragments(output, save));
-        let write = (|| -> Result<()> {
-            input.write_all(&header(video))?;
-            preview.bus.reset();
-            let mut next = Instant::now() + PERIOD;
-            let black = video.then(|| vec![0; WIDTH * HEIGHT * 4]);
-            for n in 0.. {
-                thread::sleep(next.saturating_duration_since(Instant::now()));
-                // Don't encode hours of silence at high speed after suspend.
-                next = if next.elapsed() > Duration::from_secs(1) { Instant::now() } else { next } + PERIOD;
-                let data = preview.bus.mix();
-                let frame = preview.bus.frame();
-                tick(&mut input, n, &data, frame.as_deref().or(black.as_deref()))?;
-                if preview.stopped() || !preview.bus.any_live() {
-                    break;
-                }
+    let stop = preview.stop.clone();
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || feed(preview, input, progress));
+        // Each chunk ends at a complete mdat. Absorb slow syncs without allowing
+        // a stalled disk to turn the entire recording into a memory buffer.
+        let (tx, rx) = mpsc::sync_channel(8);
+        let drain = scope.spawn(move || {
+            fragments(output, |bytes| tx.send(bytes.to_vec()).map_err(|_| anyhow::anyhow!("recording storage closed")))
+        });
+        let storage = scope.spawn(move || -> Result<()> {
+            for bytes in rx {
+                save(&bytes)?;
             }
             Ok(())
-        })();
-        drop(input);
-        drop(preview);
-        drain.join().expect("recording drain panicked")?;
-        write
-    });
-    let status = child.wait()?;
-    result?;
-    ensure!(status.success(), "encoder exited with {status}");
-    Ok(())
+        });
+
+        // Own the child independently of both pipe operations. Terminating it
+        // releases a blocked stdin write as well as a blocked stdout read.
+        let mut watch = Watch::new(Instant::now());
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            let ticks = (progress.lock().unwrap().timeline.recorded.as_millis() / PERIOD.as_millis()) as u32;
+            if watch.expired(Instant::now(), ticks, stop.load(Ordering::Acquire)) {
+                let _ = child.kill();
+                child.wait()?;
+                break None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let ended = writer.join().expect("recording feed panicked");
+        let drained = drain.join().expect("recording drain panicked");
+        storage.join().expect("recording storage panicked")?;
+        // A timeout can split the last box. All preceding complete fragments
+        // still go through the usual acknowledgement and finish protocol.
+        let Some(status) = status else {
+            return Ok(End::EncoderTimeout);
+        };
+        drained?;
+        ensure!(status.success(), "encoder exited with {status}");
+        ended
+    })
 }
 
 #[cfg(test)]
@@ -273,6 +333,62 @@ mod tests {
         for time in times.lines() {
             assert!((time.parse::<f64>().unwrap() - 10_800.).abs() < 0.1);
         }
+    }
+
+    #[test]
+    fn a_slow_sync_does_not_stall_the_encoder() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let bus = Arc::new(crate::Bus::default());
+        bus.samples(crate::inputs::MIC, std::iter::once(0.));
+        let stop = Arc::new(AtomicBool::new(false));
+        let preview = Preview { bus, stop: stop.clone(), video: true };
+        let progress = Mutex::new(Progress::default());
+        let child = encoder(Path::new("ffmpeg"), true).unwrap();
+        let mut saved = 0;
+        let end = run_child(preview, child, &progress, |_| {
+            saved += 1;
+            if saved == 1 {
+                let before = progress.lock().unwrap().timeline.recorded;
+                thread::sleep(Duration::from_millis(2200));
+                stop.store(true, Ordering::Release);
+                assert!(progress.lock().unwrap().timeline.recorded >= before + Duration::from_secs(1));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(end, End::Stopped);
+        assert!(saved >= 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stuck_encoder_is_reaped_and_the_last_complete_fragment_is_kept() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let bus = Arc::new(crate::Bus::default());
+        bus.samples(crate::inputs::MIC, std::iter::repeat_n(0.2, SAMPLES));
+        let stop = Arc::new(AtomicBool::new(false));
+        let preview = Preview { bus, stop: stop.clone(), video: false };
+        let progress = Mutex::new(crate::Progress::default());
+        let child = encoder(Path::new("ffmpeg"), false).unwrap();
+        let pid = child.id();
+        let mut kept = 0;
+        let start = Instant::now();
+        let end = run_child(preview, child, &progress, |_| {
+            kept += 1;
+            if kept == 1 {
+                assert!(Command::new("kill").args(["-STOP", &pid.to_string()]).status()?.success());
+                stop.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(12));
+        assert!(kept > 0);
+        assert_eq!(end, End::EncoderTimeout);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]

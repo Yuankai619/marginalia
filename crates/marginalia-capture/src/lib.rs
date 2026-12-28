@@ -1,9 +1,11 @@
 //! Native capture. Preview owns the devices, then moves into the recorder without
 //! reopening them. Only a disk cursor, never a queue of media buffers, crosses to HTTP.
 
+mod awake;
 mod encode;
 mod inputs;
 mod queue;
+mod timing;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod audio;
@@ -19,7 +21,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Result, ensure};
@@ -63,6 +65,12 @@ impl Preview {
         self.bus.levels()
     }
 
+    pub fn picture(&self) -> Option<Arc<[u8]>> {
+        self.bus.frame()
+    }
+
+    pub const SIZE: (u32, u32) = (WIDTH as u32, HEIGHT as u32);
+
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -88,19 +96,14 @@ impl Preview {
             return Err(e);
         }
         let progress = Arc::new(Mutex::new(Progress::default()));
-        let active = Active {
-            record,
-            started: Instant::now(),
-            bus: self.bus.clone(),
-            stop: self.stop.clone(),
-            progress: progress.clone(),
-        };
+        let active = Active { record, bus: self.bus.clone(), stop: self.stop.clone(), progress: progress.clone() };
         let (tx, rx) = watch::channel(0);
         let spool = queue.clone();
         let recording = id.clone();
+        let status = progress.clone();
         let encoding = tokio::task::spawn_blocking(move || {
             let mut n = 0;
-            let result = encode::run(self, &ffmpeg, |bytes| {
+            let result = encode::run(self, &ffmpeg, &status, |bytes| {
                 spool.save(&recording, n, bytes)?;
                 n += 1;
                 tx.send_replace(n);
@@ -113,7 +116,8 @@ impl Preview {
             let sent = upload(&client, &queue, &id, &writer, rx, &progress).await;
             let encoded = encoding.await;
             let result = async {
-                encoded??;
+                let end = encoded??;
+                progress.lock().unwrap().end = Some(end);
                 let n = sent?;
                 ensure!(n > 0, "encoder produced no media");
                 let rec = client.finish_recording(&id, n, Some(&writer), false).await?;
@@ -135,8 +139,18 @@ impl Drop for Preview {
 
 #[derive(Default)]
 struct Progress {
+    timeline: timing::Timeline,
+    end: Option<End>,
+    sleep_possible: bool,
     warning: Option<Warning>,
     done: Option<Result<Recording>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Stopped,
+    NoSources,
+    EncoderTimeout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +162,6 @@ pub enum Warning {
 
 pub struct Active {
     pub record: Recording,
-    pub started: Instant,
     bus: Arc<Bus>,
     stop: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
@@ -157,6 +170,30 @@ pub struct Active {
 impl Active {
     pub fn levels(&self) -> Levels {
         self.bus.levels()
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.progress.lock().unwrap().timeline.recorded
+    }
+
+    pub fn missing(&self) -> Duration {
+        self.progress.lock().unwrap().timeline.missing
+    }
+
+    pub fn dropped_audio(&self) -> bool {
+        self.bus.dropped()
+    }
+
+    pub fn sleep_possible(&self) -> bool {
+        self.progress.lock().unwrap().sleep_possible
+    }
+
+    pub fn end(&self) -> Option<End> {
+        self.progress.lock().unwrap().end
+    }
+
+    pub fn all_lost(&self) -> bool {
+        !self.bus.any_live()
     }
 
     pub fn source_lost(&self) -> bool {

@@ -2,11 +2,11 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -46,39 +46,45 @@ pub fn sources() -> Result<Vec<Source>> {
     Ok(result)
 }
 
-struct Screen {
-    bus: Arc<Bus>,
-    last: Option<Instant>,
+#[derive(Default)]
+struct Latest {
+    pixels: Vec<u8>,
+    size: Option<(usize, usize, usize)>,
+    closed: bool,
 }
 
+struct Screen(Arc<Mutex<Latest>>);
+
 impl GraphicsCaptureApiHandler for Screen {
-    type Flags = Arc<Bus>;
+    type Flags = Arc<Mutex<Latest>>;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self { bus: ctx.flags, last: None })
+        Ok(Self(ctx.flags))
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<(), Self::Error> {
-        if self.last.is_some_and(|t| t.elapsed() < Duration::from_millis(80)) {
-            return Ok(());
-        }
-        self.last = Some(Instant::now());
         let mut buf = frame.buffer()?;
         let (w, h, stride) = (buf.width(), buf.height(), buf.row_pitch());
-        self.bus.picture(buf.as_raw_buffer(), w as usize, h as usize, stride as usize);
+        // The last event of a slide animation may be followed by minutes of silence.
+        // Coalesce changes before resizing, never discard the last event.
+        let mut latest = self.0.lock().unwrap();
+        latest.pixels.clear();
+        latest.pixels.extend_from_slice(buf.as_raw_buffer());
+        latest.size = Some((w as usize, h as usize, stride as usize));
         Ok(())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.bus.screen_lost();
+        self.0.lock().unwrap().closed = true;
         Ok(())
     }
 }
 
 pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
-    let _mic = audio::open(&bus, MIC);
-    let _system = source.as_ref().and_then(|_| audio::open(&bus, SYSTEM));
+    let mut mic = audio::Device::open(&bus, MIC);
+    let mut system = source.as_ref().map(|_| audio::Device::open(&bus, SYSTEM));
+    let latest = Arc::new(Mutex::new(Latest::default()));
     let mut screen = source.and_then(|item| {
         macro_rules! start {
             ($item:expr) => {
@@ -90,7 +96,7 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
                     MinimumUpdateIntervalSettings::Default,
                     DirtyRegionSettings::Default,
                     ColorFormat::Bgra8,
-                    bus.clone(),
+                    latest.clone(),
                 ))
             };
         }
@@ -105,11 +111,21 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
         capture.ok()
     });
     while !stop.load(Ordering::Acquire) {
-        if screen.as_ref().is_some_and(|s| s.is_finished()) {
-            bus.screen_lost();
-            screen = None;
+        mic.poll();
+        if let Some(system) = &mut system {
+            system.poll();
         }
-        thread::sleep(Duration::from_millis(50));
+        if let Some(capture) = &screen {
+            let mut frame = latest.lock().unwrap();
+            if frame.closed || capture.is_finished() {
+                drop(frame);
+                bus.screen_lost();
+                screen = None;
+            } else if let Some((w, h, stride)) = frame.size.take() {
+                bus.picture(&frame.pixels, w, h, stride);
+            }
+        }
+        thread::sleep(Duration::from_millis(80));
     }
     if let Some(screen) = screen {
         let _ = screen.stop();

@@ -77,12 +77,16 @@ pub fn sources() -> Result<Vec<Source>> {
 
 fn x11(source: Source, bus: &Bus, stop: &AtomicBool) -> Result<()> {
     let (conn, _) = x11rb::connect(None)?;
+    x11_on(conn, source, bus, stop)
+}
+
+fn x11_on(conn: impl Connection, source: Source, bus: &Bus, stop: &AtomicBool) -> Result<()> {
     let id = source.id as u32;
     if source.window {
         composite::query_version(&conn, 0, 4)?.reply()?;
         composite::redirect_window(&conn, id, composite::Redirect::AUTOMATIC)?.check()?;
     }
-    while !stop.load(Ordering::Acquire) {
+    let grab = || -> Result<()> {
         let geometry = conn.get_geometry(id)?.reply()?;
         let (w, h) = (geometry.width, geometry.height);
         ensure!(
@@ -96,11 +100,22 @@ fn x11(source: Source, bus: &Bus, stop: &AtomicBool) -> Result<()> {
         } else {
             id
         };
-        let frame = conn.get_image(ImageFormat::Z_PIXMAP, drawable, 0, 0, w, h, u32::MAX)?.reply()?;
+        let frame = conn.get_image(ImageFormat::Z_PIXMAP, drawable, 0, 0, w, h, u32::MAX)?.reply();
         if source.window {
             conn.free_pixmap(drawable)?;
         }
-        bus.picture(&frame.data, w.into(), h.into(), w as usize * 4);
+        bus.picture(&frame?.data, w.into(), h.into(), w as usize * 4);
+        Ok(())
+    };
+    while !stop.load(Ordering::Acquire) {
+        if let Err(error) = grab() {
+            if !source.window {
+                return Err(error);
+            }
+            // Minimize, desktop changes and resize races can invalidate the pixmap
+            // without destroying the window. Keep the previous frame in that case.
+            conn.get_window_attributes(id)?.reply()?;
+        }
         thread::sleep(Duration::from_millis(80));
     }
     Ok(())
@@ -126,61 +141,88 @@ impl Drop for Process {
     }
 }
 
+async fn in_session(
+    stop: &AtomicBool,
+    stream: impl Future<Output = Result<()>>,
+    close: impl Future<Output = ()>,
+) -> Result<()> {
+    let result = tokio::select! {
+        result = stream => result,
+        _ = async {
+            while !stop.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } => Ok(()),
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), close).await;
+    result
+}
+
 async fn portal(source: Source, bus: Arc<Bus>, stop: &AtomicBool) -> Result<()> {
     let proxy = Screencast::new().await?;
     let session = proxy.create_session(Default::default()).await?;
-    let embed = proxy.available_cursor_modes().await.is_ok_and(|modes| modes.contains(CursorMode::EMBEDDED));
-    let options = SelectSourcesOptions::default()
-        .set_cursor_mode(embed.then_some(CursorMode::EMBEDDED))
-        .set_sources(SourceType::from_bits_truncate(source.id as u32))
-        .set_multiple(false);
-    proxy.select_sources(&session, options).await?.response()?;
-    let result = proxy.start(&session, None, Default::default()).await?.response()?;
-    let stream = result.streams().first().ok_or_else(|| anyhow::anyhow!("no stream"))?;
-    let target = stream
-        .pipewire_serial()
-        .map_or_else(|| format!("path={}", stream.pipe_wire_node_id()), |serial| format!("target-object={serial}"));
-    let remote = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
-    // Pass only the granted fd. The session and proxy must outlive the GStreamer process.
-    let mut gst = Process(
-        tool("gst-launch-1.0")
-            .stdin(Stdio::from(remote))
-            .args([
-                "-q",
-                "pipewiresrc",
-                "fd=0",
-                &target,
-                "!",
-                "videorate",
-                "drop-only=true",
-                "max-rate=10",
-                "!",
-                "videoconvert",
-                "!",
-                "videoscale",
-                "add-borders=true",
-                "!",
-                "video/x-raw,format=BGRA,width=1280,height=720,pixel-aspect-ratio=1/1",
-                "!",
-                "fdsink",
-                "fd=1",
-                "sync=false",
-            ])
-            .spawn()?,
-    );
-    let mut raw = gst.0.stdout.take().unwrap();
-    thread::spawn(move || {
-        let mut buf = vec![0; WIDTH * HEIGHT * 4];
-        while raw.read_exact(&mut buf).is_ok() {
-            bus.picture(&buf, WIDTH, HEIGHT, WIDTH * 4);
+    let stream = async {
+        let embed = proxy.available_cursor_modes().await.is_ok_and(|modes| modes.contains(CursorMode::EMBEDDED));
+        let options = SelectSourcesOptions::default()
+            .set_cursor_mode(embed.then_some(CursorMode::EMBEDDED))
+            .set_sources(SourceType::from_bits_truncate(source.id as u32))
+            .set_multiple(false);
+        proxy.select_sources(&session, options).await?.response()?;
+        let result = proxy.start(&session, None, Default::default()).await?.response()?;
+        let stream = result.streams().first().ok_or_else(|| anyhow::anyhow!("no stream"))?;
+        let target = stream
+            .pipewire_serial()
+            .map_or_else(|| format!("path={}", stream.pipe_wire_node_id()), |serial| format!("target-object={serial}"));
+        let remote = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
+        // Pass only the granted fd. The session and proxy must outlive the GStreamer process.
+        let mut gst = Process(
+            tool("gst-launch-1.0")
+                .stdin(Stdio::from(remote))
+                .args([
+                    "-q",
+                    "pipewiresrc",
+                    "fd=0",
+                    &target,
+                    "!",
+                    // Limit conversion work, but keep the newest frame even if no other
+                    // buffer arrives after it (a static slide on an event-driven desktop).
+                    "queue",
+                    "leaky=downstream",
+                    "max-size-buffers=1",
+                    "!",
+                    "identity",
+                    "sleep-time=80000",
+                    "!",
+                    "videoconvert",
+                    "!",
+                    "videoscale",
+                    "add-borders=true",
+                    "!",
+                    "video/x-raw,format=BGRA,width=1280,height=720,pixel-aspect-ratio=1/1",
+                    "!",
+                    "fdsink",
+                    "fd=1",
+                    "sync=false",
+                ])
+                .spawn()?,
+        );
+        let mut raw = gst.0.stdout.take().unwrap();
+        thread::spawn(move || {
+            let mut buf = vec![0; WIDTH * HEIGHT * 4];
+            while raw.read_exact(&mut buf).is_ok() {
+                bus.picture(&buf, WIDTH, HEIGHT, WIDTH * 4);
+            }
+            bus.screen_lost();
+        });
+        while gst.0.try_wait()?.is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        bus.screen_lost();
-    });
-    while !stop.load(Ordering::Acquire) && gst.0.try_wait()?.is_none() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let _ = session.close().await;
-    Ok(())
+        Ok(())
+    };
+    in_session(stop, stream, async {
+        let _ = session.close().await;
+    })
+    .await
 }
 
 fn audio(source: usize, bus: Arc<Bus>) -> Result<Process> {
@@ -233,16 +275,7 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
         thread::spawn(move || {
             if wayland() {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    rt.block_on(async {
-                        tokio::select! {
-                            _ = portal(source, screen.clone(), &done) => {},
-                            _ = async {
-                                while !done.load(Ordering::Acquire) {
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                }
-                            } => {},
-                        }
-                    });
+                    let _ = rt.block_on(portal(source, screen.clone(), &done));
                 }
             } else {
                 let _ = x11(source, &screen, &done);
@@ -258,6 +291,91 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_window_resumes_after_mapping_and_stops_on_destroy() {
+        use std::io::BufRead;
+        use x11rb::protocol::xproto::{ChangeWindowAttributesAux, CreateWindowAux, WindowClass};
+
+        // Never use the caller's display, even on a developer's desktop.
+        let xvfb = Command::new("Xvfb")
+            .args(["-displayfd", "1", "-screen", "0", "320x240x24", "-nolisten", "tcp"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        if matches!(&xvfb, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("Xvfb is not installed");
+            return;
+        }
+        let mut server = Process(xvfb.unwrap());
+        let number = std::io::BufReader::new(server.0.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+        let display = format!(":{number}");
+        let (ctrl, n) = x11rb::connect(Some(&display)).unwrap();
+        let screen = &ctrl.setup().roots[n];
+        let id = ctrl.generate_id().unwrap();
+        ctrl.create_window(
+            screen.root_depth,
+            id,
+            screen.root,
+            0,
+            0,
+            32,
+            18,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new().background_pixel(0x112233),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        ctrl.map_window(id).unwrap().check().unwrap();
+        let (conn, _) = x11rb::connect(Some(&display)).unwrap();
+        let capture = Source { title: "test".into(), window: true, id: id as usize };
+        let bus = Arc::new(Bus::default());
+        let receiver = bus.clone();
+        let worker = thread::spawn(move || x11_on(conn, capture, &receiver, &AtomicBool::new(false)));
+        let wait_for = |test: &dyn Fn() -> bool| {
+            for _ in 0..100 {
+                if test() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("capture did not reach expected state");
+        };
+        wait_for(&|| bus.frame().is_some_and(|frame| frame[0] == 0x33));
+        ctrl.unmap_window(id).unwrap().check().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(!worker.is_finished(), "unmapped window is still alive");
+        ctrl.change_window_attributes(id, &ChangeWindowAttributesAux::new().background_pixel(0xaabbcc))
+            .unwrap()
+            .check()
+            .unwrap();
+        ctrl.map_window(id).unwrap().check().unwrap();
+        wait_for(&|| bus.frame().is_some_and(|frame| frame[0] == 0xcc));
+        ctrl.destroy_window(id).unwrap().check().unwrap();
+        wait_for(&|| worker.is_finished());
+        worker.join().unwrap().ok();
+    }
+
+    #[tokio::test]
+    async fn ending_a_preview_closes_the_portal_even_during_selection() {
+        let stop = AtomicBool::new(true);
+        let closed = AtomicBool::new(false);
+        in_session(&stop, std::future::pending(), async {
+            closed.store(true, Ordering::Release);
+        })
+        .await
+        .unwrap();
+        assert!(closed.load(Ordering::Acquire));
+        closed.store(false, Ordering::Release);
+        let error = in_session(&AtomicBool::new(false), async { anyhow::bail!("declined") }, async {
+            closed.store(true, Ordering::Release);
+        })
+        .await;
+        assert!(error.is_err() && closed.load(Ordering::Acquire));
+    }
 
     #[test]
     fn picker_only_offers_sources_the_portal_exposes() {

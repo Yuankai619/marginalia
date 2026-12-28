@@ -4502,7 +4502,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-capture",
+ "windows-sys 0.61.2",
  "x11rb",
+ "zbus 6.9.0",
 ]
 
 [[package]]

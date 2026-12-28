@@ -3,7 +3,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -27,6 +30,7 @@ pub struct Levels {
     pub screen: State,
     pub mic_peak: f32,
     pub system_peak: f32,
+    pub system_heard: bool,
 }
 
 #[derive(Default)]
@@ -34,6 +38,7 @@ struct Audio {
     state: State,
     samples: VecDeque<f32>,
     peak: f32,
+    heard: bool,
     last: Option<Instant>,
 }
 
@@ -54,6 +59,7 @@ struct Video {
 pub(crate) struct Bus {
     audio: Mutex<[Audio; 2]>,
     video: Mutex<Video>,
+    dropped: AtomicBool,
 }
 
 impl Bus {
@@ -66,12 +72,26 @@ impl Bus {
             track.samples.push_back(sample);
             track.peak = track.peak.max(sample.abs().min(1.));
         }
+        track.heard |= track.peak >= 0.003;
         let overflow = track.samples.len().saturating_sub(3 * SAMPLES);
-        track.samples.drain(..overflow);
+        if overflow > 0 {
+            track.samples.drain(..overflow);
+            self.glitch();
+        }
+    }
+
+    pub fn glitch(&self) {
+        self.dropped.store(true, Ordering::Relaxed);
+    }
+
+    pub fn dropped(&self) -> bool {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     pub fn lost(&self, source: usize) {
-        self.audio.lock().unwrap()[source].state = State::Lost;
+        let mut tracks = self.audio.lock().unwrap();
+        tracks[source].state = State::Lost;
+        tracks[source].heard = false;
     }
 
     pub fn screen_lost(&self) {
@@ -114,6 +134,7 @@ impl Bus {
             system: tracks[SYSTEM].state,
             mic_peak: tracks[MIC].meter(),
             system_peak: tracks[SYSTEM].meter(),
+            system_heard: tracks[SYSTEM].heard,
             screen: self.video.lock().unwrap().state,
         }
     }
@@ -129,9 +150,11 @@ impl Bus {
     }
 
     pub fn reset(&self) {
-        for track in self.audio.lock().unwrap().iter_mut() {
+        let mut tracks = self.audio.lock().unwrap();
+        for track in tracks.iter_mut() {
             track.samples.clear();
         }
+        self.dropped.store(false, Ordering::Relaxed);
     }
 
     pub fn mix(&self) -> Vec<u8> {
@@ -151,6 +174,17 @@ impl Bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_drops_after_start_are_reported() {
+        let bus = Bus::default();
+        bus.samples(MIC, std::iter::repeat_n(0.4, 5 * SAMPLES));
+        bus.reset();
+        assert!(!bus.dropped());
+        bus.samples(MIC, std::iter::repeat_n(0.3, 4 * SAMPLES));
+        assert!(bus.dropped());
+        assert!(bus.any_live());
+    }
 
     #[test]
     fn preview_is_excluded_and_sources_fail_independently() {

@@ -991,8 +991,15 @@ completion or explicit discard.
 
 Desktop capture uses a 48 kHz mono mix, a limiter and optional 1280 × 720 video at
 10 frames per second. FFmpeg encodes a continuous AAC and optional H.264 stream.
-Each source buffers at most 300 ms of audio or the latest frame. Suspend does not
-backfill the sleeping interval. Recovery can lose the last unflushed fragment.
+Each source buffers at most 300 ms of audio or the latest frame. An eight-fragment
+bounded channel separates FFmpeg output from synchronous disk writes. Only complete
+fragments committed to disk count towards a recoverable prefix. The last fragment
+and any queued but uncommitted data can be lost in a crash. The timer counts written
+100 ms media intervals. Report audio overruns and clock gaps of at least one second
+without backfilling a suspended interval. Request idle sleep inhibition while capturing.
+Allow five seconds for a lost final source to return. Terminate a stuck encoder after
+eight seconds without input progress or five seconds after stop, and finalize the
+complete prefix through the normal writer protocol.
 
 The web client uses a Web Audio compressor and opens IndexedDB `marginalia-recordings` v2. It waits for the strict
 read-write transaction adding the writer under the recording id in `writers` to commit
