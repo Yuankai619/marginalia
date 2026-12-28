@@ -8,7 +8,9 @@ titles go into the initial prompt to bias the decoder toward the right terms.
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 
@@ -45,6 +47,59 @@ def _device() -> str:
             except OSError:
                 return "cpu"
     return "auto"
+
+
+def fetch_model(name: str, report: Callable[[str], None]) -> None:
+    """Download the model when it is not here yet, and say how far that is: the default one has 1.6 GB, which takes
+    minutes. Left to load_model, nothing would tell a download from a program that hangs."""
+    from faster_whisper import utils
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    if config.WHISPER_REVISION or os.path.isdir(name):
+        return
+    try:
+        # A download that was cut short leaves only the small files.
+        if os.path.exists(os.path.join(utils.download_model(name, local_files_only=True), "model.bin")):
+            return
+    except LocalEntryNotFoundError:
+        pass
+
+    from huggingface_hub import snapshot_download
+
+    bars = []
+
+    class Bar(utils.disabled_tqdm):
+        """Counts silently. One bar is for bytes received, one for bytes on disk, which come in much later."""
+
+        def __init__(self, *args, **options):
+            super().__init__(*args, **options)
+            if options.get("unit") == "B":
+                bars.append(self)
+
+        def update(self, n=1):
+            self.n += n or 0
+
+    failure = []
+
+    def download() -> None:
+        try:
+            # The same files as utils.download_model, which has no way to follow it.
+            snapshot_download(utils._MODELS.get(name, name), tqdm_class=Bar, allow_patterns=[
+                "config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.*"])  # fmt: skip
+        except BaseException as exc:  # noqa: BLE001 - raised below, in the job's own thread
+            failure.append(exc)
+
+    worker = threading.Thread(target=download, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        cancel.checkpoint()
+        done = max((bar.n for bar in bars), default=0) / 1e6
+        total = max((bar.total or 0 for bar in bars), default=0) / 1e6
+        size = f"，{min(done, total):.0f}／{total:.0f} MB" if total else ""
+        report(f"第一次使用，下載語音模型{size}")
+        worker.join(1)
+    if failure:
+        raise failure[0]
 
 
 def load_model(name: str, device: str = "auto"):
@@ -96,6 +151,7 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
         write_json(wav_meta, fingerprint)
 
     model_name = model_name or config.WHISPER_MODEL
+    fetch_model(model_name, lambda message: progress(0.01, message))
     args = (str(wav), model_name, initial_prompt(course))
     language, total = None, v.get("duration") or 1
     segs = []

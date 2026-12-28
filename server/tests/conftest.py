@@ -1,7 +1,12 @@
 import pytest
 
-from marginalia import config
+from marginalia import config, transcribe
 from marginalia.store import Course
+
+
+@pytest.fixture(autouse=True)
+def no_model_download(monkeypatch):
+    monkeypatch.setattr(transcribe, "fetch_model", lambda *_: None)
 
 
 @pytest.fixture

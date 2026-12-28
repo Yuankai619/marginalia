@@ -196,6 +196,7 @@ def decode(course, vid, pcm, turns, progress):
                 partial, {"segments": segments, "sourceFingerprint": fingerprint}
             )
 
+    transcribe.fetch_model(config.WHISPER_MODEL, lambda message: progress(0, message))
     spans = list(clips(turns, total))
     if config.GPU:
         gpu.run(
