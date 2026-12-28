@@ -28,6 +28,9 @@ pub const GAVE_UP_VARIABLE: &str = "MARGINALIA_GAVE_UP_VERSION";
 /// Set for a downloaded version to the app folder the user installed.
 pub const INSTALLED_VARIABLE: &str = "MARGINALIA_INSTALLED_APP";
 
+/// Set for a version whose start has been noted.
+const NOTED_VARIABLE: &str = "MARGINALIA_START_NOTED";
+
 const QUIT_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(150);
 
@@ -85,6 +88,14 @@ pub fn report_ready() {
         && let Err(error) = fs::write(&file, id.as_encoded_bytes())
     {
         log::warn!("could not report to the updater: {error}");
+    }
+}
+
+/// This process ends because the app is open already. Its own start did not fail, but nothing is known about the start
+/// of the other one.
+pub fn open_already(versions: &Versions, running: &Path) {
+    if std::env::var_os(NOTED_VARIABLE).is_some() {
+        versions.came_up(running);
     }
 }
 
@@ -219,7 +230,8 @@ pub fn start_newest(versions: &Versions, own: &Version, running: &Path) -> Optio
     let mut given_up: Option<Version> = None;
     while let Some((name, version, app)) = versions.to_start_named(own) {
         let mut command = Command::new(Layout::of(&app).app);
-        command.args(std::env::args_os().skip(1)).env_remove(GAVE_UP_VARIABLE).env(INSTALLED_VARIABLE, running);
+        command.args(std::env::args_os().skip(1)).env(INSTALLED_VARIABLE, running);
+        command.env_remove(GAVE_UP_VARIABLE).env_remove(NOTED_VARIABLE);
         if let Some(version) = &given_up {
             command.env(GAVE_UP_VARIABLE, version.to_string());
         }
@@ -230,6 +242,9 @@ pub fn start_newest(versions: &Versions, own: &Version, running: &Path) -> Optio
                 return Some(Instead::NotNoted(version, error.to_string()));
             }
         };
+        if let Start::Noted { .. } = start {
+            command.env(NOTED_VARIABLE, "1");
+        }
         let started = match &start {
             Start::Broken => None,
             _ => command.spawn().inspect_err(|error| log::error!("could not start {name}: {error}")).ok(),
