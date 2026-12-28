@@ -6,9 +6,34 @@ import { Button, ButtonLink } from "@/components/ui/button";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { useTitle } from "@/lib/use-title";
 import { errorMessage } from "@/lib/utils";
-import { request, type Voiceprint } from "./api";
+import { request, type Voiceprint, type VoiceprintSample } from "./api";
 import { useAsk } from "./ask";
 import { field } from "./Recorder";
+
+const localTime = (value: string) => new Date(value).toLocaleString("zh-TW");
+
+function SampleInfo({
+  sample,
+  number,
+}: {
+  sample: VoiceprintSample;
+  number: number;
+}) {
+  const { source, addedAt } = sample;
+  return (
+    <span className="grid min-w-0 flex-1 gap-0.5 break-words text-[0.8125rem]">
+      <span className="text-sm font-medium">
+        {source
+          ? `${source.title}（說話者 ${source.speaker.slice(1)}）`
+          : `舊版樣本 ${number}，未記錄來源`}
+      </span>
+      {source && <span>錄製時間 {localTime(source.recordedAt)}</span>}
+      <span>
+        {addedAt ? `加入時間 ${localTime(addedAt)}` : "未記錄加入時間"}
+      </span>
+    </span>
+  );
+}
 
 function Entry({
   item,
@@ -23,6 +48,55 @@ function Entry({
   const [target, setTarget] = useState("");
   const [busy, setBusy] = useState(false);
   const { ask, dialog } = useAsk();
+  const [samples, setSamples] = useState<VoiceprintSample[] | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (!expanded) return;
+    let active = true;
+    request<VoiceprintSample[]>(`/voiceprints/${item.id}/samples`).then(
+      (rows) => active && setSamples(rows),
+      (e) => {
+        if (!active) return;
+        toast.error(errorMessage(e));
+        setExpanded(false);
+        reload();
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [expanded, item, reload]);
+
+  async function remove(sample: VoiceprintSample, number: number) {
+    if (
+      !(await ask({
+        title: `移除「${item.name}」的這個樣本？`,
+        description: (
+          <>
+            <SampleInfo sample={sample} number={number} />
+            {samples?.length === 1 && "這是最後一個樣本，這筆聲紋也會刪除。"}
+            移除後無法復原。過去的逐字稿會保留。
+          </>
+        ),
+        confirm: "移除樣本",
+        danger: true,
+      }))
+    )
+      return;
+    setBusy(true);
+    try {
+      await request(`/voiceprints/${item.id}/samples/${sample.id}`, "DELETE");
+      toast.success("已移除樣本。請檢查其他錄製中自動辨識的姓名。");
+      setSamples((rows) => rows?.filter((s) => s.id !== sample.id) ?? null);
+    } catch (e) {
+      setSamples(null);
+      toast.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+      reload();
+    }
+  }
+
   async function change(action: "rename" | "merge" | "delete") {
     const path = `/voiceprints/${item.id}`;
     const destination = items.find((v) => v.id === target);
@@ -86,11 +160,40 @@ function Entry({
         >
           儲存姓名
         </Button>
+        <Button
+          variant="outline"
+          disabled={busy}
+          aria-expanded={expanded}
+          onClick={() => {
+            setSamples(null);
+            setExpanded(!expanded);
+          }}
+        >
+          {expanded ? "收合樣本" : `查看 ${item.samples} 個樣本`}
+        </Button>
         <span className="text-[0.8125rem]">
-          {item.samples} 個樣本，建立於{" "}
-          {new Date(item.createdAt).toLocaleDateString("zh-TW")}
+          建立於 {new Date(item.createdAt).toLocaleDateString("zh-TW")}
         </span>
       </div>
+      {expanded && !samples && <LoadingState />}
+      {expanded && samples && (
+        <ol className="divide-y divide-hairline text-sm">
+          {samples.map((sample, index) => (
+            <li key={sample.id} className="flex items-center gap-3 py-2">
+              <SampleInfo sample={sample} number={index + 1} />
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-destructive"
+                disabled={busy}
+                onClick={() => remove(sample, index + 1)}
+              >
+                移除樣本
+              </Button>
+            </li>
+          ))}
+        </ol>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         {items.length > 1 && (
           <>

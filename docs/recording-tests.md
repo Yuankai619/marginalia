@@ -30,6 +30,7 @@ done
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_fixture.py
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_asr.py large-v3-turbo
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_asr.py small
+  PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_asr.py large-v3-turbo --conversion
   uv run python tools/recording_benchmark.py "$RECORDING_FIXTURES/clean.wav" "$RECORDING_FIXTURES/mixed.wav"
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_calibration.py calibrate
   PYTHONPATH="$RECORDING_FIXTURES/tts" uv run python tools/recording_calibration.py stress
@@ -53,6 +54,14 @@ old prompt, the default model once replaced the short reply with prompt text.
 This was intermittent. In faster synthetic speech, inflections and initial words
 could still be misheard. Both models also confused some technical abbreviations.
 A code switch can be translated or truncated within a single decoder window.
+
+The separate `--conversion` check uses 16 Mandarin and 8 Mandarin/English clips.
+On CPU with two threads, the default `large-v3-turbo` produced all 30 expected Traditional
+Chinese phrases across 24 clips in segment text, word labels and text attributed to each
+speaker, with zero prompt leaks. These include the three reported examples containing
+然後, 後面, 裡面, 後果, 之後, 製造 and 準確. This check targets script conversion.
+Whisper still misheard some words (先檢查 became 現檢查) and dropped the English
+endings “network” and “Visual Studio Code”.
 
 The DER benchmark measures both online and full-session methods at both span caps.
 The verification benchmark skips the original 144 voices in a fixed permutation.

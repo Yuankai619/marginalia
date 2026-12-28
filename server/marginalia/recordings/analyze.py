@@ -187,15 +187,24 @@ def result(rid: str) -> dict:
         raise HTTPException(409, "說話者分析尚未完成")
     entries = library.read()
     for s in data["speakers"]:
-        # The undo handle is durable before the sample is added, and removed
-        # after the sample. Recover either interrupted write on the next read.
+        # Only an interrupted confirm/undo rolls back the name. Removing a
+        # sample separately in the library leaves the historical label intact.
         mark = s.get("confirmation")
         if mark and mark["suggestion"] in entries:
             entry = entries[mark["suggestion"]]
-            if mark["id"] not in entry.get("confirmations", {}):
-                _restore(s)
-        if s["voiceprint"] not in entries:
+            if not library.has_sample(entry, mark["id"]):
+                if mark.get("pending"):
+                    _restore(s)
+                else:
+                    s.pop("confirmation")
+                    if not mark.get("edited"):
+                        s["voiceprint"] = None
+        entry = entries.get(s["voiceprint"])
+        if not entry or (
+            s.get("sampleId") and not library.has_sample(entry, s["sampleId"])
+        ):
             s["voiceprint"] = None
+            s.pop("sampleId", None)
         s["canEnroll"] = s["id"] in data["ranges"] and not s["voiceprint"]
     return data
 
@@ -205,6 +214,7 @@ def public(data: dict) -> dict:
     speakers = []
     for speaker in data["speakers"]:
         row = speaker.copy()
+        row.pop("sampleId", None)
         if mark := row.pop("confirmation", None):
             row["undoConfirmation"] = mark["id"]
         suggestion = entries.get(row.pop("suggestion", None))
@@ -253,6 +263,8 @@ def correct(
         if undo:
             if speaker.get("confirmation", {}).get("id") != undo:
                 raise HTTPException(409, "確認紀錄已變更，請重新整理")
+            speaker["confirmation"]["pending"] = True
+            store.persist(path, data)
             library.remove_confirmation(undo)
             _restore(speaker)
             store.persist(path, data)
@@ -276,28 +288,41 @@ def correct(
             before = library.read()
             library.check_name(before, name, add_to)
             vector, channel = _enrollment_sample(record, data, sid)
+            source = {
+                "recording": rid,
+                "title": record["title"],
+                "recordedAt": record["createdAt"],
+                "speaker": sid,
+            }
+            token = uuid4().hex
             if confirm:
-                token = uuid4().hex
                 speaker["confirmation"] = {
                     "id": token,
+                    "pending": True,
                     "name": speaker["name"],
                     "suggestion": speaker.pop("suggestion"),
                 }
                 speaker.update(
                     name=name, match="manual", voiceprint=add_to, canEnroll=False
                 )
+                # Persist the undo handle before the library mutation.
+                # If interrupted, the sample id determines which write landed.
                 store.persist(path, data)
-                library.enroll(
-                    name, vector, add_to=add_to, channel=channel, confirmation=token
-                )
-                return public(data)
-            speaker.update(
-                voiceprint=library.enroll(name, vector, add_to=add_to, channel=channel),
-                canEnroll=False,
+            pid = library.enroll(
+                name,
+                vector,
+                add_to=add_to,
+                channel=channel,
+                sample_id=token,
+                source=source,
             )
+            if confirm:
+                del speaker["confirmation"]["pending"]
+            else:
+                speaker.update(voiceprint=pid, sampleId=token, canEnroll=False)
         elif name and name != speaker["name"]:
             speaker.update(voiceprint=None, canEnroll=sid in data["ranges"])
-        if name:
+        if name and not confirm:
             if "confirmation" in speaker and (enroll or name != speaker["name"]):
                 speaker["confirmation"]["edited"] = True
             speaker.pop("suggestion", None)

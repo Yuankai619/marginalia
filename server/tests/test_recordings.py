@@ -339,6 +339,7 @@ def test_bilingual_clips_rebase_word_times_and_bound_long_audio(course, monkeypa
         "咸豐、雲朵、人云亦云、周先生、游同學、谷醫師、朴教授",
         "發現剪頭髮不影響開發，請執行 git commit --amend。",
         "么妹雇人檢查發霉的桌面。",
+        "余教授說後面有古迹，后里的里長在裡面。",
     ],
 )
 def test_traditional_text_is_unchanged(text):
@@ -357,6 +358,22 @@ def test_traditional_text_is_unchanged(text):
         ("会后，后里区里长在这里说明计划。", "會後，后里區里長在這裡說明計劃。"),
         ("开发、发现、头发、理发、发型。", "開發、發現、頭髮、理髮、髮型。"),
         ("我觉得第二组的报告比较完整", "我覺得第二組的報告比較完整"),
+        (
+            "然后我们来看后面的内容里面有两个重点",
+            "然後我們來看後面的內容裡面有兩個重點",
+        ),
+        ("这个后果很严重,所以之后要特别注意", "這個後果很嚴重,所以之後要特別注意"),
+        ("制造过程里面加格和准确率都很重要", "製造過程裡面加格和準確率都很重要"),
+        ("余老师说：訊號干擾很嚴重", "余老師說：訊號干擾很嚴重"),
+        ("请于老师、余教授和范同学看后面", "請于老師、余教授和范同學看後面"),
+        ("我姓余，他姓范，然后请于同学发言。", "我姓余，他姓范，然後請于同學發言。"),
+        ("然后按 Enter，里面有两行 Python。", "然後按 Enter，裡面有兩行 Python。"),
+        ("课本里面有很多不同的例子", "課本裡面有很多不同的例子"),
+        ("然后里面有两个例子。", "然後裡面有兩個例子。"),
+        ("CPU是怎么工作的", "CPU是怎麼工作的"),
+        ("然后老师问，这里同学多吗？", "然後老師問，這裡同學多嗎？"),
+        ("余先生和范医生在后面说话。", "余先生和范醫生在後面說話。"),
+        ("之后同学们会请岳老师来。", "之後同學們會請岳老師來。"),
     ],
 )
 def test_only_simplified_parts_are_converted(source, expected):
@@ -597,7 +614,7 @@ def test_undo_after_personal_name_edit_keeps_new_label(suggested):
     assert restored["voiceprint"] is None and library.read() == before
 
 
-@pytest.mark.parametrize("interrupt", ["confirm", "undo"])
+@pytest.mark.parametrize("interrupt", ["confirm", "commit", "undo"])
 def test_interrupted_confirmation_leaves_no_untracked_sample(
     suggested, monkeypatch, interrupt
 ):
@@ -609,15 +626,25 @@ def test_interrupted_confirmation_leaves_no_untracked_sample(
         change = {"undoConfirmation": token}
     real = store.persist
 
-    def fail_second_write(path, data):
-        if path.name == (
-            "voiceprints.json" if interrupt == "confirm" else "result.json"
+    def interrupt_write(path, data):
+        if interrupt == "confirm" and path.name == "voiceprints.json":
+            raise OSError(errno.ENOSPC, "out of space")
+        if (
+            interrupt == "commit"
+            and path.name == "result.json"
+            and not data["speakers"][0]["confirmation"].get("pending")
+        ):
+            raise OSError(errno.ENOSPC, "out of space")
+        if (
+            interrupt == "undo"
+            and path.name == "result.json"
+            and "confirmation" not in data["speakers"][0]
         ):
             raise OSError(errno.ENOSPC, "out of space")
         real(path, data)
 
     with monkeypatch.context() as patch:
-        patch.setattr(store, "persist", fail_second_write)
+        patch.setattr(store, "persist", interrupt_write)
         assert c.patch(edit, json=change).status_code == 507
     speaker = c.get(f"/api/recordings/{rid}/result").json()["speakers"][0]
     assert "undoConfirmation" not in speaker and speaker["suggestion"] == "王老師"
@@ -631,15 +658,117 @@ def test_undo_out_of_order_preserves_other_confirmations(root):
     pid = library.enroll("王老師", axis)
     before = library.read()
     for token, vector in [("first", axis), ("second", -axis)]:
-        library.enroll(
-            "王老師", vector, add_to=pid, channel=-vector, confirmation=token
-        )
+        library.enroll("王老師", vector, add_to=pid, channel=-vector, sample_id=token)
     library.remove_confirmation("first")
     entry = library.read()[pid]
     assert entry["vectors"] == [axis.tolist(), (-axis).tolist()]
     assert entry["channels"] == [axis.tolist()]
     library.remove_confirmation("second")
     assert library.read() == before
+
+
+def test_remove_confirmed_sample_after_permanent_recording_deletion(suggested):
+    c, edit, rid, pid = suggested
+    recording = f"/api/recordings/{rid}"
+    assert c.patch(recording, json={"title": "期末討論"}).is_success
+    original = library.read()
+    assert c.patch(edit, json=CONFIRM).is_success
+    assert c.delete(recording).status_code == 204
+    assert not store.folder(rid).exists()
+
+    path = f"/api/voiceprints/{pid}/samples"
+    res = c.get(path)
+    assert res.is_success, res.text
+    first, added = res.json()
+    assert set(added) == {"id", "addedAt", "source"}
+    assert added["id"] != first["id"] and added["addedAt"]
+    assert added["source"]["title"] == "期末討論"
+    assert added["source"]["recording"] == rid
+    assert added["source"]["speaker"] == "s1"
+    assert added["source"]["recordedAt"]
+    assert set(added["source"]) == {"title", "recording", "speaker", "recordedAt"}
+    assert "期末討論" not in c.get("/api/voiceprints").text
+    remove = f"{path}/{added['id']}"
+    assert c.delete(remove).status_code == 204
+    assert c.delete(remove).status_code == 404
+    assert c.get(path).json() == [first]
+    assert library.read() == original
+    assert "期末討論" not in store.private("voiceprints.json").read_text()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_removing_a_library_sample_keeps_the_recording_label(suggested, confirmed):
+    c, edit, rid, pid = suggested
+    body = CONFIRM if confirmed else {"name": "王老師", "enroll": True, "addTo": pid}
+    assert c.patch(edit, json=body).is_success
+    path = f"/api/voiceprints/{pid}/samples"
+    sample = c.get(path).json()[-1]
+    assert c.delete(f"{path}/{sample['id']}").status_code == 204
+    speaker = c.get(f"/api/recordings/{rid}/result").json()["speakers"][0]
+    assert speaker["name"] == "王老師" and speaker["match"] == "manual"
+    assert speaker["voiceprint"] is None and speaker["canEnroll"]
+    assert "undoConfirmation" not in speaker and "sampleId" not in speaker
+
+
+def test_manual_sample_source_survives_merge_and_deleting_last_removes_profile(
+    completed,
+):
+    c, path, record, _ = completed
+    speaker = c.patch(
+        f"{path}/speakers/s1", json={"name": "講師", "enroll": True}
+    ).json()["speakers"][0]
+    src = f"/api/voiceprints/{speaker['voiceprint']}"
+    (sample,) = c.get(f"{src}/samples").json()
+    assert sample["source"]["recording"] == record["id"]
+    assert sample["source"]["recordedAt"] == record["createdAt"]
+    assert sample["source"]["title"] == record["title"]
+    assert sample["addedAt"]
+    dest = library.enroll("新姓名", np.array([0.0, 1.0]))
+    dest_path = f"/api/voiceprints/{dest}"
+    assert c.delete(f"{dest_path}/samples/{sample['id']}").status_code == 404
+    assert c.post(
+        f"{dest_path}/merge", json={"source": speaker["voiceprint"]}
+    ).is_success
+    assert c.delete(f"{src}/samples/{sample['id']}").status_code == 404
+    old, merged = c.get(f"{dest_path}/samples").json()
+    assert merged == sample
+    assert c.delete(f"{dest_path}/samples/{old['id']}").status_code == 204
+    assert c.delete(f"{dest_path}/samples/{old['id']}").status_code == 404
+    assert c.get(f"{dest_path}/samples").json() == [sample]
+    assert c.delete(f"{dest_path}/samples/{sample['id']}").status_code == 204
+    assert c.get("/api/voiceprints").json() == []
+    assert library.read() == {}
+    assert c.get(f"{path}/result").json()["speakers"][0]["name"] == "講師"
+
+
+def test_legacy_samples_get_stable_ids_and_keep_exact_confirmation_pairs(root):
+    store.private().mkdir(parents=True)
+    axis = np.array([1.0, 0.0])
+    pid = library.enroll("王老師", axis)
+    data = library.read()
+    entry = data[pid]
+    entry.pop("sampleInfo", None)
+    entry.update(
+        vectors=[[1, 0], [0, 1], [-1, 0]],
+        channels=[[0, -1], [1, 0]],
+        confirmations={"c" * 32: [2, 1]},
+    )
+    library.write(data)
+    path = f"/api/voiceprints/{pid}/samples"
+    with client() as c:
+        rows = c.get(path).json()
+        assert rows == c.get(path).json()
+        assert all(row["source"] is None for row in rows)
+        assert rows[1]["addedAt"] is None
+        assert c.delete(f"{path}/{rows[0]['id']}").status_code == 204
+        assert c.get(path).json() == rows[1:]
+        # A partial legacy array cannot prove which unmarked variant belonged
+        # to the deleted voice. Keep only variants with a known pairing.
+        assert library.read()[pid]["channels"] == [[1, 0]]
+        library.remove_confirmation("c" * 32)
+        assert c.get(path).json() == [rows[1]]
+        assert library.read()[pid]["vectors"] == [[0, 1]]
+        assert not library.read()[pid].get("channels")
 
 
 def test_duplicate_enrollment_needs_confirmation(completed):
@@ -675,6 +804,37 @@ def test_append_rollback_preserves_existing_samples(completed, monkeypatch):
     with pytest.raises(OSError):
         analyze.correct(record, "s1", "Prof", None, True, pid)
     assert library.read() == before
+
+
+def test_ready_recording_can_move_as_soon_as_the_result_is_visible(root, monkeypatch):
+    from threading import Event
+
+    saved, release = Event(), Event()
+    process = analyze.process
+
+    def delayed_exit(*args):
+        process(*args)
+        saved.set()
+        assert release.wait(timeout=5)
+
+    monkeypatch.setattr(analyze, "process", delayed_exit)
+    monkeypatch.setattr(analyze.speech, "decode", fake_asr)
+    monkeypatch.setattr(diarize, "windows", lambda *args: [])
+    with client() as c:
+        target = Course("target")
+        target.materials.mkdir(parents=True)
+        path = start(c)
+        c.put(f"{path}/chunks/0", content=audio())
+        try:
+            assert c.post(f"{path}/finish", json={"chunks": 1}).is_success
+            assert saved.wait(timeout=5)
+            assert c.get(path).json()["state"] == "processing"
+            assert c.get("/api/recordings").json()[0]["state"] == "processing"
+            assert c.get(f"{path}/result").status_code == 409
+        finally:
+            release.set()
+        assert finish(c, path, 1)["state"] == "ready"
+        assert c.patch(path, json={"course": target.id}).is_success
 
 
 def test_round_trip_and_retry_after_move_failure(completed, monkeypatch):

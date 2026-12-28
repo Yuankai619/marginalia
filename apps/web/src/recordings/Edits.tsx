@@ -8,6 +8,7 @@ import type { Course } from "@/lib/types";
 import { errorMessage } from "@/lib/utils";
 import {
   type Recording,
+  RecordingError,
   type Result,
   request,
   type Speaker,
@@ -147,22 +148,51 @@ type SpeakerProps = {
   recording: string;
   speaker: Speaker;
   update: (result: Result) => void;
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
 };
 
-export function Suggestion({ recording, speaker, update }: SpeakerProps) {
-  const [busy, setBusy] = useState(false);
+export function Suggestion({
+  recording,
+  speaker,
+  update,
+  busy,
+  setBusy,
+}: SpeakerProps) {
   const { suggestion, undoConfirmation } = speaker;
   async function apply(change: object) {
     setBusy(true);
     try {
+      const path = sessionPath(recording);
       update(
         await request<Result>(
-          `${sessionPath(recording)}/speakers/${speaker.id}`,
+          `${path}/speakers/${speaker.id}`,
           "PATCH",
           change,
         ),
       );
+      if (undoConfirmation)
+        toast.success("已復原確認。請檢查其他錄製中自動辨識的姓名。");
     } catch (e) {
+      if (e instanceof RecordingError && e.status === 409) {
+        try {
+          const result = await request<Result>(
+            `${sessionPath(recording)}/result`,
+          );
+          update(result);
+          const current = result.speakers.find((s) => s.id === speaker.id);
+          if (
+            current?.suggestion !== suggestion ||
+            current?.undoConfirmation !== undoConfirmation
+          ) {
+            toast.info("說話者資料已變更，已載入最新結果。");
+            return;
+          }
+        } catch (refreshError) {
+          toast.error(errorMessage(refreshError));
+          return;
+        }
+      }
       toast.error(errorMessage(e));
     } finally {
       setBusy(false);
@@ -209,13 +239,18 @@ export function Suggestion({ recording, speaker, update }: SpeakerProps) {
   );
 }
 
-export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
+export function EditSpeaker({
+  recording,
+  speaker,
+  update,
+  busy,
+  setBusy,
+}: SpeakerProps) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState(speaker.name);
   const [role, setRole] = useState(speaker.role);
   const [enroll, setEnroll] = useState(false);
   const { ask, dialog } = useAsk();
-  const [busy, setBusy] = useState(false);
   async function save(e: React.FormEvent) {
     e.preventDefault();
     const store = enroll && speaker.canEnroll;
@@ -266,6 +301,7 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
       <Button
         size="icon-sm"
         variant="ghost"
+        disabled={busy}
         aria-label={`編輯${speaker.name}`}
         onClick={() => {
           // Always from what is saved: consent given in an earlier, cancelled edit does not count.
@@ -284,6 +320,7 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
             姓名
             <input
               autoFocus
+              disabled={busy}
               value={name}
               maxLength={120}
               onChange={(e) => setName(e.target.value)}
@@ -294,6 +331,7 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
             角色{speaker.roleInferred ? "（推測）" : ""}
             <input
               placeholder="例如：老師"
+              disabled={busy}
               value={role}
               maxLength={40}
               onChange={(e) => setRole(e.target.value)}
@@ -304,6 +342,7 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
             <Button
               type="button"
               variant="outline"
+              disabled={busy}
               onClick={() => setName(speaker.suggestion ?? "")}
             >
               填入建議姓名「{speaker.suggestion}」
@@ -314,6 +353,7 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
               <input
                 className="mt-1.5"
                 type="checkbox"
+                disabled={busy}
                 checked={enroll}
                 onChange={(e) => setEnroll(e.target.checked)}
               />

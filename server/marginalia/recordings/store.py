@@ -172,7 +172,13 @@ def check_writer(record: dict, writer: str | None, force: bool = False) -> None:
 
 
 def state(record: dict, jobs) -> dict:
-    if record["state"] == "processing":
+    if record["state"] == "ready":
+        # The durable result can precede job completion. Until the runner
+        # releases this recording, a move or delete would still return 409.
+        job = jobs.get(record["job"])
+        if job and job["state"] in ("queued", "running"):
+            record["state"] = "processing"
+    elif record["state"] == "processing":
         job = jobs.get(record["job"])
         if not job or job["state"] in ("failed", "cancelled"):
             record["state"] = "failed"
