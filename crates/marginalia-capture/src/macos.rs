@@ -51,16 +51,14 @@ impl SCStreamOutputTrait for Output {
     fn did_output_sample_buffer(&self, sample: CMSampleBuffer, kind: SCStreamOutputType) {
         match kind {
             SCStreamOutputType::Screen => {
-                if let Some(pixel) = sample.pixel_buffer()
+                if let Some(pixel) = sample.image_buffer()
                     && let Ok(guard) = pixel.lock(CVPixelBufferLockFlags::READ_ONLY)
-                    // The buffer is locked for the entire copy and configured as packed BGRA.
-                    && let Some(bytes) = unsafe { guard.as_slice() }
                 {
-                    self.0.picture(bytes, guard.width(), guard.height(), guard.bytes_per_row());
+                    self.0.picture(guard.as_slice(), guard.width(), guard.height(), guard.bytes_per_row());
                 }
             }
             SCStreamOutputType::Audio => {
-                if let Ok(list) = sample.audio_buffer_list()
+                if let Some(list) = sample.audio_buffer_list()
                     && let Some(mono) = list.get(0)
                 {
                     self.0.samples(SYSTEM, mono.data().as_chunks::<4>().0.iter().copied().map(f32::from_ne_bytes));
@@ -81,8 +79,7 @@ fn capture(item: Source, bus: &Arc<Bus>) -> Option<SCStream> {
             .with_display(content.displays().iter().find(|d| d.display_id() as usize == item.id)?)
             .with_excluding_windows(&[])
     }
-    .build()
-    .ok()?;
+    .build();
     let config = SCStreamConfiguration::new()
         .with_width(WIDTH as u32)
         .with_height(HEIGHT as u32)
@@ -92,9 +89,9 @@ fn capture(item: Source, bus: &Arc<Bus>) -> Option<SCStream> {
         .with_sample_rate(48000)
         .with_channel_count(1)
         .with_excludes_current_process_audio(true);
-    let mut stream = SCStream::new_with_delegate(&filter, &config, Output(bus.clone())).ok()?;
-    stream.add_output_handler(Output(bus.clone()), SCStreamOutputType::Screen).ok()?;
-    if stream.add_output_handler(Output(bus.clone()), SCStreamOutputType::Audio).is_err() {
+    let mut stream = SCStream::new_with_delegate(&filter, &config, Output(bus.clone()));
+    stream.add_output_handler(Output(bus.clone()), SCStreamOutputType::Screen)?;
+    if stream.add_output_handler(Output(bus.clone()), SCStreamOutputType::Audio).is_none() {
         bus.lost(SYSTEM);
     }
     stream.start_capture().ok()?;
