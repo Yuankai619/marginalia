@@ -260,6 +260,7 @@ impl AgentPanel {
     /// The page the reader is on; what was picked on the old one no longer applies.
     pub fn set_page(&mut self, deck: &str, slide: u32, label: String, cx: &mut Context<Self>) {
         if self.context.deck != deck || self.context.slide != slide {
+            self.clear_region(cx);
             self.context = ChatContext { deck: deck.into(), slide, ..ChatContext::default() };
         }
         self.page = label;

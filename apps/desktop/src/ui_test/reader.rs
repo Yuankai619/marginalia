@@ -152,14 +152,14 @@ fn a_narrow_player_leaves_the_assistant_room(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn removing_or_sending_a_region_erases_its_outline(cx: &mut TestAppContext) {
-    use crate::accounts::accounts;
-    use marginalia_client::{Account, Model};
+fn the_slide_outline_matches_the_region_in_the_composer(cx: &mut TestAppContext) {
+    use crate::{accounts::accounts, session};
+    use marginalia_client::{Account, Job, JobState, Model};
 
     let dir = tempfile::tempdir().unwrap();
     let (mut driver, _) = open(dir.path(), cx);
     driver.act(|window, cx| go(reader_page(1), window, cx));
-    driver.until("the slide", |window, _| window.try_find("slide"));
+    driver.until("the generated note", |window, _| window.try_find("page-actions"));
     driver.until("the account check", |_, cx| accounts(cx).read(cx).list.as_ref().map(|_| ()));
     // Show the composer with a made-up account the server will reject.
     driver.act(|_, cx| {
@@ -173,24 +173,55 @@ fn removing_or_sending_a_region_erases_its_outline(cx: &mut TestAppContext) {
             cx.notify();
         })
     });
-    for remove in [true, false] {
+    let select = |driver: &mut Driver| {
         driver.act(|window, cx| {
-            let start = window.try_find("slide").unwrap().bounds().center();
+            let start = window.find("slide").bounds().center();
             window.drag(start, start + gpui_kit::point(px(60.), px(40.)), cx);
         });
         driver.until("a selected region", |window, _| window.try_find(("chip-region", 1usize)));
-        assert!(driver.act(|window, _| window.try_find("slide-region").is_some()));
-        if remove {
-            driver.click(("chip-region", 1usize));
-        } else {
-            driver.act(|window, cx| window.input("這是什麼", cx));
-            driver.click("send");
-        }
+        driver.act(|window, _| window.find("slide-region").bounds())
+    };
+    let assert_cleared = |driver: &mut Driver| {
         driver.act(|window, cx| {
             window.render_frame(cx);
             assert!(window.try_find(("chip-region", 1usize)).is_none());
             assert!(window.try_find("slide-region").is_none());
         });
-    }
+    };
+
+    let outline = select(&mut driver);
+    driver.act(|window, cx| {
+        window.click("slide", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("chip-region", 1usize)).is_some());
+        assert_eq!(window.find("slide-region").bounds(), outline);
+
+        let start = window.find("slide").bounds().center();
+        window.drag(start, start + gpui_kit::point(px(60.), px(1.)), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("slide-region").bounds(), outline);
+    });
+    driver.click(("chip-region", 1usize));
+    assert_cleared(&mut driver);
+
+    // A finished job reloads the current page without turning it.
+    let outline = select(&mut driver);
+    fs::remove_file(dir.path().join("courses/demo/notes/ch1/001.md")).unwrap();
+    driver.act(|_, cx| {
+        let job = Job { course: "demo".into(), state: JobState::Done, ..Default::default() };
+        session::session(cx).update(cx, |_, cx| cx.emit(session::Event::Job(job)));
+    });
+    driver.until("the refreshed page", |window, _| window.try_find("generate-page"));
+    driver.act(|window, _| {
+        assert!(window.try_find(("chip-region", 1usize)).is_some());
+        assert_eq!(window.find("slide-region").bounds(), outline);
+    });
+    driver.click("next");
+    assert_cleared(&mut driver);
+
+    select(&mut driver);
+    driver.act(|window, cx| window.input("這是什麼", cx));
+    driver.click("send");
+    assert_cleared(&mut driver);
     driver.close();
 }
