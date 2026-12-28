@@ -104,7 +104,7 @@ fn title(job: &Job) -> String {
 }
 
 /// 「已跑 3 分鐘」 since the job started, so a long run shows that time is passing.
-fn elapsed(seconds: u64) -> Option<String> {
+pub fn elapsed(seconds: u64) -> Option<String> {
     match seconds / 60 {
         0 => None,
         minutes @ 1..60 => Some(format!("已跑 {minutes} 分鐘")),

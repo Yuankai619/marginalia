@@ -2,6 +2,8 @@
 //! player (apps/web/src/pages/Reader.tsx).
 
 mod checks;
+mod jobs;
+mod picker;
 mod stage;
 mod transcript;
 
@@ -25,8 +27,8 @@ use gpui_kit::{
     px, size,
 };
 use marginalia_client::{
-    Client, CourseDetail, DeckDetail, Line, Note, NoteMeta, NoteStatus, Outcome, Range, Region, SavedText, Selection,
-    SelectionSource, Slide,
+    Client, CourseDetail, DeckDetail, Job, JobState, Line, Note, NoteMeta, NoteStatus, Outcome, Range, ReaderJob,
+    Region, SavedText, Selection, SelectionSource, Slide,
 };
 use marginalia_core::{
     images::{ImageSource, file_url},
@@ -55,8 +57,6 @@ use crate::{
     ui::{self, Empty, Look as _},
 };
 
-gpui_kit::actions!(reader, [PreviousSlide, NextSlide]);
-
 pub const CONTEXT: &str = "Reader";
 
 const SLIDE_MIN: f32 = 360.;
@@ -72,10 +72,10 @@ const DOCKED: f32 = 1100.;
 
 fn status_text(status: NoteStatus) -> (&'static str, &'static str) {
     match status {
-        NoteStatus::Generated => ("AI 初稿", "AI 寫好、還沒通過筆記檢查"),
-        NoteStatus::Reviewed => ("已檢查", "通過三位 AI 檢查員的筆記檢查"),
-        NoteStatus::Edited => ("你改過", "你手動編輯過，之後重新產生也不會被覆蓋"),
-        NoteStatus::Skipped => ("略過", "老師沒有講這一頁"),
+        NoteStatus::Generated => ("AI 初稿", "AI 寫好了，還沒檢查過"),
+        NoteStatus::Reviewed => ("已檢查", "AI 對照投影片和逐字稿檢查過"),
+        NoteStatus::Edited => ("你改過", "之後產生筆記不會蓋掉你改的內容"),
+        NoteStatus::Skipped => ("略過", "老師沒有講這一頁，筆記只依投影片寫"),
     }
 }
 
@@ -96,7 +96,7 @@ struct Ask {
 }
 
 /// What a page needs from the backend each time it opens.
-type Loaded = (marginalia_client::Result<CourseDetail>, marginalia_client::Result<DeckDetail>);
+type Loaded = (marginalia_client::Result<CourseDetail>, marginalia_client::Result<DeckDetail>, Option<Job>);
 
 pub struct ReaderPage {
     course_id: String,
@@ -112,6 +112,7 @@ pub struct ReaderPage {
     stage: Entity<Stage>,
     /// The page's part of the lecture; `None` while loading.
     transcript: Option<Vec<Part>>,
+    transcript_failed: bool,
     strip: Entity<TranscriptList>,
     transcript_view: Entity<TranscriptList>,
     /// Finished transcripts by video: a lecture covers many slides.
@@ -124,8 +125,14 @@ pub struct ReaderPage {
     player: Option<Entity<PlayerView>>,
     watching: Option<Subscription>,
     stage_space: Bounds<Pixels>,
+    picker: picker::Picker,
     film: VirtualListScrollHandle,
     focus: FocusHandle,
+    tab_focus: FocusHandle,
+    starting: Option<Task<()>>,
+    /// Between POST and the first job event.
+    awaiting: Option<String>,
+    conversion_failed: Option<Job>,
     loading_deck: Option<Task<()>>,
     loading_note: Option<Task<()>>,
     loading_transcript: Option<Task<()>>,
@@ -134,6 +141,9 @@ pub struct ReaderPage {
 
 impl ReaderPage {
     pub fn new(course_id: String, deck_id: String, slide: u32, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if settings(cx).show_agent.is_none() {
+            configure(cx, |s| s.show_agent = Some(window.viewport_size().width >= px(1680.)));
+        }
         let note_view = cx.new(|_| Markdown::new(Kind::Note, ""));
         let stage = cx.new(|_| Stage::new());
         let strip = cx.new(|_| TranscriptList::new(true));
@@ -155,8 +165,17 @@ impl ReaderPage {
             cx.subscribe_in(&session(cx), window, |page, _, event, window, cx| {
                 if let session::Event::Job(job) = event
                     && job.course == page.course_id
-                    && job.state.finished()
                 {
+                    if page.awaiting.as_ref() == Some(&job.id) {
+                        page.awaiting = None;
+                    }
+                    cx.notify();
+                    if !job.state.finished() {
+                        return;
+                    }
+                    if job.state == JobState::Failed && job.params["slides"].is_array() {
+                        ui::notify_error("沒有完成", job.error.as_ref().unwrap_or(&job.message), window, cx);
+                    }
                     images::forget(&file_url(&page.course_id, &["generated"]), cx);
                     page.lectures.clear();
                     page.load(window, cx);
@@ -178,6 +197,7 @@ impl ReaderPage {
             checks: cx.new(|_| Checks::default()),
             stage,
             transcript: None,
+            transcript_failed: false,
             strip,
             transcript_view,
             lectures: HashMap::new(),
@@ -189,17 +209,19 @@ impl ReaderPage {
             player: None,
             watching: None,
             stage_space: Bounds::default(),
+            picker: picker::Picker::new(cx),
             film: VirtualListScrollHandle::new(),
             focus,
+            tab_focus: cx.focus_handle().tab_stop(true),
+            starting: None,
+            awaiting: None,
+            conversion_failed: None,
             loading_deck: None,
             loading_note: None,
             loading_transcript: None,
             _subscriptions: subscriptions,
         };
         page.load(window, cx);
-        if settings(cx).show_agent {
-            page.open_agent(window, cx);
-        }
         page
     }
 
@@ -209,9 +231,18 @@ impl ReaderPage {
         let Some(client) = client(cx) else { return };
         let (course, deck) = (self.course_id.clone(), self.deck_id.clone());
         let folder = session(cx).read(cx).folder().to_owned();
-        let work = async move { tokio::join!(client.course(&course), client.deck(&course, &deck)) };
+        let work = async move {
+            let (info, slides) = tokio::join!(client.course(&course), client.deck(&course, &deck));
+            let failed = if slides.as_ref().is_ok_and(|value| value.slides.is_empty()) {
+                jobs::failed_conversion(client.jobs().await.unwrap_or_default(), &course, &deck)
+            } else {
+                None
+            };
+            (info, slides, failed)
+        };
         self.loading_deck =
-            Some(net::load(window, cx, work, move |page: &mut Self, (course, deck): Loaded, window, cx| {
+            Some(net::load(window, cx, work, move |page: &mut Self, (course, deck, failed): Loaded, window, cx| {
+                page.conversion_failed = failed;
                 // Without the course nobody can say whose drafts and pictures these are.
                 let deck = course.and_then(|course| deck.map(|deck| (course, deck)));
                 match deck {
@@ -277,13 +308,13 @@ impl ReaderPage {
             });
         }
         self.ask = None;
-        let label = format!("第 {} 頁：{}", slide.index, slide.title);
+        let label = picker::name(&slide);
         self.stage.update(cx, |stage, cx| stage.show(slide.image.clone(), label, cx));
         if let Some(position) = self.slides().iter().position(|other| other.index == slide.index) {
             self.film.scroll_to_item(position, ScrollStrategy::Nearest);
         }
         if let Some(agent) = &self.agent {
-            agent.update(cx, |agent, cx| agent.set_page(&self.deck_id, slide.index, &slide.title, cx));
+            agent.update(cx, |agent, cx| agent.set_page(&self.deck_id, slide.index, picker::name(&slide), cx));
         }
         if self.editing.editor().is_none() {
             self.load_note(window, cx);
@@ -297,6 +328,9 @@ impl ReaderPage {
         let (course, deck, slide) = (self.course_id.clone(), self.deck_id.clone(), self.slide);
         let request = async move { client.note(&course, &deck, slide).await };
         self.loading_note = Some(net::load(window, cx, request, |page: &mut Self, note, window, cx| {
+            if page.editing.editor().is_some() {
+                return;
+            }
             page.note = Some(note.map_err(|error| error.to_string()));
             page.show_note(cx);
             page.reopen_draft(window, cx);
@@ -317,6 +351,7 @@ impl ReaderPage {
     }
 
     fn load_transcript(&mut self, ranges: Vec<Range>, window: &mut Window, cx: &mut Context<Self>) {
+        self.transcript_failed = false;
         let videos: BTreeSet<String> = ranges.iter().map(|range| range.video.clone()).collect();
         let missing: Vec<String> = videos.into_iter().filter(|video| !self.lectures.contains_key(video)).collect();
         self.loading_transcript = None;
@@ -329,6 +364,11 @@ impl ReaderPage {
         let course = self.course_id.clone();
         let request = async move { fetch_lectures(client, course, missing).await };
         self.loading_transcript = Some(net::load(window, cx, request, move |page: &mut Self, fetched, _, cx| {
+            let Ok(fetched) = fetched else {
+                page.transcript_failed = true;
+                page.show_transcript(Some(vec![]), cx);
+                return;
+            };
             let mut lectures = page.lectures.clone();
             for (video, lines, partial) in fetched {
                 let lines = Arc::new(lines);
@@ -340,6 +380,31 @@ impl ReaderPage {
             }
             page.show_transcript(Some(said(&ranges, &lectures)), cx);
         }));
+    }
+
+    fn transcript_body(&self, compact: bool, cx: &Context<Self>) -> AnyElement {
+        if self.transcript_failed {
+            return Empty::failed("讀不到逐字稿", "")
+                .action(ui::outline("retry-transcript", "再試一次").on_click(cx.listener(|page, _, window, cx| {
+                    if let Some(slide) = page.current() {
+                        page.load_transcript(slide.ranges.clone(), window, cx);
+                    }
+                })))
+                .render(cx)
+                .into_any_element();
+        }
+        if self.transcript.as_ref().is_some_and(Vec::is_empty) {
+            let recorded = self.current().is_some_and(|slide| !slide.ranges.is_empty());
+            return Empty::new(IconName::Captions, "這頁沒有逐字稿")
+                .description(if recorded {
+                    "這段錄影還沒轉成文字，或老師沒有說話。"
+                } else {
+                    "沒有錄影拍到這一頁。"
+                })
+                .render(cx)
+                .into_any_element();
+        }
+        if compact { self.strip.clone() } else { self.transcript_view.clone() }.into_any_element()
     }
 
     fn show_transcript(&mut self, parts: Option<Vec<Part>>, cx: &mut Context<Self>) {
@@ -475,21 +540,22 @@ impl ReaderPage {
     }
 
     fn open_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<AgentPanel> {
-        if !settings(cx).show_agent {
-            configure(cx, |settings| settings.show_agent = true);
+        if settings(cx).show_agent != Some(true) {
+            configure(cx, |settings| settings.show_agent = Some(true));
         }
         if let Some(agent) = &self.agent {
             return agent.clone();
         }
         let (course, images, playable) = (self.course_id.clone(), self.images(), self.playable.clone());
-        let title = self.current().map(|slide| slide.title.clone()).unwrap_or_default();
+        let label = self.current().map(picker::name).unwrap_or_default();
+        let key = self.owner.as_ref().map(|owner| owner.key("chat/", ""));
         let agent = cx.new(|cx| {
-            let mut agent = AgentPanel::new(course, images, playable, window, cx);
-            agent.set_page(&self.deck_id, self.slide, &title, cx);
+            let mut agent = AgentPanel::new(course, key, images, playable, window, cx);
+            agent.set_page(&self.deck_id, self.slide, label, cx);
             agent
         });
         self._subscriptions.push(cx.subscribe(&agent, |_, _, agent::Close, cx| {
-            configure(cx, |settings| settings.show_agent = false);
+            configure(cx, |settings| settings.show_agent = Some(false));
             cx.notify();
         }));
         self.agent = Some(agent.clone());
@@ -539,6 +605,7 @@ impl ReaderPage {
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(saved) = self.saved_text() {
+            self.tab = Tab::Note;
             drafting::start(self, self.slide, &saved, None, window, cx);
         }
     }
@@ -548,10 +615,11 @@ impl ReaderPage {
             return self.discard(window, cx);
         }
         let page = cx.entity();
-        ui::confirm(
+        ui::confirm_or(
             "放棄這次的修改？",
-            "筆記會回到上次儲存的樣子，這次的修改和還在上傳的圖片不會保留。",
+            "筆記會回到上次儲存的樣子，這次的修改不會保留。",
             "放棄修改",
+            "繼續編輯",
             window,
             cx,
             move |window, cx| page.update(cx, |page, cx| page.discard(window, cx)),
@@ -575,7 +643,7 @@ impl ReaderPage {
         let toggles = [
             ("pane-slides", now.show_slides, "投影片", IconName::PanelLeft),
             ("pane-notes", now.show_notes, "筆記", IconName::FileText),
-            ("pane-agent", now.show_agent, "AI 助教", IconName::Sparkles),
+            ("pane-agent", now.show_agent == Some(true), "AI 助教", IconName::Sparkles),
         ];
         let group =
             div().flex().gap(px(2.)).mr_1().rounded(px(7.)).border_1().border_color(t.hairline).p(px(2.)).children(
@@ -590,7 +658,7 @@ impl ReaderPage {
                                 match id {
                                     "pane-slides" => settings.show_slides = !open,
                                     "pane-notes" => settings.show_notes = !open,
-                                    _ => settings.show_agent = !open,
+                                    _ => settings.show_agent = Some(!open),
                                 }
                                 // One of the two always stays.
                                 if !settings.show_slides && !settings.show_notes {
@@ -612,16 +680,17 @@ impl ReaderPage {
         let settings = settings(cx);
         let view = f32::from(window.viewport_size().width);
         let agent_max = (view - SLIDE_MIN - NOTE.0).clamp(AGENT.0, AGENT.1);
-        let docked = settings.show_agent && view >= DOCKED;
+        let docked = settings.show_agent == Some(true) && view >= DOCKED;
         let agent = if docked { settings.agent_width.clamp(AGENT.0, agent_max) } else { 0. };
         let note_max = (view - agent - SLIDE_MIN).clamp(NOTE.0, NOTE.1);
-        let wanted = if self.editing.editor().is_some() { settings.edit_width } else { settings.note_width };
+        let wanted =
+            if self.editing.editor().is_some() && view >= DOCKED { settings.edit_width } else { settings.note_width };
         (wanted.clamp(NOTE.0, note_max), note_max, agent, agent_max)
     }
 
-    fn set_note_width(&mut self, width: f32, limit: f32, cx: &mut Context<Self>) {
-        let width = width.clamp(NOTE.0, limit);
-        let editing = self.editing.editor().is_some();
+    fn set_note_width(&mut self, width: Option<f32>, limit: f32, window: &Window, cx: &mut Context<Self>) {
+        let editing = self.editing.editor().is_some() && window.viewport_size().width >= px(DOCKED);
+        let width = width.unwrap_or(if editing { EDIT_WIDTH } else { NOTE.2 }).clamp(NOTE.0, limit);
         configure(cx, |settings| *(if editing { &mut settings.edit_width } else { &mut settings.note_width }) = width);
         cx.notify();
     }
@@ -660,11 +729,15 @@ impl ReaderPage {
                             .gap_1p5()
                             .font_px(13.)
                             .child(div().flex_shrink_0().quiet(cx).child(format!("第 {} 頁", slide.index)))
-                            .child(div().min_w_0().truncate().medium().child(slide.title.clone())),
+                            .child(div().min_w_0().truncate().medium().child(picker::title(slide).to_owned())),
                     )
-                    .when(space.width >= px(520.), |bar| {
-                        bar.child(div().flex_shrink_0().font_px(12.).quiet(cx).child("拖曳框選投影片可以問助教"))
-                    })
+                    .children(slide.image.clone().map(|url| {
+                        let label = picker::name(slide);
+                        ui::tool("zoom-slide", IconName::ZoomIn, "放大投影片").on_click(move |_, window, cx| {
+                            let url = url.clone();
+                            crate::markdown::lightbox(label.clone(), move || course_image(url.clone()), window, cx);
+                        })
+                    }))
                     .child(
                         div()
                             .flex()
@@ -675,14 +748,7 @@ impl ReaderPage {
                                     .disabled(position == 0)
                                     .on_click(cx.listener(|page, _, window, cx| page.step(-1, window, cx))),
                             )
-                            .child(
-                                div()
-                                    .min_w(px(48.))
-                                    .text_center()
-                                    .font_px(12.5)
-                                    .quiet(cx)
-                                    .child(format!("{} / {count}", position + 1)),
-                            )
+                            .child(self.picker(position, cx))
                             .child(
                                 ui::tool("next", IconName::ChevronRight, "下一頁（→）")
                                     .disabled(position + 1 >= count)
@@ -745,7 +811,7 @@ impl ReaderPage {
                                             .overflow_y_scroll()
                                             .on_scroll(cx.listener(Self::scrolled))
                                             .px_3()
-                                            .child(self.strip.clone()),
+                                            .child(self.transcript_body(true, cx)),
                                     ),
                             )
                         }),
@@ -787,10 +853,10 @@ impl ReaderPage {
         let t = *tokens(cx);
         let index = slide.index;
         let thumb = {
-            let name = SharedString::from(format!("{index}. {}", slide.title));
+            let name = SharedString::from(picker::name(slide));
             ui::pressable(
                 ("thumb", u64::from(index)),
-                format!("第 {index} 頁：{}", slide.title),
+                name.clone(),
                 cx,
                 cx.listener(move |page, _, window, cx| {
                     page.turn_to(index, window, cx);
@@ -833,7 +899,7 @@ impl ReaderPage {
                             .when(!active, |number| number.quiet(cx))
                             .child(index.to_string()),
                     )
-                    .child(div().min_w_0().truncate().quiet(cx).child(slide.title.clone())),
+                    .child(div().min_w_0().truncate().quiet(cx).child(picker::title(slide).to_owned())),
             )
         };
         div().w(px(FILM.0)).h(px(FILM.1)).pr_2().child(thumb)
@@ -947,9 +1013,10 @@ impl ReaderPage {
                 };
                 div()
                     .id(label)
+                    .test_support()
                     .role(gpui_kit::Role::Tab)
                     .aria_selected(active)
-                    .tab_index(0)
+                    .when(active, |item| item.track_focus(&self.tab_focus))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -966,7 +1033,8 @@ impl ReaderPage {
                         }
                     })
                     .focus_visible(|style| style.border_color(t.ring))
-                    .on_click(cx.listener(move |page, _, _, cx| {
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        page.tab_focus.focus(window, cx);
                         page.tab = tab;
                         page.ask = None;
                         cx.notify();
@@ -980,24 +1048,39 @@ impl ReaderPage {
     fn note_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *tokens(cx);
         match self.tab {
-            Tab::Transcript => return self.transcript_view.clone().into_any_element(),
-            Tab::Checks => return self.checks.clone().into_any_element(),
+            Tab::Transcript => return self.transcript_body(false, cx),
+            Tab::Checks => return self.check_view(cx),
             Tab::Note => {}
         }
         let note = match &self.note {
             None => return ui::loading("讀取筆記", cx),
             Some(Err(error)) => {
-                return Empty::failed("讀不到這頁筆記", error.clone()).render(cx).into_any_element();
+                return self.note_error(error, cx);
             }
             Some(Ok(note)) => note,
         };
+        let job = self.active_job(cx);
         if note.markdown.trim().is_empty() {
+            if let Some(job) = job {
+                return self.job_card(&job, cx).into_any_element();
+            }
             return Empty::new(IconName::FileText, "這頁還沒有筆記")
-                .description("可以回課程頁產生筆記，或自己動手寫。")
                 .action(
-                    ui::outline("write", "開始寫")
-                        .icon(Icon::new(IconName::Pencil))
-                        .on_click(cx.listener(|page, _, window, cx| page.edit(window, cx))),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .child(ui::primary("generate-page", "產生這頁筆記").disabled(self.busy(cx)).on_click(
+                            cx.listener(|page, _, window, cx| {
+                                page.start_job(ReaderJob::Generate(page.slide), window, cx)
+                            }),
+                        ))
+                        .child(
+                            ui::outline("write", "自己寫")
+                                .icon(Icon::new(IconName::Pencil))
+                                .on_click(cx.listener(|page, _, window, cx| page.edit(window, cx))),
+                        ),
                 )
                 .render(cx)
                 .into_any_element();
@@ -1035,7 +1118,11 @@ impl ReaderPage {
             .child(div().flex_1().min_w_0().child(label))
             .child(ui::icon(IconName::ChevronRight))
         });
-        div().children(summary).child(self.note_view.clone()).into_any_element()
+        div()
+            .children(job.map(|job| self.job_card(&job, cx)))
+            .children(summary)
+            .child(self.note_view.clone())
+            .into_any_element()
     }
 
     fn notes_pane(&mut self, slide: &Slide, width: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1064,8 +1151,14 @@ impl ReaderPage {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().font_px(12.).quiet(cx).child(format!("第 {} 頁", slide.index)))
-                        .child(div().mt_0p5().font_px(17.).strong().child(slide.title.clone())),
+                        .when(!picker::title(slide).is_empty(), |heading| {
+                            heading.child(div().font_px(12.).quiet(cx).child(format!("第 {} 頁", slide.index)))
+                        })
+                        .child(div().mt_0p5().font_px(17.).strong().child(if picker::title(slide).is_empty() {
+                            picker::name(slide)
+                        } else {
+                            slide.title.clone()
+                        })),
                 )
                 .children(status.map(|status| {
                     let (label, hint) = status_text(status);
@@ -1082,6 +1175,14 @@ impl ReaderPage {
                             .icon(Icon::new(IconName::Pencil))
                             .on_click(cx.listener(|page, _, window, cx| page.edit(window, cx))),
                     )
+                })
+                .when(can_edit && status.is_some_and(|s| s != NoteStatus::Edited), |row| {
+                    let page = cx.weak_entity();
+                    let action = ui::Action::new("重新產生這頁筆記", IconName::RotateCw, move |window, cx| {
+                        let _ = page.update(cx, |page, cx| page.regenerate(window, cx));
+                    })
+                    .disabled(self.busy(cx));
+                    row.child(ui::more("page-actions".into(), "這頁筆記的更多動作".into(), vec![action]))
                 }),
         );
         let header = match self.editing.editor() {
@@ -1259,16 +1360,17 @@ fn said(ranges: &[Range], lectures: &HashMap<String, Arc<Vec<Line>>>) -> Vec<Par
         .collect()
 }
 
-async fn fetch_lectures(client: Client, course: String, videos: Vec<String>) -> Vec<(String, Vec<Line>, bool)> {
+async fn fetch_lectures(
+    client: Client,
+    course: String,
+    videos: Vec<String>,
+) -> marginalia_client::Result<Vec<(String, Vec<Line>, bool)>> {
     let mut lectures = Vec::new();
     for video in videos {
-        // One without a transcript has nothing to show; it may get one later.
-        let transcript = client.transcript(&course, &video).await;
-        let (lines, partial) =
-            transcript.map_or((Vec::new(), true), |transcript| (transcript.segments, transcript.partial));
-        lectures.push((video, lines, partial));
+        let transcript = client.transcript(&course, &video).await?;
+        lectures.push((video, transcript.segments, transcript.partial));
     }
-    lectures
+    Ok(lectures)
 }
 
 impl Render for ReaderPage {
@@ -1278,20 +1380,33 @@ impl Render for ReaderPage {
         let slide = match &self.deck {
             None => return page.child(ui::loading("讀取投影片", cx)),
             Some(Err(error)) => {
-                return page.child(Empty::failed("無法開啟這份投影片", error.clone()).render(cx));
+                let route = Route::Course(self.course_id.clone());
+                return page.child(
+                    Empty::failed("無法開啟這份投影片", error.clone())
+                        .action(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    ui::outline("retry-deck", "再試一次")
+                                        .on_click(cx.listener(|page, _, window, cx| page.load(window, cx))),
+                                )
+                                .child(
+                                    ui::ghost("back-course", "回到課程")
+                                        .on_click(move |_, window, cx| crate::shell::go(route.clone(), window, cx)),
+                                ),
+                        )
+                        .render(cx),
+                );
             }
             Some(Ok(_)) => match self.current() {
                 Some(slide) => slide.clone(),
-                None => {
-                    let empty = Empty::new(IconName::FileText, "這份投影片還沒轉出來");
-                    return page
-                        .child(empty.description("回到課程頁按「產生筆記」，會先把投影片轉成圖片。").render(cx));
-                }
+                None => return page.child(self.conversion(cx)),
             },
         };
         let (show_slides, show_notes, show_agent) = {
             let settings = settings(cx);
-            (settings.show_slides, settings.show_notes, settings.show_agent)
+            (settings.show_slides, settings.show_notes, settings.show_agent == Some(true))
         };
         if show_agent && self.agent.is_none() {
             self.open_agent(window, cx);
@@ -1300,22 +1415,39 @@ impl Render for ReaderPage {
         let docked = agent > 0.;
         let this = cx.entity();
         let page = page
-            .on_action(cx.listener(|page, _: &PreviousSlide, window, cx| {
-                if page.editing.editor().is_none() {
-                    page.step(-1, window, cx);
+            // Let the focused control (splitter, player or input) handle arrows first.
+            .on_key_down(cx.listener(move |page, event: &gpui_kit::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "escape" && show_agent && !docked {
+                    configure(cx, |s| s.show_agent = Some(false));
+                    page.focus.focus(window, cx);
+                    cx.stop_propagation();
+                    return;
                 }
-            }))
-            .on_action(cx.listener(|page, _: &NextSlide, window, cx| {
-                if page.editing.editor().is_none() {
-                    page.step(1, window, cx);
+                if key.modifiers.modified() || page.editing.editor().is_some() {
+                    return;
                 }
+                let by = match key.key.as_str() {
+                    "left" => -1,
+                    "right" => 1,
+                    _ => return,
+                };
+                if page.tab_focus.is_focused(window) {
+                    let tabs = [Tab::Note, Tab::Transcript, Tab::Checks];
+                    page.tab = tabs[(page.tab as isize + by).rem_euclid(tabs.len() as isize) as usize];
+                    page.ask = None;
+                    cx.notify();
+                } else {
+                    page.step(by, window, cx);
+                }
+                cx.stop_propagation();
             }))
             // The editor handles this itself while it has the focus.
             .on_action(cx.listener(|page, _: &editor::Save, window, cx| page.save(window, cx).detach()))
             .on_action(cx.listener(|page, Play(at): &Play, window, cx| page.play(at.clone(), window, cx)))
-            .on_drag_move(cx.listener(move |page, event: &DragMoveEvent<DragNotes>, _, cx| {
+            .on_drag_move(cx.listener(move |page, event: &DragMoveEvent<DragNotes>, window, cx| {
                 let width = f32::from(event.bounds.right() - event.event.position.x) - agent;
-                page.set_note_width(width, note_max, cx);
+                page.set_note_width(Some(width), note_max, window, cx);
             }))
             .on_drag_move(cx.listener(move |_, event: &DragMoveEvent<DragAgent>, _, cx| {
                 let width = f32::from(event.bounds.right() - event.event.position.x).clamp(AGENT.0, agent_max);
@@ -1324,11 +1456,8 @@ impl Render for ReaderPage {
             }));
         let page = page.when(show_slides, |page| page.child(self.slides_pane(&slide, cx)));
         let page = page.when(show_slides && show_notes, |page| {
-            page.child(ui::resize_handle("調整筆記欄寬度", DragNotes, cx, move |by, _, cx| {
-                this.update(cx, |page, cx| {
-                    let usual = if page.editing.editor().is_some() { EDIT_WIDTH } else { NOTE.2 };
-                    page.set_note_width(by.map_or(usual, |by| note + by), note_max, cx);
-                });
+            page.child(ui::resize_handle("調整筆記欄寬度", DragNotes, cx, move |by, window, cx| {
+                this.update(cx, |page, cx| page.set_note_width(by.map(|by| note + by), note_max, window, cx));
             }))
         });
         let page = page.when(show_notes, |page| page.child(self.notes_pane(&slide, show_slides.then_some(note), cx)));
@@ -1355,6 +1484,16 @@ impl Render for ReaderPage {
             ),
             None => page,
         };
+        if let Some(player) = &self.player {
+            let inset = if docked {
+                agent
+            } else if show_agent {
+                400.
+            } else {
+                0.
+            };
+            player.update(cx, |player, cx| player.set_right_inset(inset, cx));
+        }
         page.children(self.player.clone()).children(self.ask_button(cx))
     }
 }

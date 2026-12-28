@@ -5,7 +5,7 @@ use std::{ops::Range, path::PathBuf};
 use gpui_kit::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, HighlightStyle,
     IntoElement, ParentElement as _, PathPromptOptions, Pixels, Point, Render, SharedString, Styled as _,
-    StyledImage as _, Subscription, Task, Window,
+    StyledImage as _, Subscription, Task, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         Disableable as _, ElementExt as _, Icon, Sizable as _,
@@ -583,10 +583,22 @@ impl Render for NoteEditor {
         let this = cx.entity();
         let source = (shown != Layout::Preview).then(|| {
             div()
+                .id("source")
+                .test_support()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .bg(t.card)
+                // GPUI 0.3 suppresses hover after typing, even on a native file drag.
+                // Feed the first move back as mouse input so on_drop can hit-test it.
+                .on_drag_move(|drag: &gpui_kit::DragMoveEvent<ExternalPaths>, window, cx| {
+                    if window.last_input_was_keyboard() && drag.bounds.contains(&drag.event.position) {
+                        let event = drag.event.clone();
+                        window.defer(cx, move |window, cx| {
+                            window.dispatch_event(gpui_kit::PlatformInput::MouseMove(event), cx);
+                        });
+                    }
+                })
                 .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(t.brand_soft))
                 .on_drop(cx.listener(|editor, paths: &ExternalPaths, window, cx| {
                     editor.drop_files(paths, window.mouse_position(), window, cx);

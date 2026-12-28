@@ -369,6 +369,7 @@ pub fn resize_handle<D: 'static>(
     div().relative().flex_shrink_0().w(px(1.)).h_full().bg(t.border).child(
         div()
             .id(label)
+            .test_support()
             .role(gpui_kit::Role::Splitter)
             .aria_label(label)
             .tab_index(0)

@@ -3,8 +3,12 @@
 use std::{collections::HashSet, sync::Arc};
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window, assets::IconName,
-    component::Icon, div, prelude::*, px, relative,
+    AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window,
+    assets::IconName,
+    component::{Disableable as _, Icon, Sizable as _},
+    div,
+    prelude::*,
+    px,
 };
 use marginalia_core::{
     images::ImageSource,
@@ -18,8 +22,59 @@ use crate::{
     ui::{self, Empty, Look as _},
 };
 
-const INTRO: &str = "三位 AI 檢查員會對照投影片和老師的講解看這頁筆記：內容對不對、沒有基礎的人讀不讀得懂、有沒有漏掉老師講的重點。\
-發現問題會自動改好筆記，改不好的才留給你。";
+use super::ReaderPage;
+use marginalia_client::{NoteStatus, ReaderJob};
+
+impl ReaderPage {
+    pub(super) fn note_error(&self, error: &str, cx: &Context<Self>) -> AnyElement {
+        Empty::failed("讀不到這頁筆記", error.to_owned())
+            .action(
+                ui::outline("retry-note", "再試一次")
+                    .on_click(cx.listener(|page, _, window, cx| page.load_note(window, cx))),
+            )
+            .render(cx)
+            .into_any_element()
+    }
+
+    pub(super) fn check_view(&self, cx: &Context<Self>) -> AnyElement {
+        let note = match &self.note {
+            Some(Ok(note)) => note,
+            Some(Err(error)) => return self.note_error(error, cx),
+            None => return ui::loading("讀取筆記", cx),
+        };
+        if note.markdown.trim().is_empty() {
+            return Empty::new(IconName::ClipboardCheck, "這頁還沒有筆記可以檢查").render(cx).into_any_element();
+        }
+        let busy = self.busy(cx);
+        let check = |label: &'static str| {
+            ui::outline("check-page", if busy { "處理中…" } else { label })
+                .small()
+                .icon(Icon::new(IconName::ClipboardCheck))
+                .disabled(busy)
+                .on_click(cx.listener(|page, _, window, cx| page.start_job(ReaderJob::Review(page.slide), window, cx)))
+        };
+        if self.review.as_ref().is_none_or(|review| review.stale) {
+            let stale = self.review.is_some();
+            let description = if note.meta.status == Some(NoteStatus::Edited) {
+                "AI 會對照投影片和老師的講解找出問題。你改過的筆記只會列出意見，不會被動到。"
+            } else {
+                "AI 會對照投影片和老師的講解，看內容對不對、好不好懂、有沒有漏掉重點，能改的直接改好。"
+            };
+            return Empty::new(
+                IconName::ClipboardCheck,
+                if stale { "筆記在上次檢查之後改過了" } else { "這頁還沒檢查過" },
+            )
+            .description(description)
+            .action(check(if stale { "重新檢查這頁" } else { "檢查這頁筆記" }))
+            .render(cx)
+            .into_any_element();
+        }
+        div()
+            .child(div().flex().justify_end().mb_2().child(check("重新檢查")))
+            .child(self.checks.clone())
+            .into_any_element()
+    }
+}
 
 struct Card {
     reviewer: String,
@@ -165,40 +220,15 @@ impl Checks {
 impl Render for Checks {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *tokens(cx);
-        let page = div().flex().flex_col().gap_4().child(
-            div()
-                .flex()
-                .gap_2()
-                .rounded(px(8.))
-                .bg(t.muted)
-                .px_3()
-                .py_2p5()
-                .font_px(12.5)
-                .line_height(relative(1.6))
-                .quiet(cx)
-                .child(ui::icon(IconName::Info).mt(px(3.)))
-                .child(div().min_w_0().child(INTRO)),
-        );
+        let page = div().flex().flex_col().gap_4();
         let Some(review) = &self.review else {
-            return page.child(
-                Empty::new(IconName::ClipboardCheck, "這頁還沒做過筆記檢查")
-                    .description("產生筆記時會自動檢查；也可以在 AI 助教選「檢查筆記」請它看一遍。")
-                    .render(cx),
-            );
+            return page;
         };
-        if review.stale {
-            return page.child(
-                Empty::new(IconName::ClipboardCheck, "筆記在檢查之後改過了")
-                    .description("之前的檢查意見對應的是舊版內容，所以先不顯示。下次產生或重新檢查筆記時會再檢查一次。")
-                    .render(cx),
-            );
-        }
         let (fine, title, _) = review.summary();
         let warning = !fine;
         let tone = if warning { t.warning } else { t.success };
         let when = review.reviewed_at.as_deref().and_then(clock::date_time).map(|at| format!("檢查於 {at}"));
-        let partial =
-            (!review.failed.is_empty()).then(|| "下次產生或重新檢查筆記時會再跑一次，下面的意見可能不完整".to_owned());
+        let partial = (!review.failed.is_empty()).then(|| "下面的意見可能不完整".to_owned());
         let detail = [when, partial].into_iter().flatten().collect::<Vec<_>>().join("。");
         page.child(
             div()
@@ -225,17 +255,11 @@ impl Render for Checks {
                 ),
         )
         .when(!self.open.is_empty(), |page| page.child(Self::cards(&self.open, false, cx)))
-        .children(self.group(
-            0,
-            format!("已自動修正 {} 項", self.fixed.len()),
-            "檢查員指出、修訂筆記時已處理的地方",
-            &self.fixed,
-            cx,
-        ))
+        .children(self.group(0, format!("已自動修正 {} 項", self.fixed.len()), "筆記已經改好", &self.fixed, cx))
         .children(self.group(
             1,
             format!("小建議 {} 項", self.suggestions.len()),
-            "不影響理解，沒有自動修改",
+            "不影響理解，筆記沒有改",
             &self.suggestions,
             cx,
         ))

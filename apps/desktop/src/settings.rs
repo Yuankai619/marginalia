@@ -47,17 +47,23 @@ pub struct Settings {
     pub english_exams: bool,
     pub show_slides: bool,
     pub show_notes: bool,
-    pub show_agent: bool,
+    /// A first visit to the reader chooses a default for the window's width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_agent: Option<bool>,
     pub note_width: f32,
     pub edit_width: f32,
     pub agent_width: f32,
     pub agent: AgentChoice,
+    /// Current conversation and unsent text, scoped to the same folder and course as the notes.
+    pub chats: BTreeMap<String, crate::agent::SavedChat>,
     /// Have new notes checked once they are written.
     pub review_after: bool,
     /// The page each deck was last open on, by `<folder>|<course uid>/<deck>`.
     pub places: BTreeMap<String, u32>,
     /// The lecture player's sound is off.
     pub muted: bool,
+    pub player_left: bool,
+    pub player_rate: f64,
     pub volume: u8,
     /// By `<folder>|exam/<uid>`.
     pub drafts: BTreeMap<String, Draft>,
@@ -79,14 +85,17 @@ impl Default for Settings {
             english_exams: false,
             show_slides: true,
             show_notes: true,
-            show_agent: false,
+            show_agent: None,
             note_width: 480.,
             edit_width: 760.,
             agent_width: 380.,
             agent: AgentChoice::default(),
+            chats: BTreeMap::new(),
             review_after: false,
             places: BTreeMap::new(),
             muted: false,
+            player_left: false,
+            player_rate: 1.,
             volume: 100,
             drafts: BTreeMap::new(),
             pasted: BTreeMap::new(),
