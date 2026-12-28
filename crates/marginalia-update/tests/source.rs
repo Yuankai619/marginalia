@@ -164,11 +164,17 @@ async fn a_signed_release_is_downloaded_and_staged() {
         assert_eq!((mode(versions.root()), mode(&versions.root().join(&new))), (0o700, 0o700));
         assert_eq!(names(&versions.root().join(new)), ["id"]);
     };
-    let staged = download.download(&release, &versions, &installed.root, watch).await.unwrap();
+    let staged = download.download(&release, &versions, watch).await.unwrap();
     assert_eq!(seen, 1.0);
     assert!(versions.root().join(&staged.name).join("id").is_file());
     assert_eq!(versions.to_start(&CURRENT), None, "downloaded is not in use");
-    versions.clean(&installed.root).unwrap();
+
+    // Waiting for the user, it cannot be removed by another app on the same versions; given up, by the user only.
+    assert!(matches!(versions.remove(&staged.name), Err(Error::Running)));
+    let name = staged.name.clone();
+    drop(staged);
+    assert_eq!(versions.list().unwrap()[0].need, None);
+    versions.remove(&name).unwrap();
     installed.assert_untouched();
 }
 
@@ -211,24 +217,24 @@ async fn damaged_and_interrupted_downloads_leave_the_app_alone() {
     let mut damaged = good.clone();
     damaged[good.len() / 2] ^= 1;
     releases.put(path, damaged);
-    let result = releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &installed.versions(), |_| {}).await;
     assert!(matches!(result, Err(Error::Damaged(_))), "{result:?}");
     installed.assert_untouched();
 
     let half = good[..good.len() / 2].to_vec();
     releases.files.lock().unwrap().insert(path.into(), Reply { length: good.len(), body: half });
-    let result = releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &installed.versions(), |_| {}).await;
     assert!(matches!(result, Err(Error::Interrupted { .. })), "{result:?}");
     installed.assert_untouched();
 
     releases.files.lock().unwrap().remove(path);
-    let result = releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &installed.versions(), |_| {}).await;
     assert!(matches!(result, Err(Error::Status(404))), "{result:?}");
     installed.assert_untouched();
 
     // The same release works once the source is healthy again.
     releases.put(path, good);
-    assert!(releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await.is_ok());
+    assert!(releases.source().download(&release, &installed.versions(), |_| {}).await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -237,7 +243,7 @@ async fn a_program_that_does_not_run_or_is_mislabelled_is_refused() {
     releases.publish("0.2.0", &archive("0.1.5"));
     let release = releases.source().check(&CURRENT).await.unwrap().unwrap();
     let installed = Installed::new();
-    let result = releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &installed.versions(), |_| {}).await;
     assert!(matches!(result, Err(Error::Unusable(_))), "{result:?}");
     installed.assert_untouched();
 }
@@ -250,7 +256,7 @@ async fn courses_where_new_versions_go_stop_the_update() {
     let installed = Installed::new();
     let courses = installed.dir.path().join("courses");
     let versions = Versions::new(courses.join("versions"), vec![courses.clone()]);
-    let result = releases.source().download(&release, &versions, &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &versions, |_| {}).await;
     assert!(matches!(result, Err(Error::Overlap(_))), "{result:?}");
     assert_eq!(names(&courses), ["notes.md"]);
 }

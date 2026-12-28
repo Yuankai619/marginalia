@@ -11,7 +11,9 @@ use std::{
 
 use marginalia_update::{
     Versions,
-    install::{FAILED_VARIABLE, Layout, READY_ID_VARIABLE, READY_VARIABLE, report_ready, start_newest},
+    install::{
+        FAILED_VARIABLE, GAVE_UP_VARIABLE, Layout, READY_ID_VARIABLE, READY_VARIABLE, report_ready, start_newest,
+    },
 };
 
 /// What the made-up app does. Every start is noted in `<place>/started`.
@@ -25,14 +27,25 @@ fn play(program: &Path) {
     if act == "installed" {
         let app = Layout::of(&place.join("installed"));
         assert_eq!(app.app, program.canonicalize().unwrap());
-        start_newest(&versions(&place), &version.parse().unwrap(), &place.join("installed"));
+        let given_up = start_newest(&versions(&place), &version.parse().unwrap(), &place.join("installed"));
+        if let Some(given_up) = given_up {
+            fs::write(place.join("gave-up"), given_up.to_string()).unwrap();
+        }
     }
+    if let Some(given_up) = std::env::var_os(GAVE_UP_VARIABLE) {
+        fs::write(place.join("gave-up"), given_up.as_encoded_bytes()).unwrap();
+    }
+    // What a real app does: hold its version while it runs, and say so once it is up.
+    let app = place.join("versions");
+    let app = program.strip_prefix(&app).ok().map(|_| root_of(program));
+    let hold = app.as_ref().map(|app| versions(&place).hold(app).expect("it is one of the versions"));
     let failed = if std::env::var_os(FAILED_VARIABLE).is_some() { " again" } else { "" };
     fs::write(place.join("started").join(format!("{version}{failed}")), std::process::id().to_string()).unwrap();
     match act {
         "works" => {
             report_ready();
-            thread::sleep(Duration::from_secs(3));
+            versions(&place).came_up(app.as_ref().unwrap());
+            thread::sleep(Duration::from_secs(1));
         }
         "wrong" => {
             fs::write(std::env::var_os(READY_VARIABLE).unwrap(), "ok").unwrap();
@@ -40,8 +53,19 @@ fn play(program: &Path) {
         }
         "hangs" => thread::sleep(Duration::from_secs(30)),
         "dies" => std::process::exit(3),
+        // Fine right after the update, never again.
+        "works once" if std::env::var_os(READY_VARIABLE).is_some() => {
+            report_ready();
+            thread::sleep(Duration::from_secs(3));
+        }
+        "works once" => std::process::exit(3),
         _ => {}
     }
+    drop(hold);
+}
+
+fn root_of(program: &Path) -> PathBuf {
+    program.ancestors().find(|folder| Layout::of(folder).app == program).unwrap().to_owned()
 }
 
 fn versions(place: &Path) -> Versions {
@@ -118,6 +142,29 @@ impl Place {
         }
     }
 
+    /// Every file of the user's, wherever it is.
+    fn keep(&self, path: impl AsRef<Path>) -> PathBuf {
+        let path = self.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("使用者的筆記 {}", path.display())).unwrap();
+        path
+    }
+
+    /// Opens the app until `expected` comes up, as a user would who sees nothing happen.
+    fn open_until(&self, expected: &str, tries: usize) {
+        // The one the updater started has to end first: opening an app that runs says nothing about its starts.
+        thread::sleep(Duration::from_millis(3500));
+        for _ in 0..tries {
+            self.forget_starts();
+            Command::new(Layout::of(&self.installed).app).status().unwrap();
+            thread::sleep(Duration::from_millis(300));
+            if self.path().join("started").join(expected).exists() {
+                return;
+            }
+        }
+        panic!("{expected} did not come up after {tries} tries");
+    }
+
     /// Opens the app as the user does and says which version comes up.
     fn open(&self, expected: &str) {
         self.forget_starts();
@@ -145,7 +192,7 @@ fn a_working_version_is_used_from_then_on() {
     assert!(place.update(&second, &place.installed).wait().unwrap().success());
     place.open("0.2.0");
 
-    // From one downloaded version to the next: the one before stays, whether or not it still runs.
+    // From one downloaded version to the next.
     let old = place.app_of(&second);
     let third = place.add("0.3.0", "works");
     assert!(place.update(&third, &old).wait().unwrap().success());
@@ -161,7 +208,7 @@ fn a_version_that_does_not_come_up_changes_nothing() {
         let name = place.add("0.2.0", act);
         assert!(!place.update(&name, &place.installed).wait().unwrap().success(), "{act}");
         place.started("0.1.0 again");
-        assert!(!place.has(&name), "{act}");
+        assert!(place.has(&name), "{act}: only the user removes a version");
         place.open("0.1.0");
     }
 }
@@ -189,10 +236,106 @@ fn an_updater_that_is_killed_leaves_the_old_version() {
     let new = place.started("0.3.0");
     updater.kill().unwrap();
     updater.wait().unwrap();
-    versions(&place.path()).clean(&place.installed).unwrap();
-    assert!(place.has(&used), "the only working download is not taken for a leftover");
+    assert!(place.has(&used));
     place.open("0.2.0");
     end(new);
+}
+
+/// Whatever the user put wherever, no number of updates changes it.
+fn many_updates_leave_everything_of_the_user() {
+    let place = Place::new();
+    let mut old = place.installed.clone();
+    let mut kept = vec![place.keep("installed/notes.md"), place.keep("data/x.json")];
+    let mut names = Vec::new();
+    for version in ["0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0"] {
+        let name = place.add(version, "works");
+        assert!(place.update(&name, &old).wait().unwrap().success());
+        old = place.app_of(&name);
+        kept.push(place.keep(format!("versions/{version}.md")));
+        // Courses once kept inside a version, and moved elsewhere since: what was there is still the user's.
+        kept.push(place.keep(old.join("courses/demo/notes/001.md")));
+        kept.push(place.keep(format!("versions/{name}/mine.txt")));
+        names.push(name);
+        place.open(version);
+        for path in &kept {
+            let text = fs::read_to_string(path).unwrap_or_else(|_| panic!("{} is gone", path.display()));
+            assert_eq!(text, format!("使用者的筆記 {}", path.display()));
+        }
+    }
+    assert!(names.iter().all(|name| place.has(name)), "an update deletes no version");
+    // Nor does the user, by accident, together with what is theirs.
+    for name in &names {
+        assert!(versions(&place.path()).remove(name).is_err());
+    }
+    assert!(kept.iter().all(|path| path.exists()));
+}
+
+/// The installed 0.1.0 started by itself, offered a version older than the one in use.
+fn an_older_version_never_replaces_a_newer_one() {
+    let place = Place::new();
+    let mut old = place.installed.clone();
+    for version in ["0.2.0", "0.4.0"] {
+        let name = place.add(version, "works");
+        assert!(place.update(&name, &old).wait().unwrap().success());
+        old = place.app_of(&name);
+    }
+    let state = || fs::read_to_string(place.path().join("versions/state.json")).unwrap();
+    let decided = |state: String| {
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        (state["current"].clone(), state["previous"].clone())
+    };
+    let before = decided(state());
+    let older = place.add("0.3.0", "works");
+    assert!(!place.update(&older, &place.installed).wait().unwrap().success());
+    assert_eq!(decided(state()), before);
+    place.open("0.4.0");
+
+    // A newer one from the same old start keeps the way back to 0.4.0.
+    let newer = place.add("0.5.0", "works once");
+    assert!(place.update(&newer, &place.installed).wait().unwrap().success());
+    place.open_until("0.4.0", 3);
+}
+
+/// It came up right after the update, and never again.
+fn a_version_that_stops_starting_gives_way_to_the_one_before() {
+    let place = Place::new();
+    let second = place.add("0.2.0", "works");
+    assert!(place.update(&second, &place.installed).wait().unwrap().success());
+    let third = place.add("0.3.0", "works once");
+    assert!(place.update(&third, &place.app_of(&second)).wait().unwrap().success());
+    place.open_until("0.2.0", 3);
+    assert_eq!(fs::read_to_string(place.path().join("gave-up")).unwrap(), "0.3.0", "the user is told");
+    // For good: the broken one is not tried again.
+    for _ in 0..3 {
+        place.open("0.2.0");
+        assert!(!place.path().join("started/0.3.0").exists());
+    }
+}
+
+/// Opened a second time while it runs, an app only says so and ends. That is no failed start.
+fn opening_a_running_app_again_does_not_count() {
+    let place = Place::new();
+    let name = place.add("0.2.0", "works once");
+    assert!(place.update(&name, &place.installed).wait().unwrap().success());
+    for _ in 0..3 {
+        Command::new(Layout::of(&place.installed).app).status().unwrap();
+    }
+    assert!(!place.path().join("gave-up").exists());
+}
+
+fn two_broken_versions_end_at_the_installed_one() {
+    let place = Place::new();
+    let mut old = place.installed.clone();
+    for version in ["0.2.0", "0.3.0"] {
+        let name = place.add(version, "works once");
+        assert!(place.update(&name, &old).wait().unwrap().success());
+        old = place.app_of(&name);
+    }
+    place.open_until("0.1.0", 3);
+    for _ in 0..3 {
+        place.open("0.1.0");
+        assert_eq!(fs::read_dir(place.path().join("started")).unwrap().count(), 1, "neither is tried again");
+    }
 }
 
 fn end(process: u32) {
@@ -213,7 +356,7 @@ fn main() -> ExitCode {
     }
     // SAFETY: nothing else runs yet.
     unsafe {
-        for name in [READY_VARIABLE, READY_ID_VARIABLE, FAILED_VARIABLE] {
+        for name in [READY_VARIABLE, READY_ID_VARIABLE, FAILED_VARIABLE, GAVE_UP_VARIABLE] {
             std::env::remove_var(name);
         }
     }
@@ -221,8 +364,19 @@ fn main() -> ExitCode {
         ("a_working_version_is_used_from_then_on", a_working_version_is_used_from_then_on as fn()),
         ("a_version_that_does_not_come_up_changes_nothing", a_version_that_does_not_come_up_changes_nothing),
         ("a_folder_called_ready_is_just_a_folder", a_folder_called_ready_is_just_a_folder),
+        ("many_updates_leave_everything_of_the_user", many_updates_leave_everything_of_the_user),
+        ("an_older_version_never_replaces_a_newer_one", an_older_version_never_replaces_a_newer_one),
+        (
+            "a_version_that_stops_starting_gives_way_to_the_one_before",
+            a_version_that_stops_starting_gives_way_to_the_one_before,
+        ),
+        ("opening_a_running_app_again_does_not_count", opening_a_running_app_again_does_not_count),
+        ("two_broken_versions_end_at_the_installed_one", two_broken_versions_end_at_the_installed_one),
         ("an_updater_that_is_killed_leaves_the_old_version", an_updater_that_is_killed_leaves_the_old_version),
     ] {
+        if std::env::args().nth(1).is_some_and(|only| !name.contains(&only)) {
+            continue;
+        }
         println!("test {name}");
         test();
     }
