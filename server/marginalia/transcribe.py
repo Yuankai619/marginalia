@@ -69,7 +69,7 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
         write_json(wav_meta, fingerprint)
 
     model_name = model_name or config.WHISPER_MODEL
-    progress(0.01, f"載入 Whisper 模型 {model_name}")
+    progress(0.01, "載入語音辨識模型，第一次使用會先下載")
     model = load_model(model_name)
     segments_iter, info = model.transcribe(
         str(wav),

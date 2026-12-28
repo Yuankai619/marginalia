@@ -28,7 +28,7 @@ export function Hint({
         >
           <TooltipPrimitive.Popup
             className={cn(
-              "max-w-64 origin-(--transform-origin) rounded-[6px] bg-foreground px-2 py-1 text-[11.5px] leading-snug text-background shadow-floating",
+              "max-w-64 origin-(--transform-origin) rounded-[6px] bg-foreground px-2 py-1 text-[0.75rem] leading-snug text-background shadow-floating",
               "transition-[transform,scale,opacity] data-ending-style:scale-95 data-ending-style:opacity-0 data-starting-style:scale-95 data-starting-style:opacity-0 data-[instant]:duration-0",
               className,
             )}

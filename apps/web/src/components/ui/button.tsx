@@ -2,12 +2,13 @@
 import { Button as ButtonPrimitive } from "@base-ui/react/button";
 import { cva, type VariantProps } from "class-variance-authority";
 import type * as React from "react";
+import { Link } from "react-router-dom";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
   [
     "relative inline-flex shrink-0 items-center justify-center whitespace-nowrap select-none",
-    "rounded-[6px] text-[13px] font-medium",
+    "rounded-[6px] text-[0.8125rem] font-medium",
     "outline-none transition-[background-color,color,border-color,box-shadow,transform] duration-100",
     "focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:ring-offset-1 focus-visible:ring-offset-background",
     "active:not-aria-[haspopup]:translate-y-px",
@@ -25,16 +26,17 @@ const buttonVariants = cva(
           "border border-border bg-card text-foreground hover:border-foreground/20 hover:bg-muted/60 aria-expanded:bg-muted",
         ghost:
           "text-foreground/75 hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground aria-pressed:bg-muted aria-pressed:text-foreground",
-        destructive: "bg-destructive text-white hover:brightness-105",
+        destructive:
+          "bg-destructive text-white hover:brightness-105 dark:text-background",
       },
       size: {
-        default: "h-8 gap-1.5 px-3",
-        xs: "h-6 gap-1 rounded-[5px] px-2 text-[11.5px]",
-        sm: "h-7 gap-1.5 rounded-[5px] px-2.5 text-[12px]",
-        lg: "h-9 gap-2 px-4 text-[13.5px]",
-        icon: "size-8",
-        "icon-xs": "size-6 rounded-[5px]",
-        "icon-sm": "size-7 rounded-[5px]",
+        default: "h-8 gap-1.5 px-3 pointer-coarse:h-10 pointer-coarse:px-4",
+        xs: "h-7 gap-1 rounded-[5px] px-2 pointer-coarse:h-10 pointer-coarse:px-3 text-[0.75rem]",
+        sm: "h-7 gap-1.5 rounded-[5px] px-2.5 pointer-coarse:h-10 pointer-coarse:px-3 text-[0.75rem]",
+        lg: "h-9 gap-2 px-4 pointer-coarse:h-11 text-[0.84375rem]",
+        icon: "size-8 pointer-coarse:size-10",
+        "icon-xs": "size-7 pointer-coarse:size-10 rounded-[5px]",
+        "icon-sm": "size-7 pointer-coarse:size-10 rounded-[5px]",
       },
     },
     defaultVariants: { variant: "default", size: "default" },
@@ -50,6 +52,21 @@ export function Button({
   VariantProps<typeof buttonVariants>) {
   return (
     <ButtonPrimitive
+      className={cn(buttonVariants({ variant, size, className }))}
+      {...props}
+    />
+  );
+}
+
+/** A link that looks like a button. Real link semantics: open in a new tab, announced as a link. */
+export function ButtonLink({
+  className,
+  variant,
+  size,
+  ...props
+}: React.ComponentProps<typeof Link> & VariantProps<typeof buttonVariants>) {
+  return (
+    <Link
       className={cn(buttonVariants({ variant, size, className }))}
       {...props}
     />

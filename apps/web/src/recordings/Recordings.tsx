@@ -1,30 +1,45 @@
-import { FileAudio, FileVideo, Fingerprint } from "lucide-react";
+import { CircleAlert, FileAudio, FileVideo, Fingerprint } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
-import { Button } from "@/components/ui/button";
-import { LoadingState } from "@/components/ui/states";
+import { Button, ButtonLink } from "@/components/ui/button";
+import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { data } from "@/lib/data";
 import type { Course } from "@/lib/types";
+import { useTitle } from "@/lib/use-title";
 import { errorMessage } from "@/lib/utils";
 import { type Recording, request, sessionPath } from "./api";
+import { useAsk } from "./ask";
 import { Recorder } from "./Recorder";
 import { exclusive, pendingParts, spool, writerFor } from "./spool";
 
 function Pending({ item, refresh }: { item: Recording; refresh: () => void }) {
   const [busy, setBusy] = useState(false);
   const navigate = useNavigate();
+  const { ask, dialog } = useAsk();
   async function handle(discard: boolean) {
     const force = !writerFor(item.id);
     if (
       force &&
-      !window.confirm(
-        "其他裝置可能仍在離線錄製。請先確認錄製已停止，繼續後只會保留已傳到伺服器的分段。",
-      )
+      !(await ask({
+        title: "其他裝置的錄製已經停止了嗎？",
+        description:
+          "那台裝置可能仍在離線錄製。繼續後只會保留已傳到伺服器的分段。",
+        confirm: "已停止，繼續",
+      }))
     )
       return;
-    if (discard && !window.confirm("確定捨棄這次錄製的所有分段？")) return;
+    if (
+      discard &&
+      !(await ask({
+        title: `捨棄「${item.title}」？`,
+        description: "這次錄製的所有分段都會刪除，無法復原。",
+        confirm: "捨棄",
+        danger: true,
+      }))
+    )
+      return;
     setBusy(true);
     try {
       await exclusive(item.id, async () => {
@@ -64,6 +79,7 @@ function Pending({ item, refresh }: { item: Recording; refresh: () => void }) {
       >
         捨棄
       </Button>
+      {dialog}
     </div>
   );
 }
@@ -76,16 +92,22 @@ function DeleteRecording({
   refresh: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const { ask, dialog } = useAsk();
   async function remove() {
     if (
-      !window.confirm(
-        `確定刪除「${item.title}」的錄製檔、逐字稿、投影片對應和說話者結果？已存入聲紋庫的樣本會保留。此操作無法復原。`,
-      )
+      !(await ask({
+        title: `刪除「${item.title}」？`,
+        description:
+          "錄製檔、逐字稿、投影片對應和說話者結果都會刪除，無法復原。已存入聲紋庫的樣本會保留。",
+        confirm: "刪除",
+        danger: true,
+      }))
     )
       return;
     setBusy(true);
     try {
       await request(sessionPath(item.id), "DELETE");
+      toast.success(`已刪除「${item.title}」`);
       refresh();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -94,17 +116,32 @@ function DeleteRecording({
     }
   }
   return (
-    <Button variant="ghost" size="sm" disabled={busy} onClick={remove}>
-      刪除
-    </Button>
+    <>
+      <Button
+        variant="ghost"
+        size="sm"
+        disabled={busy}
+        aria-label={`刪除「${item.title}」`}
+        onClick={remove}
+      >
+        刪除
+      </Button>
+      {dialog}
+    </>
   );
 }
 
 function LocalParts({ id, refresh }: { id: string; refresh: () => void }) {
+  const { ask, dialog } = useAsk();
   async function handle(clear: boolean) {
     if (
       clear &&
-      !window.confirm("確定清除這台裝置未上傳的分段？清除後無法復原。")
+      !(await ask({
+        title: "清除這台裝置未上傳的分段？",
+        description: "清除後無法復原。",
+        confirm: "清除",
+        danger: true,
+      }))
     )
       return;
     try {
@@ -134,12 +171,14 @@ function LocalParts({ id, refresh }: { id: string; refresh: () => void }) {
         <Button variant="ghost" size="sm" onClick={() => handle(true)}>
           清除本機分段
         </Button>
+        {dialog}
       </div>
     </div>
   );
 }
 
 export default function Recordings() {
+  useTitle("錄製");
   const [params] = useSearchParams();
   const [courses, setCourses] = useState<Course[]>([]);
   const [items, setItems] = useState<Recording[] | null>(null);
@@ -177,13 +216,13 @@ export default function Recordings() {
     <AppShell
       crumbs={[{ label: "錄製" }]}
       actions={
-        <Button variant="outline" render={<Link to="/voiceprints" />}>
+        <ButtonLink variant="outline" to="/voiceprints">
           <Fingerprint />
           聲紋庫
-        </Button>
+        </ButtonLink>
       }
     >
-      <main className="mx-auto grid w-full max-w-5xl gap-10 px-4 py-8 sm:px-6 sm:py-12 md:grid-cols-2">
+      <div className="mx-auto grid w-full max-w-5xl gap-10 px-4 py-8 sm:px-6 sm:py-12 md:grid-cols-2">
         <Recorder
           courses={courses}
           initial={params.get("course") ?? ""}
@@ -203,10 +242,13 @@ export default function Recordings() {
               <LocalParts key={id} id={id} refresh={refresh} />
             ))}
           {error ? (
-            <div role="alert" className="grid gap-2 text-sm">
-              {error}
-              <Button onClick={refresh}>重試</Button>
-            </div>
+            <EmptyState
+              tone="error"
+              icon={CircleAlert}
+              title="讀不到錄製紀錄"
+              description={error}
+              action={<RetryButton onClick={refresh} />}
+            />
           ) : !items ? (
             <LoadingState />
           ) : items.length === 0 ? (
@@ -227,7 +269,7 @@ export default function Recordings() {
                   )}
                   <div className="min-w-32 flex-1 truncate text-sm">
                     <div className="truncate font-medium">{item.title}</div>
-                    <div className="mt-1 truncate text-[13px] text-muted-foreground">
+                    <div className="mt-1 truncate text-[0.8125rem] text-muted-foreground">
                       {new Date(item.createdAt).toLocaleString("zh-TW", {
                         month: "numeric",
                         day: "numeric",
@@ -245,19 +287,19 @@ export default function Recordings() {
                     )
                   ) : (
                     <div className="flex gap-1">
-                      <Button
+                      <ButtonLink
                         variant="outline"
                         size="sm"
-                        render={<Link to={`/record/${item.id}`} />}
+                        to={`/record/${item.id}`}
                       >
                         {
                           {
                             ready: "查看結果",
                             processing: "查看進度",
-                            failed: "處理失敗，重試",
+                            failed: "處理失敗，查看原因",
                           }[item.state]
                         }
-                      </Button>
+                      </ButtonLink>
                       {item.state !== "processing" && (
                         <DeleteRecording item={item} refresh={refresh} />
                       )}
@@ -268,7 +310,7 @@ export default function Recordings() {
             </ul>
           )}
         </section>
-      </main>
+      </div>
     </AppShell>
   );
 }

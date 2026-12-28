@@ -14,6 +14,7 @@ import {
   sessionPath,
   type Voiceprint,
 } from "./api";
+import { useAsk } from "./ask";
 import { field } from "./Recorder";
 
 export function EditRecording({
@@ -59,6 +60,8 @@ export function EditRecording({
           title: courseName.trim(),
         });
       setOpen(false);
+      const to = courses.find((c) => c.id === course)?.title;
+      toast.success(moving && to ? `已移到「${to}」` : "已儲存");
       reload();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -142,6 +145,7 @@ export function EditSpeaker({
   const [name, setName] = useState(speaker.name);
   const [role, setRole] = useState(speaker.role);
   const [enroll, setEnroll] = useState(false);
+  const { ask, dialog } = useAsk();
   const [busy, setBusy] = useState(false);
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -153,9 +157,11 @@ export function EditSpeaker({
         const known = library.find((p) => p.name === name.trim());
         if (known) {
           if (
-            !window.confirm(
-              `聲紋庫已有「${known.name}」。確認是同一人，將這次的聲音加入既有樣本？`,
-            )
+            !(await ask({
+              title: `聲紋庫已有「${known.name}」，是同一人嗎？`,
+              description: "這次的聲音會加入既有樣本。",
+              confirm: "是同一人，加入",
+            }))
           )
             return;
           addTo = known.id;
@@ -259,6 +265,7 @@ export function EditSpeaker({
             {busy ? "儲存中…" : "儲存"}
           </Button>
         </form>
+        {dialog}
       </DialogContent>
     </Dialog>
   );

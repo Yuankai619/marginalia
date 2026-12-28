@@ -28,13 +28,29 @@ export function initialTheme(): Theme {
     : "light";
 }
 
+export function applyTheme(theme: Theme) {
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  document
+    .querySelector('meta[name="theme-color"]')
+    ?.setAttribute("content", theme === "dark" ? "#131311" : "#fcfcfa");
+}
+
 export function useTheme() {
   const [theme, setTheme] = useState<Theme>(initialTheme);
+  useEffect(() => applyTheme(theme), [theme]);
+  // Until someone picks a theme here, keep following the system, also when it changes during the day.
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
+    const system = window.matchMedia("(prefers-color-scheme: dark)");
+    const follow = () => setTheme(initialTheme());
+    system.addEventListener("change", follow);
+    return () => system.removeEventListener("change", follow);
+  }, []);
+  const toggle = () => {
+    const next = theme === "dark" ? "light" : "dark";
     try {
-      localStorage.setItem(KEY, theme);
+      localStorage.setItem(KEY, next);
     } catch {}
-  }, [theme]);
-  return [theme, () => setTheme(theme === "dark" ? "light" : "dark")] as const;
+    setTheme(next);
+  };
+  return [theme, toggle] as const;
 }

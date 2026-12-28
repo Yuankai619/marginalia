@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from types import EllipsisType
 
 import yaml
 
@@ -54,6 +55,22 @@ def version(path: Path) -> str | None:
 def digest(body: str) -> str:
     """Hash of a note body, used to tie a review record to the text it is about."""
     return hashlib.sha256(body.strip().encode()).hexdigest()[:16]
+
+
+class Conflict(RuntimeError):
+    """The text on disk is not the one the user was editing. `current` is (meta, body), None when it is gone."""
+
+    def __init__(self, current: tuple[dict, str] | None):
+        super().__init__("changed meanwhile")
+        self.current = current
+
+
+def expect(current: tuple[dict, str] | None, expected: str | None | EllipsisType, body: str) -> None:
+    """Refuse a save made on top of another version. Call with the lock held. Sending the same text again is fine
+    (the first answer may have been lost), and so is a change of frontmatter only."""
+    found = digest(current[1]) if current else None
+    if expected is not ... and found not in {expected, digest(body)}:
+        raise Conflict(current)
 
 
 def write(path: Path, meta: dict, body: str) -> None:

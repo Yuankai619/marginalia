@@ -79,7 +79,7 @@ def test_one_reviewer_failing_is_recorded(written, monkeypatch):
         return await inner(call)
 
     monkeypatch.setattr(claude, "complete", flaky)
-    with pytest.raises(RuntimeError, match="第 1、2 頁審稿失敗：第 1 頁 coverage 審稿失敗：rate limited"):
+    with pytest.raises(RuntimeError, match="第 1、2 頁審稿失敗，可能是 Claude 沒有登入或額度用完了"):
         review.review_deck(written, "d1")
     assert read_json(written.review_path("d1", 2))["errors"] == {"coverage": "rate limited"}
     assert notefile.read(written.note_path("d1", 2))[0]["status"] == "generated"  # not passed off as reviewed

@@ -69,14 +69,14 @@ export function Mermaid({ code: source }: { code: string }) {
   if (state && "error" in state)
     return (
       <div className="mermaid-block overflow-hidden rounded-[8px] border border-warning/40">
-        <p className="flex items-center gap-1.5 bg-warning/10 px-3 py-1.5 text-[12px] font-medium text-warning">
+        <p className="flex items-center gap-1.5 bg-warning/10 px-3 py-1.5 text-[0.75rem] font-medium text-warning">
           <TriangleAlert className="size-3.5" aria-hidden />
           圖表語法有誤，先顯示原始碼
         </p>
         <pre className="!m-0 !rounded-none !border-0">
           <code>{code}</code>
         </pre>
-        <p className="border-t border-hairline px-3 py-1.5 font-mono text-[11px] text-muted-foreground">
+        <p className="border-t border-hairline px-3 py-1.5 font-mono text-[0.75rem] text-muted-foreground">
           {state.error.split("\n")[0].slice(0, 200)}
         </p>
       </div>

@@ -52,10 +52,19 @@ import {
 import { Segmented } from "@/components/ui/segmented";
 import { Hint } from "@/components/ui/tooltip";
 import { IMAGE_FORMATS, uploadPlaceholder } from "@/lib/assets";
+import { type Originals, rememberOriginal, withoutUploads } from "@/lib/drafts";
 import { ALERTS, type AlertKind } from "@/lib/remark-notes";
 import type { VideoTime } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 import { timestampLabel, timestampLink } from "@/lib/video";
+
+import {
+  fillEnded,
+  fillPlaceholder,
+  historyKeysPast,
+  keepPlaceholdersWhole,
+  wholePlaceholders,
+} from "./upload-placeholders";
 
 const IMAGE_MIME = new Set(Object.values(IMAGE_FORMATS));
 const imageFiles = (list: FileList | undefined | null) =>
@@ -110,8 +119,21 @@ const editorTheme = EditorView.theme({
       backgroundColor: "var(--brand-soft) !important",
     },
   ".cm-placeholder": { color: "var(--muted-foreground)" },
+  ".cm-note-mark, .cm-note-mark *": { color: "var(--foreground)" },
   ".cm-note-mark": { backgroundColor: "var(--mark)", borderRadius: "2px" },
 });
+
+const LEAVE_HINT = "Tab 會縮排。要離開編輯器，先按 Esc 再按 Tab。";
+/** Said the first time someone presses Tab, who may have meant to move on to the next button. */
+function tellHowToLeave() {
+  try {
+    if (!localStorage.getItem("marginalia:tab-hint")) {
+      localStorage.setItem("marginalia:tab-hint", "1");
+      toast(LEAVE_HINT);
+    }
+  } catch {}
+  return false;
+}
 
 type Insert = (text: string, select?: [number, number]) => void;
 /** A slide the editor can insert as `![title](slide:<deck>/<index>)` (exam handouts). */
@@ -164,7 +186,7 @@ function SlidePicker({
           onChange={(event) => setQuery(event.target.value)}
           placeholder={filterLabel}
           aria-label={filterLabel}
-          className="mb-1 h-8 w-full rounded-[5px] border border-border bg-background px-2 text-[12.5px] outline-none focus-visible:border-foreground/40"
+          className="mb-1 h-8 w-full rounded-[5px] border border-border bg-background px-2 text-[0.78125rem] outline-none focus-visible:border-foreground/40"
         />
         <ul className="max-h-72 overflow-y-auto">
           {shown.map((slide) => (
@@ -175,7 +197,7 @@ function SlidePicker({
                   onPick(slide);
                   setOpen(false);
                 }}
-                className="flex w-full items-center gap-2 rounded-[5px] p-1 text-left text-[12px] hover:bg-muted"
+                className="flex w-full items-center gap-2 rounded-[5px] p-1 text-left text-[0.75rem] hover:bg-muted"
               >
                 {slide.thumb ? (
                   <img
@@ -192,7 +214,7 @@ function SlidePicker({
                     {slide.title || slide.index}
                   </span>
                   <span className="block truncate text-muted-foreground">
-                    {slide.deckTitle} · {slide.index}
+                    {slide.deckTitle}，第 {slide.index} 頁
                   </span>
                 </span>
               </button>
@@ -207,6 +229,7 @@ function SlidePicker({
 /** Markdown source editor with a live preview rendered by the same component the reader uses. */
 export function NoteEditor({
   value,
+  originals,
   onChange,
   onSave,
   source,
@@ -219,6 +242,9 @@ export function NoteEditor({
   placeholderText = "用 Markdown 寫這一頁的筆記…",
 }: {
   value: string;
+  /** The text each upload placeholder replaced (a paste can replace a selection). Filled in here before the placeholder
+   * is reported, so a draft is never stored with one. */
+  originals: Originals;
   onChange: (value: string) => void;
   onSave: () => void;
   source: NoteSource;
@@ -239,8 +265,8 @@ export function NoteEditor({
   // Uploads belong to one editor instance: destroying it aborts them, so a late reply never edits another note.
   // Made in the mount effect: StrictMode mounts twice, and the first cleanup's aborted controller must not stay.
   const uploads = useRef<AbortController | null>(null);
-  // Placeholders of uploads still running, with the text each one replaced (a paste can replace a selection).
-  const pending = useRef(new Map<string, string>());
+  // What takes the place of a placeholder whose upload ended: undo, redo or a paste can bring one back after that.
+  const ended = useRef(new Map<string, string>());
   const latest = useRef({ onChange, onSave, uploadImage });
   latest.current = { onChange, onSave, uploadImage };
   const [wide, setWide] = useState(false);
@@ -261,43 +287,50 @@ export function NoteEditor({
   const upload = async (files: File[]) => {
     const editor = view.current;
     if (!editor) return;
-    for (const file of files) {
+    for (const [index, file] of files.entries()) {
       if (!IMAGE_MIME.has(file.type)) {
         toast.error("只能插入 png、jpg、webp 或 svg 圖片");
         continue;
       }
       const marker = uploadPlaceholder(file.name);
-      // The document may change while uploading, so find the placeholder again before replacing it.
-      const replaceMarker = (text: string, select?: number) => {
-        const start = editor.state.doc.toString().indexOf(marker);
-        if (start < 0) return;
-        editor.dispatch({
-          changes: { from: start, to: start + marker.length, insert: text },
-          selection:
-            select === undefined
-              ? undefined
-              : { anchor: start + 2, head: start + 2 + select },
-        });
+      const { from, to } = wholePlaceholders(
+        editor.state,
+        originals,
+        editor.state.selection.main,
+      );
+      rememberOriginal(originals, marker, editor.state.sliceDoc(from, to));
+      editor.dispatch({
+        changes: { from, to, insert: marker },
+        selection: { anchor: from + marker.length },
+      });
+      const finish = (
+        text: string,
+        select?: { at: number; length: number },
+      ) => {
+        ended.current.set(marker, text);
+        fillPlaceholder(editor, marker, text, select);
       };
-      const { from, to } = editor.state.selection.main;
-      pending.current.set(marker, editor.state.sliceDoc(from, to));
-      editor.dispatch({ changes: { from, to, insert: marker } });
       try {
         const signal = uploads.current?.signal ?? AbortSignal.abort();
         const path = await latest.current.uploadImage(file, signal);
         if (view.current !== editor) return; // cleanup already put the original text back
-        pending.current.delete(marker);
         // Brackets, parentheses and newlines in a file name would break the inserted ![caption](path).
         const caption =
           file.name
             .replace(/\.[^.]+$/, "")
             .replace(/[[\]()\\\r\n]+/g, " ")
             .trim() || "圖片";
-        replaceMarker(`![${caption}](${path})`, caption.length);
+        const image = `![${caption}](${path})`;
+        // The caption is selected to be typed over, except where the next file goes in.
+        finish(
+          image,
+          index === files.length - 1
+            ? { at: 2, length: caption.length }
+            : { at: image.length, length: 0 },
+        );
       } catch (error) {
         if (view.current !== editor) return;
-        replaceMarker(pending.current.get(marker) ?? "");
-        pending.current.delete(marker);
+        finish(originals.get(marker) ?? "");
         toast.error("圖片上傳失敗", { description: errorMessage(error) });
       }
     }
@@ -330,7 +363,9 @@ export function NoteEditor({
               run: (v) => wrap(v, "==", "重點"),
             },
             ...defaultKeymap,
+            ...historyKeysPast(ended.current),
             ...historyKeymap,
+            { key: "Tab", run: tellHowToLeave },
             indentWithTab,
           ]),
           markdown(),
@@ -341,11 +376,17 @@ export function NoteEditor({
           placeholder(placeholderText),
           EditorView.contentAttributes.of({
             "aria-label": "筆記內容（Markdown）",
+            "aria-description": LEAVE_HINT,
             spellcheck: "false",
           }),
+          keepPlaceholdersWhole(originals),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged)
-              latest.current.onChange(update.state.doc.toString());
+            if (!update.docChanged) return;
+            latest.current.onChange(update.state.doc.toString());
+            queueMicrotask(() => {
+              if (view.current === update.view)
+                fillEnded(update.view, ended.current);
+            });
           }),
           EditorView.domEventHandlers({
             paste: (event) => {
@@ -375,11 +416,11 @@ export function NoteEditor({
     return () => {
       // The editor goes away (pane collapsed, layout change, leaving the note) while images upload: those uploads
       // are cancelled, so put back what each placeholder replaced and hand the cleaned draft to the reader.
-      if (pending.current.size) {
-        let doc = editor.state.doc.toString();
-        for (const [marker, original] of pending.current)
-          doc = doc.replace(marker, original);
-        pending.current.clear();
+      const text = editor.state.doc.toString();
+      const doc = withoutUploads(text, originals);
+      originals.clear();
+      ended.current.clear();
+      if (doc !== text) {
         latest.current.onChange(doc);
         toast("圖片上傳已取消", {
           description: "編輯畫面關掉了，請重新貼上圖片。",
@@ -465,134 +506,137 @@ export function NoteEditor({
       <div
         role="toolbar"
         aria-label="格式工具"
-        className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-hairline px-2 py-1"
+        className="flex shrink-0 items-start gap-1 border-b border-hairline px-2 py-1"
       >
-        {tool(
-          "粗體",
-          <Bold />,
-          () => view.current && wrap(view.current, "**", "粗體"),
-          `${mod}B`,
-        )}
-        {tool(
-          "螢光筆重點",
-          <Highlighter />,
-          () => view.current && wrap(view.current, "==", "重點"),
-          `${mod}Shift+H`,
-        )}
-        {tool("小標題", <Heading2 />, () => prefixLines(() => "## "))}
-        {tool("列點", <List />, () => prefixLines(() => "- "))}
-        {tool("編號清單", <ListOrdered />, () =>
-          prefixLines((i) => `${i + 1}. `),
-        )}
-        <Popover>
-          <Hint label="提示框">
-            <PopoverTrigger
-              aria-label="提示框"
-              onMouseDown={(event) => event.preventDefault()}
-              className="flex h-7 items-center gap-0.5 rounded-[5px] px-1.5 text-foreground/75 outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 aria-expanded:bg-muted"
-            >
-              <MessageSquareWarning className="size-3.5" />
-              <ChevronDown className="size-3 text-muted-foreground" />
-            </PopoverTrigger>
-          </Hint>
-          <PopoverContent align="start" className="w-44 p-1">
-            {(Object.keys(ALERTS) as AlertKind[]).map((kind) => (
-              <button
-                key={kind}
-                type="button"
-                onClick={() => {
-                  const head = `> [!${kind.toUpperCase()}]\n> `;
-                  block(`${head}內容`, [head.length, head.length + 2]);
-                }}
-                className="flex h-8 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[12.5px] hover:bg-muted"
+        {/* Phones scroll the tools sideways: wrapped, they would take the room the text needs. */}
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:[&>*]:shrink-0">
+          {tool(
+            "粗體",
+            <Bold />,
+            () => view.current && wrap(view.current, "**", "粗體"),
+            `${mod}B`,
+          )}
+          {tool(
+            "螢光筆重點",
+            <Highlighter />,
+            () => view.current && wrap(view.current, "==", "重點"),
+            `${mod}Shift+H`,
+          )}
+          {tool("小標題", <Heading2 />, () => prefixLines(() => "## "))}
+          {tool("列點", <List />, () => prefixLines(() => "- "))}
+          {tool("編號清單", <ListOrdered />, () =>
+            prefixLines((i) => `${i + 1}. `),
+          )}
+          <Popover>
+            <Hint label="提示框">
+              <PopoverTrigger
+                aria-label="提示框"
+                onMouseDown={(event) => event.preventDefault()}
+                className="flex h-7 items-center gap-0.5 rounded-[5px] px-1.5 text-foreground/75 outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 aria-expanded:bg-muted"
               >
-                <span
-                  aria-hidden
-                  className="size-2 rounded-full"
-                  style={{ background: `var(--alert-${kind})` }}
-                />
-                {ALERTS[kind]}
-              </button>
-            ))}
-          </PopoverContent>
-        </Popover>
-        {tool("表格", <Table />, () =>
-          block("| 項目 | 說明 |\n| --- | --- |\n| 內容 | 內容 |", [2, 4]),
-        )}
-        {tool("流程圖（mermaid）", <Workflow />, () =>
-          block('```mermaid\nflowchart LR\n  A["開始"] --> B["結束"]\n```'),
-        )}
-        <Hint label="插入圖片（也可以直接貼上或拖進來）">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="插入圖片"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => picker.current?.click()}
-          >
-            <ImagePlus />
-          </Button>
-        </Hint>
-        <input
-          ref={picker}
-          type="file"
-          hidden
-          tabIndex={-1}
-          accept={Object.keys(IMAGE_FORMATS)
-            .map((type) => `.${type}`)
-            .join(",")}
-          onChange={(event) => {
-            const files = Array.from(event.target.files ?? []);
-            event.target.value = "";
-            if (files.length) void upload(files);
-          }}
-        />
-        {slides && slides.length > 0 && (
-          <SlidePicker
-            slides={slides}
-            label={slideLabels.insert}
-            filterLabel={slideLabels.filter}
-            onPick={(slide) => {
-              const caption = (
-                slide.title || `${slide.deckTitle} ${slide.index}`
-              )
-                .replace(/[[\]()\\\r\n]+/g, " ")
-                .trim();
-              block(`![${caption}](slide:${slide.deck}/${slide.index})`);
+                <MessageSquareWarning className="size-3.5" />
+                <ChevronDown className="size-3 text-muted-foreground" />
+              </PopoverTrigger>
+            </Hint>
+            <PopoverContent align="start" className="w-44 p-1">
+              {(Object.keys(ALERTS) as AlertKind[]).map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  onClick={() => {
+                    const head = `> [!${kind.toUpperCase()}]\n> `;
+                    block(`${head}內容`, [head.length, head.length + 2]);
+                  }}
+                  className="flex h-8 w-full items-center gap-2 rounded-[5px] px-2 text-left text-[0.78125rem] hover:bg-muted"
+                >
+                  <span
+                    aria-hidden
+                    className="size-2 rounded-full"
+                    style={{ background: `var(--alert-${kind})` }}
+                  />
+                  {ALERTS[kind]}
+                </button>
+              ))}
+            </PopoverContent>
+          </Popover>
+          {tool("表格", <Table />, () =>
+            block("| 項目 | 說明 |\n| --- | --- |\n| 內容 | 內容 |", [2, 4]),
+          )}
+          {tool("流程圖（mermaid）", <Workflow />, () =>
+            block('```mermaid\nflowchart LR\n  A["開始"] --> B["結束"]\n```'),
+          )}
+          <Hint label="插入圖片（也可以直接貼上或拖進來）">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="插入圖片"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => picker.current?.click()}
+            >
+              <ImagePlus />
+            </Button>
+          </Hint>
+          <input
+            ref={picker}
+            type="file"
+            hidden
+            tabIndex={-1}
+            accept={Object.keys(IMAGE_FORMATS)
+              .map((type) => `.${type}`)
+              .join(",")}
+            onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              if (files.length) void upload(files);
             }}
           />
-        )}
-        {playback !== undefined && (
-          <>
-            <span aria-hidden className="mx-1 h-4 w-px bg-hairline" />
-            <Hint
-              label={
-                playback
-                  ? "把錄影目前播放到的時間插進筆記"
-                  : "先點筆記裡的時間點或右下角播放錄影，就能插入目前時間"
-              }
-            >
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!playback}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() =>
-                  playback && insert(`${timestampLink(playback)} `)
+          {slides && slides.length > 0 && (
+            <SlidePicker
+              slides={slides}
+              label={slideLabels.insert}
+              filterLabel={slideLabels.filter}
+              onPick={(slide) => {
+                const caption = (
+                  slide.title || `${slide.deckTitle} ${slide.index}`
+                )
+                  .replace(/[[\]()\\\r\n]+/g, " ")
+                  .trim();
+                block(`![${caption}](slide:${slide.deck}/${slide.index})`);
+              }}
+            />
+          )}
+          {playback !== undefined && (
+            <>
+              <span aria-hidden className="mx-1 h-4 w-px bg-hairline" />
+              <Hint
+                label={
+                  playback
+                    ? "把錄影目前播放到的時間插進筆記"
+                    : "先播放錄影，就能插入目前時間"
                 }
-                className="disabled:pointer-events-auto"
               >
-                <Clock />{" "}
-                {playback
-                  ? `插入 ${timestampLabel(playback.time)}`
-                  : "插入目前時間"}
-              </Button>
-            </Hint>
-          </>
-        )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!playback}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() =>
+                    playback && insert(`${timestampLink(playback)} `)
+                  }
+                  className="disabled:pointer-events-auto"
+                >
+                  <Clock />{" "}
+                  {playback
+                    ? `插入 ${timestampLabel(playback.time)}`
+                    : "插入目前時間"}
+                </Button>
+              </Hint>
+            </>
+          )}
+        </div>
         <Segmented
           title="編輯畫面"
-          className="ml-auto"
+          className="shrink-0"
           options={[
             { id: "edit", label: "編輯", icon: <PenLine /> },
             ...(wide
@@ -630,7 +674,7 @@ export function NoteEditor({
                 canPlay={canPlay}
               />
             ) : (
-              <p className="text-[13px] text-muted-foreground">
+              <p className="text-[0.8125rem] text-muted-foreground">
                 開始輸入後，這裡會即時顯示筆記的樣子。
               </p>
             )}

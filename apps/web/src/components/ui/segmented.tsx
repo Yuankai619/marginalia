@@ -29,8 +29,8 @@ export function Segmented<T extends string>({
   className?: string;
 }) {
   return (
-    <div
-      title={title}
+    <fieldset
+      aria-label={title}
       className={cn(
         "flex min-w-0 gap-0.5 rounded-[6px] bg-muted p-0.5",
         className,
@@ -46,7 +46,7 @@ export function Segmented<T extends string>({
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => onChange(option.id)}
             className={cn(
-              "flex h-6 items-center justify-center gap-1 rounded-[4px] px-2 text-[11.5px] whitespace-nowrap text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-60 [&_svg]:size-3",
+              "flex h-7 items-center justify-center gap-1 rounded-[4px] px-2 text-[0.75rem] whitespace-nowrap pointer-coarse:h-9 text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-60 [&_svg]:size-3",
               stretch && "min-w-0 flex-1 truncate px-1",
               value === option.id &&
                 "bg-background font-medium text-foreground shadow-edge",
@@ -64,6 +64,6 @@ export function Segmented<T extends string>({
           button
         );
       })}
-    </div>
+    </fieldset>
   );
 }
