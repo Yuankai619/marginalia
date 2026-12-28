@@ -11,6 +11,8 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
+from .store import confined_path
+
 
 def install(app: FastAPI) -> None:
     """Add the catch-all page route. Call it after every API route is registered."""
@@ -26,8 +28,11 @@ def install(app: FastAPI) -> None:
     async def page(path: str):
         if path.split("/", 1)[0] in {"api", "files"}:
             raise HTTPException(404, "找不到這個網址")
-        file = (dist / path).resolve()
-        if path and file.is_relative_to(dist) and file.is_file():
+        try:
+            file = confined_path(dist, dist / path)
+        except ValueError:
+            file = index
+        if path and file != index and file.is_file():
             # Vite puts a content hash in every name under assets/.
             cache = "private, max-age=31536000, immutable" if path.startswith("assets/") else "no-cache"
             return FileResponse(file, headers={"Cache-Control": cache, "X-Content-Type-Options": "nosniff"})

@@ -34,6 +34,7 @@ from . import (
     export,
     ingest,
     library,
+    names,
     note_assets,
     site_export,
     trash,
@@ -274,7 +275,7 @@ def _add_pause(app: FastAPI, jobs: JobRunner) -> None:
     async def pause():
         activity.pause()  # first, so that nothing slips in between the checks
         try:
-            if work := jobs.busy() or recording_store.under_way():
+            if work := jobs.busy() or recording_store.unfinished():
                 raise activity.Busy(f"{work}，完成後才能更新")
         except BaseException:
             activity.resume()
@@ -502,15 +503,9 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
         uploads = [*(files or []), *(bracket_files or [])]
         if not uploads:
             raise _error(422, "沒有選擇檔案")
-        parts = Path(folder or "").parts
-        if (
-            any(part in {"", ".", ".."} for part in parts)
-            or Path(folder or "").is_absolute()
-        ):
-            raise _error(422, "資料夾路徑不正確")
         materials = course.materials
-        target = materials.joinpath(*parts)
         try:
+            target = materials / names.relative(folder or "")
             confined(target, materials)
         except ValueError as exc:
             raise _error(422, "資料夾路徑不正確") from exc
