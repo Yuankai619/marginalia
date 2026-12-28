@@ -35,6 +35,18 @@ fn extended_segments_end_where_they_say() {
 }
 
 #[test]
+fn extended_segments_can_contain_escape() {
+    // ESC $ ( B inside the segment is text and designates nothing.
+    let text = b"A\x1b%/2\x80\x8fiso10646-1\x02\x1b$(BOK";
+    assert_eq!(decode(text), "A\u{fffd}\u{fffd}OK");
+    // What was designated before the segment still is after it.
+    let text = b"\x1b$(B\x46\x7c\x1b%/1\x80\x84x-0\x02\x1b%/1\x80\x85x-0\x02\x1b\x4b\x5c";
+    assert_eq!(decode(text), "日\u{fffd}本");
+    // A sequence cut short by the next one.
+    assert_eq!(decode(b"\x1b$\x1b$(B\x46\x7c"), "\u{fffd}日");
+}
+
+#[test]
 fn malformed_text_does_not_fail() {
     for bytes in [
         &b"\x1b"[..],

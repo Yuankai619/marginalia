@@ -6,7 +6,7 @@ description = "compound text en/decoder"
 authors = ["Riey <creeper844@gmail.com>"]
 repository = "https://github.com/Riey/xim-rs"
 edition = "2024"
-license = "MIT"
+license = "MIT AND PSF-2.0" # the second one for big5_symbols.txt
 publish = false
 
 [lib]

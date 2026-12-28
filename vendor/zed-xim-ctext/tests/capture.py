@@ -51,6 +51,5 @@ else:
     (FOLDER / f"{name}.ctext").write_bytes(encode(text))
     (FOLDER / "han.txt").write_text(text, "utf-8")
     if name == "zh_TW":
-        symbols = big5(0xA140, 0xA3BF) + big5(0xC6A1, 0xC7FC)
+        symbols = (FOLDER / "../../src/big5_symbols.txt").read_text("utf-8")
         (FOLDER / "symbols.ctext").write_bytes(encode(symbols))
-        (FOLDER / "symbols.txt").write_text(symbols, "utf-8")

@@ -313,38 +313,30 @@ impl Decoder {
     }
 }
 
-/// Characters 0xc6a1..=0xc7fc of `big5-0`, see [`decode_big5`].
-const BIG5_SYMBOLS: &str = "ヾゝゞ々ぁあぃいぅうぇえぉおかがきぎくぐけげこごさざしじすずせぜそぞただちぢっつづて\
-     でとどなにぬねのはばぱひびぴふぶぷへべぺほぼぽまみむめもゃやゅゆょよらりるれろゎわゐ\
-     ゑをんァアィイゥウェエォオカガキギクグケゲコゴサザシジスズセゼソゾタダチヂッツヅテデ\
-     トドナニヌネノハバパヒビピフブプヘベペホボポマミムメモャヤュユョヨラリルレロヮワヰヱ\
-     ヲンヴヵヶДЕЁЖЗИЙКЛМУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклм\
-     нопрстуфхцчшщъыьэюя①②③④⑤⑥⑦⑧⑨⑩⑴⑵⑶⑷⑸⑹⑺⑻⑼⑽";
+/// Characters 0xa140..=0xa3bf and 0xc6a1..=0xc7fc of Big5. README.md has their source.
+const BIG5_SYMBOLS: &str = include_str!("big5_symbols.txt");
 
 /// Decodes `big5-0` as libX11 encodes it. The table of the Encoding Standard, which is
 /// Big5-HKSCS, has the same Han characters but differs in some symbols.
 fn decode_big5(bytes: &[u8], out: &mut String) {
-    let symbol = |index: u8| BIG5_SYMBOLS.chars().nth(index.into());
     let mut rest = bytes;
     while let Some(&lead) = rest.first() {
         let (code, after) = rest.split_at(if lead < 0x80 { 1 } else { 2.min(rest.len()) });
-        let decoded = match *code {
-            [0xa1, 0x45] => Some('•'),
-            [0xa1, 0x4e] => Some('､'),
-            [0xa1, 0xc2] => Some('‾'),
-            [0xa1, 0xe3] => Some('∼'),
-            [0xa1, 0xf2] => Some('♁'),
-            [0xa1, 0xf3] => Some('☉'),
-            [0xa2, 0x41] => Some('／'),
-            [0xa2, 0x42] => Some('＼'),
-            // Each lead byte has 157 characters: 63 from 0x40 on and 94 from 0xa1 on.
-            [0xc6, trail @ 0xa1..=0xfe] => symbol(trail - 0xa1),
-            [0xc7, trail @ 0x40..=0x7e] => symbol(trail - 0x40 + 94),
-            [0xc7, trail @ 0xa1..=0xfc] => symbol(trail - 0xa1 + 157),
+        // Each lead byte has 157 characters: 63 from 0x40 on and 94 from 0xa1 on.
+        let column = match code.get(1) {
+            Some(&trail @ 0x40..=0x7e) => Some(usize::from(trail) - 0x40),
+            Some(&trail @ 0xa1..=0xfe) => Some(usize::from(trail) - 0xa1 + 63),
             _ => None,
         };
-        match decoded {
-            Some(decoded) => out.push(decoded),
+        let index = match (lead, column) {
+            (0xa1..=0xa2, Some(column)) => Some(usize::from(lead - 0xa1) * 157 + column),
+            (0xa3, Some(column @ ..94)) => Some(2 * 157 + column),
+            (0xc6, Some(column @ 63..)) => Some(408 + column - 63),
+            (0xc7, Some(column @ ..155)) => Some(408 + 94 + column),
+            _ => None,
+        };
+        match index.and_then(|index| BIG5_SYMBOLS.chars().nth(index)) {
+            Some(symbol) => out.push(symbol),
             None => out.push_str(&encoding_rs::BIG5.decode_without_bom_handling(code).0),
         }
         rest = after;
@@ -399,34 +391,36 @@ pub fn compound_text_to_utf8(bytes: &[u8]) -> Result<String, DecodeError> {
         utf8: false,
     };
 
-    for (chunk_index, chunk) in bytes.split(|&b| b == 0x1b).enumerate() {
-        let mut text = chunk;
-
-        // Every chunk but the first one follows an ESC, so it starts with the rest of an
-        // escape sequence: intermediate bytes (0x20..=0x2f), then one final byte.
-        if chunk_index > 0 {
-            let final_at = chunk
-                .iter()
-                .take_while(|byte| (0x20..=0x2f).contains(*byte))
-                .count();
-            let (intermediates, rest) = chunk.split_at(final_at);
-            let known = if intermediates == b"%/" {
-                extended_segment(rest, &mut result)
-            } else {
-                rest.split_first().and_then(|(&final_byte, rest)| {
-                    decoder.escape(intermediates, final_byte).map(|()| rest)
-                })
-            };
-
-            text = known.unwrap_or_else(|| {
-                result.push(char::REPLACEMENT_CHARACTER);
-                rest.get(1..).unwrap_or_default()
-            });
-        }
-
+    let mut rest = bytes;
+    loop {
+        let text_end = rest.iter().position(|&byte| byte == 0x1b);
+        let (text, escape) = rest.split_at(text_end.unwrap_or(rest.len()));
         decoder.decode(text, &mut result);
+        let Some((_, escape)) = escape.split_first() else {
+            return Ok(result);
+        };
+
+        // An escape sequence: intermediate bytes (0x20..=0x2f), then one final byte.
+        let final_at = escape
+            .iter()
+            .take_while(|byte| (0x20..=0x2f).contains(*byte))
+            .count();
+        let (intermediates, tail) = escape.split_at(final_at);
+        let known = match tail.split_first() {
+            // Its length says where it ends; any byte can be in it, ESC too.
+            _ if intermediates == b"%/" => extended_segment(tail, &mut result),
+            Some((&final_byte, tail)) => decoder.escape(intermediates, final_byte).map(|()| tail),
+            None => None,
+        };
+        rest = known.unwrap_or_else(|| {
+            result.push(char::REPLACEMENT_CHARACTER);
+            match tail {
+                // Cut short by the next escape sequence.
+                [0x1b, ..] | [] => tail,
+                [_, tail @ ..] => tail,
+            }
+        });
     }
-    Ok(result)
 }
 
 #[cfg(test)]

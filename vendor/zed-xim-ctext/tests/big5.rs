@@ -38,5 +38,5 @@ fn frequent_and_less_frequent_characters() {
 
 #[test]
 fn symbols() {
-    check("symbols.ctext", "symbols.txt");
+    check("symbols.ctext", "../../src/big5_symbols.txt");
 }
