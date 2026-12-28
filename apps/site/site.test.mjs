@@ -4,7 +4,7 @@ import { after, before, describe, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import axe from "axe-core";
 import { chromium } from "playwright";
-import { en, platforms, zh } from "./content.mjs";
+import { en, zh } from "./content.mjs";
 import { base, serve, siteFiles } from "./media/serve.mjs";
 
 const repo = "https://github.com/Yuankai619/marginalia";
@@ -15,8 +15,8 @@ const archives = {
   macOS: "marginalia-desktop-macos-aarch64.zip",
   Windows: "marginalia-desktop-windows-x86_64.zip",
 };
-const downloads = platforms.map(
-  ({ name }) => `${repo}/releases/download/desktop-v0.1.2/${archives[name]}`,
+const downloads = Object.values(archives).map(
+  (file) => `${repo}/releases/latest/download/${file}`,
 );
 
 const readme = readFileSync(
@@ -222,6 +222,21 @@ describe("the page", { concurrency: 6, timeout: 70_000 }, () => {
       assert.ok(await page.getByRole("heading", { name: title }).isVisible());
     assert.ok(await page.locator("#download dt a").first().isVisible());
     assert.equal(await page.locator("button:visible").count(), 0);
+  });
+
+  test("both languages describe update notifications without tying downloads to a build", async (t) => {
+    const page = await localPage(t, { javaScriptEnabled: false });
+    for (const { lang, path } of [zh, en]) {
+      await page.goto(base + path);
+      const copy = await page.locator("#download").textContent();
+      assert.doesNotMatch(copy, /\d+\.\d+\.\d+|\d+\s*MB/);
+      assert.match(
+        copy,
+        lang === "zh-TW"
+          ? /提醒你.*決定是否更新/
+          : /let you know.*decide whether to update/i,
+      );
+    }
   });
 
   test("the first load stays small", async (t) => {
