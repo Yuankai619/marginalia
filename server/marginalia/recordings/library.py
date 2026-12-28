@@ -105,6 +105,15 @@ def has_sample(entry: dict, token: str) -> bool:
     return any(row["id"] == token for row in entry["sampleInfo"])
 
 
+def unsourced(entry: dict) -> list[tuple[str, list[float]]]:
+    """Samples from before sources were recorded, for the server only."""
+    return [
+        (row["id"], vector)
+        for row, vector in zip(entry["sampleInfo"], entry["vectors"])
+        if row["source"] is None
+    ]
+
+
 def check_name(entries: dict, name: str, pid: str | None) -> None:
     if any(k != pid and e["name"] == name for k, e in entries.items()):
         raise HTTPException(

@@ -374,6 +374,21 @@ def test_traditional_text_is_unchanged(text):
         ("然后老师问，这里同学多吗？", "然後老師問，這裡同學多嗎？"),
         ("余先生和范医生在后面说话。", "余先生和范醫生在後面說話。"),
         ("之后同学们会请岳老师来。", "之後同學們會請岳老師來。"),
+        # A common word before a title is not a surname.
+        ("对于老师来说，由于医生不在", "對於老師來說，由於醫生不在"),
+        ("示范同学的作业，其余同学继续讨论", "示範同學的作業，其餘同學繼續討論"),
+        ("关于教授的研究，至于同学们的问题", "關於教授的研究，至於同學們的問題"),
+        ("基于老师的建议，属于同学的时间", "基於老師的建議，屬於同學的時間"),
+        ("终于老师来了，剩余同学请坐", "終於老師來了，剩餘同學請坐"),
+        ("业余同学、规范老师和模范同学说话", "業餘同學、規範老師和模範同學說話"),
+        ("訊號對了，对于老师很重要", "訊號對了，對於老師很重要"),
+        # The same characters are still surnames next to those words.
+        ("对范老师说，由余教授讲", "對范老師說，由余教授講"),
+        ("对于于老师来说，关于范同学", "對於于老師來說，關於范同學"),
+        ("于老师说，范同学和余医生来了", "于老師說，范同學和余醫生來了"),
+        ("交作业余老师会看", "交作業余老師會看"),
+        ("他表示范老师会来", "他表示范老師會來"),
+        ("最终于老师同意了", "最終于老師同意了"),
     ],
 )
 def test_only_simplified_parts_are_converted(source, expected):
@@ -708,6 +723,77 @@ def test_removing_a_library_sample_keeps_the_recording_label(suggested, confirme
     assert speaker["name"] == "王老師" and speaker["match"] == "manual"
     assert speaker["voiceprint"] is None and speaker["canEnroll"]
     assert "undoConfirmation" not in speaker and "sampleId" not in speaker
+
+
+def as_legacy(rid, pid):
+    """Rewrite one enrollment the way the versions before sample ids stored it."""
+    path = store.private(rid, "result.json")
+    data = read_json(path)
+    data["speakers"][0].pop("sampleId")
+    write_json(path, data)
+    entries = library.read()
+    entries[pid].pop("sampleInfo")
+    library.write(entries)
+    analyze._enrolled.clear()
+    return path
+
+
+@pytest.fixture
+def legacy(completed):
+    c, path, record, _ = completed
+    edit = f"{path}/speakers/s1"
+    speaker = c.patch(edit, json={"name": "王老師", "enroll": True}).json()["speakers"]
+    pid = speaker[0]["voiceprint"]
+    # Another recording of the same person: similar, but not the same audio.
+    library.enroll("王老師", np.array([0.95, np.sqrt(1 - 0.95**2)]), add_to=pid)
+    file = as_legacy(record["id"], pid)
+    return c, path, f"/api/voiceprints/{pid}/samples", file
+
+
+@pytest.mark.parametrize("removed", [0, 1])
+def test_legacy_label_follows_its_own_sample(legacy, removed):
+    c, path, samples, file = legacy
+    before = file.read_bytes()
+
+    def speaker():
+        return c.get(f"{path}/result").json()["speakers"][0]
+
+    assert speaker()["voiceprint"] and not speaker()["canEnroll"]
+    sample = c.get(samples).json()[removed]
+    assert c.delete(f"{samples}/{sample['id']}").status_code == 204
+    for _ in range(2):  # The second round has no cached answer to rely on.
+        assert speaker()["name"] == "王老師" and speaker()["match"] == "manual"
+        assert bool(speaker()["voiceprint"]) == (removed == 1)
+        assert speaker()["canEnroll"] == (removed == 0)
+        analyze._enrolled.clear()
+    assert file.read_bytes() == before
+
+
+def test_removed_legacy_sample_can_be_enrolled_again(legacy):
+    c, path, samples, _ = legacy
+    sample = c.get(samples).json()[0]
+    assert c.delete(f"{samples}/{sample['id']}").status_code == 204
+    pid = samples.split("/")[3]
+    body = {"name": "王老師", "enroll": True, "addTo": pid}
+    speaker = c.patch(f"{path}/speakers/s1", json=body).json()["speakers"][0]
+    assert speaker["voiceprint"] == pid and not speaker["canEnroll"]
+    assert len(c.get(samples).json()) == 2
+
+
+def test_legacy_label_is_encoded_once_and_kept_when_it_cannot_be(legacy, monkeypatch):
+    c, path, *_ = legacy
+    calls = []
+    real = analyze.evidence
+
+    def broken(*args):
+        raise analyze.Missing("no model")
+
+    monkeypatch.setattr(analyze, "evidence", broken)
+    assert c.get(f"{path}/result").json()["speakers"][0]["voiceprint"]
+    monkeypatch.setattr(analyze, "evidence", lambda *a: calls.append(1) or real(*a))
+    for _ in range(2):
+        assert c.get(f"{path}/result").json()["speakers"][0]["voiceprint"]
+    assert len(calls) == 1
 
 
 def test_manual_sample_source_survives_merge_and_deleting_last_removes_profile(

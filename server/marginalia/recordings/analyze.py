@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -16,6 +17,13 @@ from ..store import read_json
 from . import attribution, diarize, library, speech, store
 from .models import RATE, Missing, encode, unit
 from .publish import publish
+
+log = logging.getLogger(__name__)
+
+# The library sample ids an old enrollment produced, by recording, speaker and
+# voiceprint. Vectors never change under an id, so an answer stays valid.
+_enrolled: dict[tuple[str, str, str], list[str]] = {}
+SAME_AUDIO = 0.999
 
 
 @contextmanager
@@ -183,6 +191,34 @@ def _restore(speaker: dict) -> None:
         )
 
 
+def _still_enrolled(rid: str, data: dict, speaker: dict, entry: dict) -> bool:
+    """Look for the voice of a manual label that has no sample id.
+
+    Older versions did not record which sample they saved. Encoding the same
+    media again gives the same vector, which another recording does not.
+    """
+    old = library.unsourced(entry)
+    if not old:
+        return False
+    key = rid, speaker["id"], entry["id"]
+    if key not in _enrolled:
+        try:
+            with _enrollment_audio(store.load(rid), data) as pcm:
+                vector = evidence(pcm, data["ranges"][speaker["id"]])
+        except Exception:
+            # Never claim that a voice is gone without having checked.
+            log.warning(
+                "could not check the voiceprint of recording %s", rid, exc_info=True
+            )
+            return True
+        _enrolled[key] = [
+            token
+            for token, saved in old
+            if vector is not None and vector @ np.array(saved) >= SAME_AUDIO
+        ]
+    return any(library.has_sample(entry, token) for token in _enrolled[key])
+
+
 def result(rid: str) -> dict:
     store.folder(rid)
     data = read_json(store.private(rid, "result.json"))
@@ -203,9 +239,13 @@ def result(rid: str) -> dict:
                     if not mark.get("edited"):
                         s["voiceprint"] = None
         entry = entries.get(s["voiceprint"])
-        if not entry or (
-            s.get("sampleId") and not library.has_sample(entry, s["sampleId"])
-        ):
+        if entry and s.get("sampleId"):
+            saved = library.has_sample(entry, s["sampleId"])
+        elif entry and s["match"] == "manual" and "confirmation" not in s:
+            saved = _still_enrolled(rid, data, s, entry)
+        else:
+            saved = bool(entry)
+        if not saved:
             s["voiceprint"] = None
             s.pop("sampleId", None)
         s["canEnroll"] = s["id"] in data["ranges"] and not s["voiceprint"]
@@ -227,7 +267,8 @@ def public(data: dict) -> dict:
     return {"speakers": speakers, "segments": data["segments"]}
 
 
-def _enrollment_sample(record: dict, data: dict, sid: str):
+@contextmanager
+def _enrollment_audio(record: dict, data: dict):
     course = store.course(record["course"])
     vid = record["video"]
     video = course.video(vid)
@@ -237,8 +278,13 @@ def _enrollment_sample(record: dict, data: dict, sid: str):
         or course.fingerprint(video) != data["fingerprint"]
     ):
         raise HTTPException(409, "原始錄製檔已變更")
+    with samples(course, vid) as pcm:
+        yield pcm
+
+
+def _enrollment_sample(record: dict, data: dict, sid: str):
     try:
-        with samples(course, vid) as pcm:
+        with _enrollment_audio(record, data) as pcm:
             vector = evidence(pcm, data["ranges"][sid])
             if vector is None:
                 raise HTTPException(422, "聲音不夠一致，無法儲存聲紋")

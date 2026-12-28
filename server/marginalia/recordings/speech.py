@@ -57,6 +57,12 @@ _PRESERVE = re.compile(
     r"(?<=姓).|[余于范干岳云游朴郁涂咸](?=教授|老[师師]|同[学學]|先生|女士|主任|博士|助教|[医醫][生師师])"
     r"|后里(?!面|边|头)|只(?=影响)"
 )
+# Words ending in one of those surnames, as in 对于老师 and 示范同学. The
+# lookbehinds keep the surname in 作业余老师, 表示范老师 and 最终于老师.
+_NOT_SURNAME = re.compile(
+    r"[对由关至基属]于|(?<![最始])终于|(?<![表显提指])示范|规范|(?<!规)模范"
+    r"|[其剩]余|(?<![作毕专企])业余"
+)
 
 
 def traditional(text: str) -> str:
@@ -80,9 +86,10 @@ def traditional(text: str) -> str:
             for end in range(start + 2, min(start + longest, len(text)) + 1):
                 if offsets := phrases.get(text[start:end]):
                     change.update(start + i for i in offsets)
+    common = {m.end() - 1 for m in _NOT_SURNAME.finditer(text)}
     for match in _PRESERVE.finditer(text):
         for i in range(*match.span()):
-            if text[i] not in simplified:
+            if text[i] not in simplified and i not in common:
                 change.discard(i)
     return "".join(
         converted[i] if i in change and (c, converted[i]) != ("台", "臺") else c

@@ -960,7 +960,11 @@ Never expose vectors, samples of speech or similarity matrices through the libra
   or undo, persist `pending:true` in that object. When interrupted and the profile still
   exists, recover the old label if the sample is missing. Once confirmed, remove the
   pending flag so an explicit removal in the library keeps the confirmed name intact.
-  No backup copy of the sample is needed. Restrict access to the owner. Replace
+  Manual labels from older versions have no `sampleId`. When reading a result, encode
+  their media again and look for the same vector among the samples without a source.
+  Report `voiceprint` as null if it is gone, and keep the stored state if the media
+  cannot be checked. Cache only the matching sample ids, in memory, and leave old files
+  as they are. No backup copy of the sample is needed. Restrict access to the owner. Replace
   atomically on edits and deletion. On startup and before rewriting the library, remove
   abandoned atomic writes matching `.tmp-<32 lowercase hex digits>` directly in this root
   under the library lock. Never log vectors or send them to a model service,
@@ -1054,7 +1058,8 @@ Whisper keeps its existing model setting and cache.
   怎么. Keep lines without these markers intact.
   For a simplified segment with no traditional-only characters, apply s2tw to the
   whole segment so phrases such as 然后, 后面 and 里面 also convert. Protect common
-  surnames before titles (余教授, 范老師) and after 姓. In mixed-script segments change
+  surnames before titles (余教授, 范老師) and after 姓, unless the character ends a
+  common word (对于老师 → 對於老師, 示范同学 → 示範同學). In mixed-script segments change
   only marked characters and dictionary phrases containing one (会后 → 會後).
   Use the same conversion for word labels. Segments made only of shared spellings
   can remain ambiguous. Rare names or historical variants can still be misread. Word times are
