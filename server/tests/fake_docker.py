@@ -21,6 +21,8 @@ def finish(code=0):
     (root / "state.json").write_text(json.dumps(state))
     if state["kill"] == ["after", args[0]]:
         kill()
+    if state["fail_late"] and line.startswith(state["fail_late"]):
+        code = 1  # after printing a complete answer
     sys.exit(code)
 
 
@@ -103,6 +105,8 @@ match args:
     case ["image", "ls", *_]:
         for tag, number in state["images"].items():
             print(tag, number)
+    case ["image", "inspect", "--format", template, key] if "marginalia.smoke" in template:
+        print(state["smoke"], list(state["images"].values()).count(image(key)))
     case ["image", "inspect", *_, key]:
         print(image(key))
     case ["load", *_]:
@@ -111,9 +115,11 @@ match args:
         state["known"].append(number)
     case ["build", *_]:
         Path(flag("--iidfile")).write_text(state["built"])
+        if args[-1] == "-":
+            state["smoke"] = re.search(r"marginalia\.smoke=(\S+)", sys.stdin.read())[1]
     case ["tag", source, tag]:
         state["images"][tag] = source
-    case ["run" | "logs" | "exec", *_]:
+    case ["run" | "logs" | "exec", *_] | ["image", "rm", *_]:
         pass
     case _:
         sys.exit(f"fake docker: {args}")

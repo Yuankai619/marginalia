@@ -66,10 +66,11 @@ healthy() {
 }
 
 check_state() { # sets $current; forgets a container only when Docker's full list does not have it
-  local name id all network
+  local name id all network found
   network="$(get .state NETWORK)"
   if [[ -n "$network" ]]; then # it may be all there is, after an interrupted setup
-    [[ "$(docker network inspect --format '{{.Id}} {{index .Labels "io.marginalia.directory"}}' "$network")" == "$network $PWD" ]] ||
+    found="$(docker network inspect --format '{{.Id}} {{index .Labels "io.marginalia.directory"}}' "$network")" || found=''
+    [[ "$found" == "$network $PWD" ]] ||
       die "Docker does not confirm that network $network from .state was made for $PWD. This looks like a copy of another installation; see the README. Nothing was changed."
   fi
   all="$(docker ps --all --quiet --no-trunc)" || die "Docker does not answer. Nothing was changed."
@@ -213,20 +214,29 @@ create() { # sets $new to the ID of a container that has not been started
   new="$(docker create "${args[@]}" "$image")"
 }
 
-leftovers() { # "keep" marks what the containers named in .state use
-  local ids id info role size path images='' used=' '
+leftovers() { # "keep" marks what the containers named in .state use, "old" the rest, "unknown" all if one is not found
+  local ids id info role name size path images='' used=' ' old=old
   ids="$(docker ps --all --quiet --no-trunc --filter "label=io.marginalia.directory=$PWD")" || die "Docker cannot list the containers."
+  for name in CURRENT PREVIOUS NEXT; do
+    id="$(get .state "$name")"
+    if [[ -z "$id" ]]; then
+      [[ "$name" != CURRENT ]] || old=unknown
+    elif ! grep -qxF "$id" <<<"$ids" || ! (ours "$id"); then
+      old=unknown
+    fi
+  done
+  [[ "$old" == old ]] || echo "What is in use is unknown: .state names no current container, or Docker does not show one it names. Clear nothing. Check that you use the same Docker daemon as before; see the README."
   echo "Containers of this directory, with their image and GPU library:"
   for id in $ids; do
     info="$(docker container inspect --format \
       '{{.State.Status}} {{.Image}} {{range .Mounts}}{{if eq .Destination "/opt/nvidia/lib"}}{{.Source}}{{end}}{{end}}' "$id")" ||
       die "Docker cannot show container $id."
-    role="$(sed -n "s/=$id\$//p" .state | tr '[:upper:]' '[:lower:]')"
+    role="$(sed -n "s/=$id\$//p" .state 2>/dev/null | tr '[:upper:]' '[:lower:]' | paste --serial --delimiters=,)" || role=''
     [[ -z "$role" ]] || used+="$info "
-    echo "${role:-old} $id $info"
+    echo "${role:-$old} $id $info"
     images+="$(cut -d ' ' -f 2 <<<"$info")"$'\n'
   done
-  mark() { if [[ "$used" == *" $1 "* ]]; then echo keep; else echo old; fi; }
+  mark() { if [[ "$old" == old && "$used" == *" $1 "* ]]; then echo keep; else echo "$old"; fi; }
   echo "Images of these containers:"
   while read -r id; do
     info="$(docker image inspect --format '{{.Size}} bytes, commit {{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")" ||
@@ -338,7 +348,9 @@ case "$command" in
     echo "Login password file: $PWD/auth/password"
     ;;
   update)
-    find_image "${2:-$(docker container inspect --format '{{.Image}}' "$current")}"
+    wanted="${2:-}"
+    [[ -n "$wanted" ]] || wanted="$(docker container inspect --format '{{.Image}}' "$current")" || die "Docker cannot show the image of container $current."
+    find_image "$wanted"
     prepare
     backup
     create

@@ -35,7 +35,7 @@ class Install:
             (self.docker / "bin").mkdir(parents=True)
             (self.docker / "bin" / "docker").symlink_to(FAKE)
             state = {"containers": [], "networks": [], "images": {}, "known": [A, B, C, BROKEN], "bad": [BROKEN], "count": 0}
-            self.save({**state, "fail": None, "fail_after": 0, "kill": None, "unhealthy": False, "restart_code": 0})
+            self.save({**state, "fail": None, "fail_after": 0, "fail_late": None, "kill": None, "unhealthy": False, "restart_code": 0})
         if ready:
             self.ok("setup", A)
             self.clear_log()
@@ -440,6 +440,65 @@ def test_status_marks_what_current_and_previous_use(install):
     for query in ("ps", "container inspect", "image inspect"):
         install.patch(fail=query)
         assert install.run("status").returncode != 0
+
+
+def test_status_calls_nothing_old_unless_the_recorded_containers_are_there(install, tmp_path):
+    install.set(".env", MARGINALIA_GPU=1, MARGINALIA_DRIVER_DIR="/driver")
+    for number, image in enumerate((B, C)):
+        (install.dir / "gpu-requirements.txt").write_text(f"cublas=={number}\n")
+        install.ok("update", image)
+    install.ok("rollback")
+    before, recorded = install.state(), install.read(".state")
+    assert "Clear nothing" not in install.ok("status")
+
+    def unsure(**changes):
+        install.save({**before, **changes})
+        files = install.files()
+        output = install.ok("status")
+        assert install.files() == files
+        assert "Clear nothing" in output
+        assert not re.search(r"^(old|keep) ", output, re.MULTILINE)
+        assert len(re.findall(r"^unknown .* gpu/", output, re.MULTILINE)) == 2
+
+    unsure(containers=[], networks=[], images={})  # another, empty Docker
+    for name in ("CURRENT", "PREVIOUS"):
+        unsure(containers=[c for c in before["containers"] if c["id"] != recorded[name]])
+        moved = [{**c, "mounts": {**c["mounts"], "/data/courses": "/elsewhere"}} if c["id"] == recorded[name] else c for c in before["containers"]]
+        unsure(containers=moved)
+    install.write(".state", {**recorded, "CURRENT": ""})
+    unsure()
+    (install.dir / ".state").unlink()
+    unsure()
+
+
+def test_an_interrupted_rollback_shows_both_roles_in_one_line(install):
+    install.ok("update", B)
+    install.patch(kill=["after", "stop"])
+    assert install.run("rollback").returncode != 0
+    previous = install.read(".state")["PREVIOUS"]
+    lines = install.ok("status").splitlines()
+    assert [line.split()[:2] for line in lines if previous in line] == [["previous,next", previous]]
+    assert "previous" not in lines
+
+
+@pytest.mark.parametrize("query", ["network inspect", "container inspect --format {{.Image}}"])
+def test_an_answer_from_a_query_that_failed_does_not_count(install, query):
+    install.patch(fail_late=query)
+    install.refused("update")
+
+
+def smoke(install, tmp_path):
+    env = {**os.environ, "PATH": f"{install.docker / 'bin'}:{os.environ['PATH']}", "FAKE_DOCKER": str(install.docker)}
+    command = ["bash", DEPLOY / "smoke.sh", A]
+    subprocess.run(command, env={**env, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, check=False)
+    return [line for line in install.log() if line.startswith("image rm")]
+
+
+def test_smoke_removes_its_images_only_after_an_answer_that_succeeded(install, tmp_path):
+    install.patch(built=B, fail_late="image inspect")
+    assert not smoke(install, tmp_path)
+    install.patch(fail_late=None)
+    assert smoke(install, tmp_path)
 
 
 def test_smoke_keeps_an_image_it_may_not_have_made(install, tmp_path):

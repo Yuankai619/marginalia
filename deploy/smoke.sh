@@ -13,13 +13,13 @@ made=()
 run="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" # labels the images of this run, so that a build cannot return an older one
 state() { sed -n "s/^$1=//p" .state; }
 cleanup() {
-  local code=$? id
+  local code=$? id found
   [[ $code -eq 0 ]] || docker logs --tail 40 "$(state CURRENT)" >&2 || true
   for id in $(docker ps --all --quiet --filter "label=io.marginalia.directory=$dir"); do docker rm --force "$id" >/dev/null; done
   for id in $(docker network ls --quiet --filter "label=io.marginalia.directory=$dir"); do docker network rm "$id" >/dev/null; done
   for id in "${made[@]}"; do # keep whatever is not certainly from this run, or has been given a name
-    [[ "$(docker image inspect --format '{{index .Config.Labels "marginalia.smoke"}} {{len .RepoTags}}' "$id")" != "$run 0" ]] ||
-      docker image rm "$id" >/dev/null
+    found="$(docker image inspect --format '{{index .Config.Labels "marginalia.smoke"}} {{len .RepoTags}}' "$id")" || found=''
+    [[ "$found" != "$run 0" ]] || docker image rm "$id" >/dev/null
   done
   rm -rf "$work"
   exit "$code"
