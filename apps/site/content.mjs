@@ -3,11 +3,11 @@ export const platforms = [
     name: "Linux",
     file: "marginalia-desktop-linux-x86_64.tar.gz",
     "zh-TW": [
-      "Ubuntu 22.04 以上，x86_64",
+      "Ubuntu 22.04 以上，x86_64，247 MB",
       "解壓縮後執行 <code>./install.sh</code>，或直接開啟資料夾裡的 <code>marginalia</code>。",
     ],
     en: [
-      "Ubuntu 22.04 or later, x86_64",
+      "Ubuntu 22.04 or later, x86_64, 247 MB",
       "Extract the archive and run <code>./install.sh</code> or open <code>marginalia</code> directly.",
     ],
   },
@@ -15,11 +15,11 @@ export const platforms = [
     name: "macOS",
     file: "marginalia-desktop-macos-aarch64.zip",
     "zh-TW": [
-      "macOS 14 以上，Apple 晶片",
+      "macOS 14 以上，Apple 晶片，156 MB",
       "預覽版尚未取得 Apple 簽章，第一次開啟會被擋下，請到「系統設定」的「隱私權與安全性」按「強制打開」。",
     ],
     en: [
-      "macOS 14 or later, Apple silicon",
+      "macOS 14 or later, Apple silicon, 156 MB",
       "When macOS blocks this unsigned app on first launch, go to System Settings → Privacy & Security and click Open Anyway.",
     ],
   },
@@ -27,11 +27,11 @@ export const platforms = [
     name: "Windows",
     file: "marginalia-desktop-windows-x86_64.zip",
     "zh-TW": [
-      "Windows 10 以上，64 位元",
+      "Windows 10 以上，64 位元，186 MB",
       "解壓縮後執行 <code>marginalia.exe</code>，若出現 SmartScreen，請選「其他資訊」再選「仍要執行」。",
     ],
     en: [
-      "Windows 10 or later, 64-bit",
+      "Windows 10 or later, 64-bit, 186 MB",
       "Unzip and run <code>marginalia.exe</code>, then choose More info → Run anyway if SmartScreen appears.",
     ],
   },
@@ -194,7 +194,8 @@ export const zh = {
     try: "試著幫說話者改名",
     library: "看聲紋庫",
   },
-  preview: "這是 0.1.0 預覽版。macOS 和 Windows 版尚未在實機上完整測試。",
+  preview:
+    "這是 0.1.1 預覽版。macOS 和 Windows 版在 GitHub 的機器上成功處理過一段合成對話，畫面和錄製還沒有人在實機上操作過。",
   updates: "這一版不會自動檢查更新，請回到這裡下載新版。",
   privacy:
     "課程和錄影留在你的電腦。產生筆記和使用助教需要自己的 Claude 或 Codex 帳號，相關內容會傳送給你選用的服務。",
@@ -402,7 +403,7 @@ export const en = {
     library: "See the voiceprint library",
   },
   preview:
-    "Version 0.1.0 is a preview. We haven’t fully tested the macOS and Windows builds on physical devices.",
+    "Version 0.1.1 is a preview. The macOS and Windows builds have processed a synthetic conversation on GitHub’s machines, but nobody has tried the interface or recording on physical devices yet.",
   updates:
     "This version doesn’t check for updates. Come back here to download new versions.",
   privacy:
