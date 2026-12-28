@@ -6,7 +6,7 @@ use std::ops::Range;
 use crate::{
     blocks::{Blocks, Kind},
     edit::{Edit, line_start},
-    note::parse,
+    note::{parse, span},
 };
 use markdown::mdast::Node;
 
@@ -211,50 +211,71 @@ fn comment(doc: &str, range: Range<usize>, selection: Range<usize>) -> Edit {
     merge(doc, changes, select).unwrap_or_else(|| nothing(selection))
 }
 
-/// What pasting `text` over a selection does if it is an address: the selected words become a link to it, unless they
-/// cannot be one.
+/// What pasting `text` over a selection does if it is an address: the selected words become a link to it. Only where that
+/// is sure to be a whole link; `None` has the address take their place, as any other text does.
 pub fn link(doc: &str, selection: Range<usize>, text: &str) -> Option<Edit> {
-    const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
     let address = text.trim();
     let known = ["http://", "https://", "mailto:", "xmpp:", "www."].iter().any(|start| address.starts_with(start));
+    let selected = &doc[selection.clone()];
     // Spaces around the words stay outside: one may belong to a list's or heading's mark.
-    let words = doc[selection.clone()].trim_start_matches(SPACE);
-    let start = selection.end - words.len();
-    let words = words.trim_end_matches(SPACE);
+    let words = selected.trim();
+    let start = selection.end - selected.trim_start().len();
     let range = start..start + words.len();
-    if words.is_empty() || !known || address.contains(char::is_whitespace) || !linkable(doc, &range) {
+    if !known
+        || address.contains(char::is_whitespace)
+        || words.is_empty()
+        || selected.contains('\n')
+        || has_markup(doc, &range)
+        || doc[..start].ends_with(['!', '[', '\\', '`'])
+        || touches_link(&parse(doc)?, &range)
+    {
         return None;
     }
     let scheme = if address.starts_with("www.") { "https://" } else { "" };
-    Some(Edit { text: format!("[{words}]({scheme}{address})"), select: range.start + 1..range.end + 1, range })
+    let address = format!("{scheme}{address}");
+    let text = format!("[{words}]({address})");
+    let out = [&doc[..range.start], &text, &doc[range.end..]].concat();
+    // Not in code, a formula or HTML, where it would stay as it is written.
+    is_link(&parse(&out)?, &(start..start + text.len()), &address).then(|| Edit {
+        text,
+        select: range.start + 1..range.end + 1,
+        range,
+    })
 }
 
-/// Whether `range` can be the words of a link: not in code or an image, with no link in it or around it, and if it has
-/// several lines, all in one paragraph.
-fn linkable(doc: &str, range: &Range<usize>) -> bool {
-    let words = &doc[range.clone()];
-    let Some(tree) = parse(doc, &markdown::ParseOptions::default()) else {
-        return words.lines().all(|line| !line.trim().is_empty());
-    };
-    let mut together = !words.contains('\n');
-    let mut nodes = vec![&tree];
-    while let Some(node) = nodes.pop() {
-        let at = node.position().map_or(0..0, |at| at.start.offset..at.end.offset);
-        let around = at.start <= range.start && range.end <= at.end;
-        match node {
-            Node::Code(_) if around => return false,
-            Node::InlineCode(_) | Node::Image(_) | Node::ImageReference(_) if around && at != *range => return false,
-            Node::Link(_) | Node::LinkReference(_) | Node::Definition(_)
-                if at.start < range.end && range.start < at.end =>
-            {
-                return false;
-            }
-            Node::Paragraph(_) | Node::Heading(_) => together |= around,
-            _ => {}
+/// Whether `range` has a character Markdown may read as markup. `_` is none within a word.
+fn has_markup(doc: &str, range: &Range<usize>) -> bool {
+    let word = |char: Option<char>| char.is_some_and(char::is_alphanumeric);
+    doc[range.clone()].char_indices().any(|(at, char)| match char {
+        '[' | ']' | '<' | '>' | '\\' | '*' | '~' | '$' | '|' | '`' => true,
+        '_' => {
+            let at = range.start + at;
+            !word(doc[..at].chars().next_back()) || !word(doc[at + 1..].chars().next())
         }
-        nodes.extend(node.children().into_iter().flatten());
-    }
-    together
+        _ => false,
+    })
+}
+
+/// Whether some of `range` is in a link, an image or an address.
+fn touches_link(node: &Node, range: &Range<usize>) -> bool {
+    let at = span(node);
+    let link = matches!(
+        node,
+        Node::Link(_)
+            | Node::LinkReference(_)
+            | Node::Image(_)
+            | Node::ImageReference(_)
+            | Node::Definition(_)
+            | Node::FootnoteReference(_)
+    );
+    (link && at.start < range.end && range.start < at.end)
+        || node.children().is_some_and(|children| children.iter().any(|child| touches_link(child, range)))
+}
+
+/// Whether there is a link to `address` at `range`.
+fn is_link(node: &Node, range: &Range<usize>, address: &str) -> bool {
+    matches!(node, Node::Link(link) if link.url == address && span(node) == *range)
+        || node.children().is_some_and(|children| children.iter().any(|child| is_link(child, range, address)))
 }
 
 // ---- lists and quotes ---------------------------------------------------------------------------------------------

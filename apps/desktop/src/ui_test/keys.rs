@@ -140,8 +140,8 @@ fn undo_takes_back_any_key_in_any_note(cx: &mut TestAppContext) {
         if anchor != head {
             marked.insert(anchor.min(head), if head < anchor { '█' } else { '░' });
         }
-        for _ in 0..4 {
-            let key = keys[notes.below(keys.len())];
+        for turn in 0..4 {
+            let key = if turn == 0 { "secondary-v" } else { keys[notes.below(keys.len())] };
             put(&mut driver, &editor, &marked);
             let text = driver.act(|_, cx| editor.read(cx).text(cx));
             driver.act(|window, cx| window.press(key, cx));
@@ -212,11 +212,15 @@ fn an_address_pasted_over_words_becomes_a_link(cx: &mut TestAppContext) {
         ("看░這裡█。", "那裡", "看那裡█。"),
         ("`░code█`", "https://example.com", "`https://example.com█`"),
         ("░USB_C█", "https://example.com", "[░USB_C█](https://example.com)"),
-        ("░一\n二█", "https://example.com", "[░一\n二█](https://example.com)"),
+        ("░一\n二█", "https://example.com", "https://example.com█"),
+        ("前文░和 ![圖█](a.png)", "https://example.com", "前文https://example.com█](a.png)"),
+        (
+            "[░站█](https://a.b)\n\n1. ```\n- 二",
+            "https://example.com",
+            "[https://example.com█](https://a.b)\n\n1. ```\n- 二",
+        ),
         ("    ░code█", "https://example.com", "    https://example.com█"),
         ("# ░ 甲乙█", "https://example.com", "#  [░甲乙█](https://example.com)"),
-        ("> ░上行\n下行█", "https://example.com", "> [░上行\n下行█](https://example.com)"),
-        ("░標題█\n\n1. ```\n- 下一項", "https://example.com", "[░標題█](https://example.com)\n\n1. ```\n- 下一項"),
         ("░一\n\n二█", "https://example.com", "https://example.com█"),
     ] {
         put(&mut driver, &editor, before);

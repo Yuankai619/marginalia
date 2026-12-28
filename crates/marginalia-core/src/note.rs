@@ -40,8 +40,9 @@ pub fn blocks(source: &str, mark: &str) -> Vec<Block> {
 
 /// The tree of `source`. `markdown` panics on some half-written notes (wooorm/markdown-rs#275), such as a code fence in a numbered list with a
 /// bullet right below; those have no tree.
-pub(crate) fn parse(source: &str, options: &ParseOptions) -> Option<Node> {
-    catch_unwind(AssertUnwindSafe(|| markdown::to_mdast(source, options))).ok()?.ok()
+pub(crate) fn parse(source: &str) -> Option<Node> {
+    let options = options();
+    catch_unwind(AssertUnwindSafe(|| markdown::to_mdast(source, &options))).ok()?.ok()
 }
 
 fn options() -> ParseOptions {
@@ -179,7 +180,7 @@ const REMOVED: [&str; 6] = ["iframe", "script", "style", "svg", "math", "object"
 type Edits = Vec<(Range<usize>, String)>;
 
 fn prepare(source: &str, mark: &str) -> String {
-    let Some(tree) = parse(source, &options()) else {
+    let Some(tree) = parse(source) else {
         return source.to_owned();
     };
     let mut edits = Edits::new();
@@ -199,7 +200,7 @@ fn prepare(source: &str, mark: &str) -> String {
     out
 }
 
-fn span(node: &Node) -> Range<usize> {
+pub(crate) fn span(node: &Node) -> Range<usize> {
     node.position().map_or(0..0, |position| position.start.offset..position.end.offset)
 }
 

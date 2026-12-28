@@ -157,6 +157,7 @@ fn written(text: &str) -> Vec<char> {
 #[test]
 fn no_key_loses_text_or_panics() {
     let mut notes = Notes(39);
+    let mut links = 0;
     for _ in 0..20_000 {
         let doc = notes.next();
         let head = notes.place(&doc);
@@ -183,19 +184,40 @@ fn no_key_loses_text_or_panics() {
                     after.sort_unstable();
                     assert_eq!(before, after, "{}", what());
                 }
-                // Only code, links and lines apart are replaced.
-                key if key.starts_with("Paste") && !edit.text.starts_with('[') => assert!(
-                    before.is_empty()
-                        || replaced.trim_matches([' ', '\n']).contains('\n')
-                        || ["`", "~", "](", "    ", "\t"].iter().any(|mark| doc.contains(mark)),
-                    "{}",
-                    what()
-                ),
-                key if key.starts_with("Paste") => assert!(edit.text.contains(replaced), "{}", what()),
+                key if key.starts_with("Paste") => {
+                    assert!(out.starts_with(&doc[..selection.start]), "{}", what());
+                    assert!(out.ends_with(&doc[selection.end..]), "{}", what());
+                    if edit.text != key["Paste ".len()..] {
+                        assert_eq!(edit.text, format!("[{replaced}](https://example.org/a)"), "{}", what());
+                        // One more link, and the others as they were.
+                        let mut addresses = addresses(&doc);
+                        addresses.push("https://example.org/a".into());
+                        addresses.sort_unstable();
+                        assert_eq!(self::addresses(&out), addresses, "{}", what());
+                        links += 1;
+                    }
+                }
                 key if key.starts_with("Shift-Alt") => assert!(before.is_empty(), "{}", what()),
                 "Mod-b" | "Mod-Shift-h" => assert!(edit.text.contains(replaced), "{}", what()),
                 _ => assert_eq!(before, after, "{}", what()),
             }
         }
     }
+    assert!(links > 500, "{links} links");
+}
+
+/// Where the links and images of `doc` go, in order of the address.
+fn addresses(doc: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut nodes = vec![markdown::to_mdast(doc, &markdown::ParseOptions::gfm()).unwrap()];
+    while let Some(node) = nodes.pop() {
+        match &node {
+            markdown::mdast::Node::Link(link) => found.push(link.url.clone()),
+            markdown::mdast::Node::Image(image) => found.push(image.url.clone()),
+            _ => {}
+        }
+        nodes.extend(node.children().into_iter().flatten().cloned());
+    }
+    found.sort_unstable();
+    found
 }
