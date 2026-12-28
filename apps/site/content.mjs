@@ -1,3 +1,42 @@
+export const platforms = [
+  {
+    name: "Linux",
+    file: "marginalia-desktop-linux-x86_64.tar.gz",
+    "zh-TW": [
+      "Ubuntu 22.04 以上，x86_64",
+      "解壓縮後執行 <code>./install.sh</code>，或直接開啟資料夾裡的 <code>marginalia</code>。",
+    ],
+    en: [
+      "Ubuntu 22.04 or later, x86_64",
+      "Extract the archive and run <code>./install.sh</code> or open <code>marginalia</code> directly.",
+    ],
+  },
+  {
+    name: "macOS",
+    file: "marginalia-desktop-macos-aarch64.zip",
+    "zh-TW": [
+      "macOS 14 以上，Apple 晶片",
+      "預覽版尚未取得 Apple 簽章，第一次開啟會被擋下，請到「系統設定」的「隱私權與安全性」按「強制打開」。",
+    ],
+    en: [
+      "macOS 14 or later, Apple silicon",
+      "When macOS blocks this unsigned app on first launch, go to System Settings → Privacy & Security and click Open Anyway.",
+    ],
+  },
+  {
+    name: "Windows",
+    file: "marginalia-desktop-windows-x86_64.zip",
+    "zh-TW": [
+      "Windows 10 以上，64 位元",
+      "解壓縮後執行 <code>marginalia.exe</code>，若出現 SmartScreen，請選「其他資訊」再選「仍要執行」。",
+    ],
+    en: [
+      "Windows 10 or later, 64-bit",
+      "Unzip and run <code>marginalia.exe</code>, then choose More info → Run anyway if SmartScreen appears.",
+    ],
+  },
+];
+
 export const zh = {
   lang: "zh-TW",
   locale: "zh_TW",
@@ -9,6 +48,13 @@ export const zh = {
   skip: "跳到主要內容",
   theme: "深色模式",
   start: "開始使用",
+  download: "下載桌面版",
+  preview: "這是 0.1.0 預覽版。macOS 和 Windows 版尚未在實機上完整測試。",
+  updates: "這一版不會自動檢查更新，請回到這裡下載新版。",
+  privacy:
+    "課程和錄影留在你的電腦。產生筆記和使用助教需要自己的 Claude 或 Codex 帳號，相關內容會傳送給你選用的服務。",
+  dependencies:
+    "首次開啟時，Marginalia 會檢查需要另裝的 FFmpeg、Poppler 和匯入 .pptx 所需的 LibreOffice，並提供安裝指令。",
   headline: "<span>把上課錄影</span><span>變成<mark>逐頁筆記</mark></span>",
   intro:
     "Marginalia 會比對投影片和錄影，把老師的解說整理在每一頁旁邊。讀到想重聽的地方，點一下筆記裡的時間，就能回到那一秒。",
@@ -73,6 +119,15 @@ export const en = {
   skip: "Skip to content",
   theme: "Dark mode",
   start: "Get started",
+  download: "Download the desktop app",
+  preview:
+    "Version 0.1.0 is a preview. We haven’t fully tested the macOS and Windows builds on physical devices.",
+  updates:
+    "This version doesn’t check for updates. Come back here to download new versions.",
+  privacy:
+    "Courses and recordings stay on your computer. Generating notes and using the tutor require your own Claude or Codex account. Relevant content goes to the service you choose.",
+  dependencies:
+    "On first launch, Marginalia checks for FFmpeg, Poppler and LibreOffice (for .pptx imports) and shows how to install them.",
   headline: "Lecture notes, <mark>slide by slide</mark>",
   intro:
     "Marginalia matches your slides to a lecture recording and puts the explanation beside each slide. Click a time in your notes to hear it again.",
