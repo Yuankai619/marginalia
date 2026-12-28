@@ -3,11 +3,11 @@ export const platforms = [
     name: "Linux",
     file: "marginalia-desktop-linux-x86_64.tar.gz",
     "zh-TW": [
-      "Ubuntu 22.04 以上，x86_64，247 MB",
+      "Ubuntu 22.04 以上，x86_64，248 MB",
       "解壓縮後執行 <code>./install.sh</code>，或直接開啟資料夾裡的 <code>marginalia</code>。",
     ],
     en: [
-      "Ubuntu 22.04 or later, x86_64, 247 MB",
+      "Ubuntu 22.04 or later, x86_64, 248 MB",
       "Extract the archive and run <code>./install.sh</code> or open <code>marginalia</code> directly.",
     ],
   },
@@ -195,7 +195,7 @@ export const zh = {
     library: "看聲紋庫",
   },
   preview:
-    "這是 0.1.1 預覽版。macOS 和 Windows 版在 GitHub 的機器上成功處理過一段合成對話，畫面和錄製還沒有人在實機上操作過。",
+    "這是 0.1.2 預覽版。macOS 和 Windows 版在 GitHub 的機器上成功處理過一段合成對話，畫面和錄製還沒有人在實機上操作過。",
   updates: "這一版不會自動檢查更新，請回到這裡下載新版。",
   privacy:
     "課程和錄影留在你的電腦。產生筆記和使用助教需要自己的 Claude 或 Codex 帳號，相關內容會傳送給你選用的服務。",
@@ -403,7 +403,7 @@ export const en = {
     library: "See the voiceprint library",
   },
   preview:
-    "Version 0.1.1 is a preview. The macOS and Windows builds have processed a synthetic conversation on GitHub’s machines, but nobody has tried the interface or recording on physical devices yet.",
+    "Version 0.1.2 is a preview. The macOS and Windows builds have processed a synthetic conversation on GitHub’s machines, but nobody has tried the interface or recording on physical devices yet.",
   updates:
     "This version doesn’t check for updates. Come back here to download new versions.",
   privacy:
