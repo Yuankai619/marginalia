@@ -122,6 +122,14 @@ def sign_macos(app: Path) -> None:
     run("codesign", "--verify", "--strict", "--deep", app)
 
 
+def add_windows_runtime(folder: Path) -> None:
+    """The Microsoft C++ runtime, which a new Windows does not have; the system's own is what was tested here."""
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    for name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"):
+        for place in (folder, folder / "backend/python"):
+            shutil.copyfile(system / name, place / name)
+
+
 def sign_windows(folder: Path) -> None:
     certificate = os.environ.get("WINDOWS_CERTIFICATE_FILE")
     if not certificate:
@@ -161,6 +169,7 @@ def main() -> None:
             shutil.copy2(ROOT / "apps/desktop/assets/marginalia.icns", resources)
             sign_macos(app)
         elif WINDOWS:
+            add_windows_runtime(app)
             sign_windows(app)
         else:
             shutil.copy2(ROOT / "apps/desktop/assets/marginalia.png", app)
