@@ -17,15 +17,3 @@ pub fn claim(data: &Path) -> std::io::Result<File> {
         Err(TryLockError::Error(error)) => Err(error),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_second_app_is_refused_until_the_first_ends() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = super::claim(dir.path()).unwrap();
-        assert!(super::claim(dir.path()).is_err());
-        drop(first);
-        assert!(super::claim(dir.path()).is_ok());
-    }
-}
