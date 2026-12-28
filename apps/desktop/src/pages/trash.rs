@@ -96,7 +96,9 @@ pub fn button(entries: &[TrashEntry], changed: Changed) -> Option<impl IntoEleme
         ui::ghost("trash", format!("最近刪除（{}）", entries.len())).small().icon(IconName::Trash).on_click(
             move |_, window, cx| {
                 let list = cx.new(|_| List { entries: entries.clone(), changed: changed.clone(), restoring: None });
-                window.open_dialog(cx, move |dialog, _, _| dialog.title("最近刪除").w(px(480.)).child(list.clone()));
+                window.open_dialog(cx, move |dialog, _, _| {
+                    ui::asking(dialog).title("最近刪除").w(px(480.)).child(list.clone())
+                });
             },
         )
     })

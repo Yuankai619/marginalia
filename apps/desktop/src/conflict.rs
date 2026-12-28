@@ -72,7 +72,7 @@ pub fn ask(
             })
         };
         let deleted = theirs.is_none();
-        dialog.title(s.conflict_title).w(px(if deleted { 520. } else { 820. })).child(
+        ui::asking(dialog).title(s.conflict_title).w(px(if deleted { 520. } else { 820. })).child(
             div()
                 .flex()
                 .flex_col()

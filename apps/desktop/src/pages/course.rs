@@ -157,7 +157,8 @@ impl CoursePage {
         let (page, videos) = (cx.entity(), !course.videos.is_empty());
         let review = session::settings(cx).review_after;
         let form = cx.new(|_| Generate { page, decks, videos, selected, review, sending: None });
-        window.open_dialog(cx, move |dialog, _, _| dialog.title("產生筆記").w(px(520.)).child(form.clone()));
+        window
+            .open_dialog(cx, move |dialog, _, _| ui::asking(dialog).title("產生筆記").w(px(520.)).child(form.clone()));
     }
 
     fn deck_card(&self, deck: &Deck, cx: &mut Context<Self>) -> impl IntoElement + use<> {

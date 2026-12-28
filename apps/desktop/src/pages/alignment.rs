@@ -95,7 +95,7 @@ impl AlignmentView {
             if first.replace(false) {
                 slide.focus_handle(cx).focus(window, cx);
             }
-            dialog.title("這段時間畫面上是哪一頁？").w(px(420.)).child(form.clone())
+            ui::asking(dialog).title("這段時間畫面上是哪一頁？").w(px(420.)).child(form.clone())
         });
     }
 

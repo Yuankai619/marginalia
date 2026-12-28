@@ -105,7 +105,7 @@ pub fn open_with<T: Send + 'static>(
         if first.replace(false) {
             input.focus_handle(cx).focus(window, cx);
         }
-        dialog.title(title.clone()).w(px(420.)).child(prompt.clone())
+        ui::asking(dialog).title(title.clone()).w(px(420.)).child(prompt.clone())
     });
 }
 

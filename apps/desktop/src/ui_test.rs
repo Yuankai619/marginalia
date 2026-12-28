@@ -148,11 +148,20 @@ fn a_wrong_slide_of_a_recording_is_corrected(cx: &mut TestAppContext) {
     driver.until("the segment", |window, _| window.try_find("segment-v1-0"));
     driver.act(|window, cx| window.click("segment-v1-0", cx));
     driver.until("the dialog", |window, _| window.try_find("submit"));
-    driver.act(|window, cx| {
-        window.press("secondary-a", cx);
-        window.input("2", cx);
-        window.press("enter", cx);
-    });
+    let mut enter = |page: &str| {
+        driver.act(|window, cx| {
+            window.press("secondary-a", cx);
+            window.input(page, cx);
+            window.press("enter", cx);
+        });
+        driver.cx.run_until_parked();
+        driver.act(|window, cx| {
+            window.render_frame(cx);
+            window.has_active_dialog(cx)
+        })
+    };
+    assert!(enter("9"), "a page that does not exist is said in the dialog");
+    enter("2");
     let file = dir.path().join("courses/demo/generated/alignment.json");
     driver.until("the correction", |_, _| {
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).ok()?).ok()?;

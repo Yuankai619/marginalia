@@ -197,8 +197,9 @@ pub fn open(course: String, title: String, window: &mut Window, cx: &mut App) {
         form.look(window, cx);
         form
     });
-    window
-        .open_dialog(cx, move |dialog, _, _| dialog.title(format!("匯出「{title}」")).w(px(520.)).child(form.clone()));
+    window.open_dialog(cx, move |dialog, _, _| {
+        ui::asking(dialog).title(format!("匯出「{title}」")).w(px(520.)).child(form.clone())
+    });
 }
 
 fn redraw_on_change(input: &Entity<InputState>, cx: &mut Context<Form>) -> Subscription {

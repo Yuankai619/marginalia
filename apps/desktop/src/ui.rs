@@ -7,6 +7,7 @@ use gpui_kit::{
     component::{
         Icon, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        dialog::Dialog,
         menu::{DropdownMenu as _, PopupMenuItem},
         notification::Notification,
         spinner::Spinner,
@@ -370,6 +371,12 @@ pub fn resize_handle<D: 'static>(
     )
 }
 
+/// For every dialog that asks something. By default Enter closes a dialog, also when an input or a request of the form
+/// in it has just taken that Enter: the answer would be dropped with the form.
+pub fn asking(dialog: Dialog) -> Dialog {
+    dialog.on_ok(|_, _, _| false)
+}
+
 type Then = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Text would be lost by going on: keep editing, drop it, or save it first. `save` resolves to whether it worked.
@@ -383,7 +390,7 @@ pub fn ask_unsaved(
     let save = std::rc::Rc::new(save);
     window.open_dialog(cx, move |dialog, _, _| {
         let (save, then, drop) = (save.clone(), then.clone(), then.clone());
-        dialog.title("還沒儲存").w(px(440.)).child(div().font_px(13.).child(description)).footer(
+        asking(dialog).title("還沒儲存").w(px(440.)).child(div().font_px(13.).child(description)).footer(
             div().flex().w_full().justify_end().gap_2().children([
                 ghost("keep-editing", "繼續編輯").on_click(|_, window, cx| window.close_dialog(cx)).into_any_element(),
                 outline("drop", "不儲存")
