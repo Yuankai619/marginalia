@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Path, Request, Response
@@ -76,7 +76,7 @@ def router(jobs) -> APIRouter:
 
     @api.post("/recordings")
     def create(body: Create, x_recording_writer: Annotated[str, Header()]):
-        with activity.hold(body.course) if body.course else nullcontext(), store.lock:
+        with activity.hold(body.course or ".recordings", activity.RECORD), store.lock:
             return store.describe(
                 store.create(
                     body.course,

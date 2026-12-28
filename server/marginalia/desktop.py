@@ -19,13 +19,14 @@ import signal
 import socket
 import sys
 import threading
+import time
 
 import uvicorn
 
 from .api import create_app
 from .media import ffmpeg_exe
 
-GRACE = 5.0  # seconds for requests and job bookkeeping; a transcription thread cannot be interrupted
+GRACE = 5.0  # seconds for requests and job bookkeeping; a thread at work cannot be interrupted, so it is not waited for
 
 
 def read_token(line: str) -> str:
@@ -52,11 +53,22 @@ class Server(uvicorn.Server):
 
 
 def _end_group() -> None:
-    """End this process and what it started (soffice, ffmpeg, model CLIs)."""
+    """End this process and what it started (soffice, ffmpeg, model CLIs). For the main thread."""
     if os.name == "posix" and os.getpgrp() == os.getpid():
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         with contextlib.suppress(OSError):
             os.killpg(0, signal.SIGTERM)
+    os._exit(0)
+
+
+def _end_group_now() -> None:
+    """The same from another thread while the main one is stuck. Only the main thread may change what a signal does, so
+    this process goes down with the group: asked first, which lets the others tidy up, then without a choice."""
+    if os.name == "posix" and os.getpgrp() == os.getpid():
+        with contextlib.suppress(OSError):
+            os.killpg(0, signal.SIGTERM)
+            time.sleep(1)
+            os.killpg(0, signal.SIGKILL)
     os._exit(0)
 
 
@@ -75,7 +87,7 @@ def main() -> None:
         while sys.stdin.read(4096):
             pass
         server.should_exit = True
-        timer = threading.Timer(GRACE, _end_group)
+        timer = threading.Timer(GRACE, _end_group_now)
         timer.daemon = True
         timer.start()
 

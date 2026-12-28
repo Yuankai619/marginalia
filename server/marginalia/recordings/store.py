@@ -110,6 +110,17 @@ def active(rid: str) -> bool:
     return time.time() - private(rid, "session.json").stat().st_mtime < ACTIVE_SECONDS
 
 
+def under_way() -> str | None:
+    """Says so when any device is recording."""
+    for path in private().glob("*/session.json"):
+        try:
+            if load(path.parent.name)["state"] == "recording" and active(path.parent.name):
+                return "還有錄製在進行"
+        except (HTTPException, OSError):  # damaged or just discarded: nobody is writing to it
+            continue
+    return None
+
+
 def original(record: dict) -> dict | None:
     rid = record["id"]
     cid = f"class-{rid}"

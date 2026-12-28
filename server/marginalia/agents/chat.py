@@ -136,11 +136,10 @@ async def _stream(request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
         if request.get("account", "claude") == "claude":
             call = claude.Call(
                 prompt=prompt,
-                system=system,
+                system=f"{system}\n\n課程資料夾是 `{course.dir}`，讀取和搜尋都用這底下的完整路徑。",
                 images=[image] if image else [],
                 model=request.get("model", "sonnet"),
                 effort=request.get("effort"),
-                cwd=course.dir,
                 tools=["Read", "Grep", "Glob"],
                 max_turns=8,
                 read_root=course.dir,

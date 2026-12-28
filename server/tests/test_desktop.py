@@ -4,7 +4,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -12,8 +14,9 @@ import zipfile
 import pytest
 from fastapi.testclient import TestClient
 
-from marginalia import config, desktop, export, site_export, store_portable
+from marginalia import activity, config, desktop, export, site_export, store_portable
 from marginalia.api import create_app
+from marginalia.errors import JobError
 from marginalia.jobs import JobRunner
 from marginalia.store import Course
 
@@ -90,11 +93,166 @@ def test_portable_move_never_replaces(tmp_path):
         store_portable.move_output(tmp_path / "from", tmp_path / "new" / "to")
 
 
+def list_reader(folder, *names):
+    (folder / site_export.READER_FILES).write_text(json.dumps({"files": names}), "utf-8")
+
+
+def demo_course(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "COURSES_DIR", tmp_path / "courses")
+    course = Course("demo")
+    course.materials.mkdir(parents=True)
+    course.save_info({"title": "合成課程"})
+    return course
+
+
+@pytest.fixture
+def reader(tmp_path, monkeypatch):
+    folder = tmp_path / "reader"
+    folder.mkdir()
+    (folder / "index.html").write_text("site", "utf-8")
+    list_reader(folder, "index.html")
+    monkeypatch.setenv("MARGINALIA_READER", str(folder))
+    return folder
+
+
+def spoil(reader, course, how):
+    """Everything that once put private files in the ZIP, or could."""
+    secret = course.materials / "secret.txt"
+    secret.write_text("PRIVATE", "utf-8")
+    if how == "link":
+        (reader / "x.txt").symlink_to(secret)
+        list_reader(reader, "index.html", "x.txt")
+    elif how == "folder link":
+        (reader / "x").symlink_to(course.materials)
+        list_reader(reader, "index.html", "x/secret.txt")
+    elif how == "outside":
+        list_reader(reader, "index.html", "../courses/demo/materials/secret.txt")
+    elif how in {"data", "files"}:
+        (reader / how).mkdir()
+        (reader / how / "x.txt").write_text("PRIVATE", "utf-8")
+        list_reader(reader, "index.html")
+    elif how == "no list":
+        (reader / site_export.READER_FILES).unlink()
+        (reader / "x.txt").write_text("PRIVATE", "utf-8")
+
+
+@pytest.mark.parametrize("how", ["link", "folder link", "outside", "data", "files", "no list"])
+def test_a_reader_with_anything_else_in_it_is_refused(tmp_path, monkeypatch, reader, how):
+    if os.name != "posix" and "link" in how:
+        pytest.skip("needs symlinks")
+    course = demo_course(tmp_path, monkeypatch)
+    spoil(reader, course, how)
+    with pytest.raises(JobError):
+        site_export.build_site(course, "a" * 32, {"version": export.look(course).version})
+    assert not site_export.zip_path(course, "a" * 32).exists()
+
+
+def test_a_reader_inside_the_courses_is_refused(tmp_path, monkeypatch, reader):
+    course = demo_course(tmp_path, monkeypatch)
+    for built in (course.materials / "site", tmp_path):
+        built.mkdir(exist_ok=True)
+        (built / "index.html").write_text("site", "utf-8")
+        list_reader(built, "index.html")
+        monkeypatch.setenv("MARGINALIA_READER", str(built))
+        with pytest.raises(JobError):
+            site_export.build_site(course, "a" * 32, {"version": export.look(course).version})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs symlinks")
+def test_export_works_where_the_temporary_folder_is_behind_a_link(tmp_path, monkeypatch, reader):
+    """macOS: $TMPDIR is below /var, a link to /private/var."""
+    (tmp_path / "private").mkdir()
+    (tmp_path / "var").symlink_to(tmp_path / "private")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "var"))
+    course = demo_course(tmp_path, monkeypatch)
+    assert site_export.build_site(course, "a" * 32, {"version": export.look(course).version}).is_file()
+    assert not any((tmp_path / "private").iterdir())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups")
+def test_a_long_job_ends_with_the_parent_and_so_do_its_programs(tmp_path):
+    """A thread cannot be interrupted: the time limit has to end the process and what it started."""
+    script = """
+import subprocess, sys, time
+from marginalia import desktop, ingest
+desktop.GRACE = 1.0
+def scan(course):
+    child = subprocess.Popen(["sleep", "60"])
+    print(child.pid, flush=True)
+    time.sleep(11)
+ingest.scan = scan
+desktop.main()
+"""
+    (tmp_path / "demo").mkdir()
+    (tmp_path / "demo" / "course.json").write_text('{"title": "合成課程"}', "utf-8")
+    process = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                               env={**os.environ, "MARGINALIA_COURSES": str(tmp_path)})  # fmt: skip
+    try:
+        process.stdin.write(json.dumps({"token": TOKEN}) + "\n")
+        process.stdin.flush()
+        port = json.loads(process.stdout.readline())["port"]
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/courses/demo/jobs", method="POST", data=b'{"kind": "scan"}',
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})  # fmt: skip
+        urllib.request.urlopen(request, timeout=5)
+        child = int(process.stdout.readline())
+        begun = time.monotonic()
+        process.stdin.close()
+        process.wait(timeout=10)
+        assert time.monotonic() - begun < 6
+        for _ in range(100):  # init may take a moment to collect it
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("the program it started is still running")
+    finally:
+        process.kill()
+
+
+def test_nothing_starts_once_an_update_has_the_backend_to_itself(tmp_path, monkeypatch):
+    demo_course(tmp_path, monkeypatch)
+    runner = JobRunner()
+    client = TestClient(create_app(runner, token=TOKEN), headers={"Authorization": f"Bearer {TOKEN}"})
+    writer = {"X-Recording-Writer": "a" * 32}
+    recording = {"kind": "audio", "format": "webm", "course": "demo"}
+
+    runner.jobs["x"] = {"id": "x", "course": "demo", "state": "queued", "createdAt": ""}
+    assert client.post("/api/desktop/pause").status_code == 409
+    runner.jobs.clear()
+    with activity.hold("demo", activity.CHAT):
+        assert client.post("/api/desktop/pause").status_code == 409
+
+    # Refused pauses leave everything working.
+    begun = client.post("/api/recordings", json=recording, headers=writer)
+    assert begun.status_code == 200
+    assert client.post("/api/desktop/pause").status_code == 409
+    client.delete(f"/api/recordings/{begun.json()['id']}", headers=writer)
+
+    try:
+        assert client.post("/api/desktop/pause").status_code == 204
+        assert client.post("/api/courses/demo/jobs", json={"kind": "scan"}).status_code == 409
+        for body in (recording, {**recording, "course": None}):
+            assert client.post("/api/recordings", json=body, headers=writer).status_code == 409
+        assert runner.jobs == {}
+    finally:
+        assert client.delete("/api/desktop/pause").status_code == 204
+    assert client.post("/api/recordings", json=recording, headers=writer).status_code == 200
+
+
+def test_the_web_app_cannot_be_paused():
+    assert TestClient(create_app(JobRunner())).post("/api/desktop/pause").status_code == 404
+
+
 def test_a_brought_reader_is_exported_without_node(tmp_path, monkeypatch):
     reader = tmp_path / "reader"
     (reader / "assets").mkdir(parents=True)
     (reader / "index.html").write_text('<script src="/__marginalia_base__/assets/a.js">', "utf-8")
     (reader / "assets" / "a.js").write_text('const base = "/__marginalia_base__/"', "utf-8")
+    (reader / "assets" / "leftover.js").write_text("of an earlier build", "utf-8")
+    list_reader(reader, "index.html", "assets/a.js")
     monkeypatch.setenv("MARGINALIA_READER", str(reader))
     monkeypatch.setattr(config, "COURSES_DIR", tmp_path / "courses")
     course = Course("demo")
@@ -104,6 +262,7 @@ def test_a_brought_reader_is_exported_without_node(tmp_path, monkeypatch):
     with zipfile.ZipFile(site_export.build_site(course, "a" * 32, options)) as site:
         names = set(site.namelist())
         assert {"index.html", "404.html", "data/courses.json", "data/demo/course.json"} <= names
+        assert "assets/leftover.js" not in names and "files.json" not in names
         assert site.read("404.html").decode() == '<script src="/os/assets/a.js">'
         assert site.read("assets/a.js").decode() == 'const base = "/os/"'
 

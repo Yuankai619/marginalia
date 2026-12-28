@@ -21,6 +21,7 @@ from urllib.parse import unquote, urlsplit
 import yaml
 from anyio import CancelScope
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -34,6 +35,7 @@ from .llm.accounts import accounts
 from .notes import notefile
 from .recordings import library as recording_library
 from .recordings import routes as recording_routes
+from .recordings import store as recording_store
 from .store import (
     Course,
     exclusive_output,
@@ -105,8 +107,9 @@ def _version(markdown: str) -> str:
 def _conflict(exc: notefile.Conflict) -> JSONResponse:
     meta, markdown = exc.current or ({}, "")
     return JSONResponse(
-        {"detail": "這份內容在別的地方改過了", "current": {"markdown": markdown, "meta": meta, "version": _version(markdown)}
-         if exc.current else None},
+        # The front matter may hold what JSON cannot, such as an unquoted date.
+        jsonable_encoder({"detail": "這份內容在別的地方改過了", "current": {
+            "markdown": markdown, "meta": meta, "version": _version(markdown)} if exc.current else None}),
         status_code=409,
     )  # fmt: skip
 
@@ -251,6 +254,22 @@ class RequireToken:
         return await self.app(scope, receive, send)
 
 
+def _add_pause(app: FastAPI, jobs: JobRunner) -> None:
+    """The desktop app asks for this before an update ends the backend: either nothing is going on and nothing new
+    starts from here on, or it is told what is and the update waits."""
+
+    @app.post("/api/desktop/pause", status_code=204)
+    async def pause():
+        activity.pause()  # first, so that nothing slips in between the checks
+        if work := jobs.busy() or recording_store.under_way():
+            activity.resume()
+            raise activity.Busy(f"{work}，完成後才能更新")
+
+    @app.delete("/api/desktop/pause", status_code=204)
+    async def resume():
+        activity.resume()
+
+
 def create_app(job_runner: JobRunner = runner, token: str | None = None) -> FastAPI:
     app = FastAPI(title="Marginalia local API", lifespan=_lifespan)
     allowed_origins = {
@@ -340,6 +359,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
 
     if token is not None:  # added last, so it runs before every other middleware
         app.add_middleware(RequireToken, token=token)
+        _add_pause(app, job_runner)
     app.state.jobs = job_runner
     app.include_router(exam_routes.router(_course))
     app.include_router(library.router(_course))

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 import numpy as np
 from fastapi import HTTPException
 
-from .. import media
+from .. import media, programs
 from ..jobs import JobError
 from ..store import read_json
 from . import attribution, diarize, library, speech, store
@@ -42,6 +42,7 @@ def samples(course, vid):
             stdout=f,
             stderr=subprocess.DEVNULL,
             check=True,
+            cwd=programs.CWD,
         )
         yield np.memmap(f, mode="r", dtype="<i2")
 

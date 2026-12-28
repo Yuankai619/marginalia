@@ -9,6 +9,7 @@ slow starts, and a finished ZIP is handed out only while the course would still 
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -18,7 +19,7 @@ import tempfile
 import zipfile
 from collections.abc import Callable
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pydantic import (
     BaseModel,
@@ -27,13 +28,21 @@ from pydantic import (
     field_validator,
 )
 
-from . import config, export
+from . import config, export, programs
 from .errors import JobError
-from .store import Course, atomic_output, read_json, unlink_output, write_json
+from .store import (
+    Course,
+    atomic_output,
+    read_json,
+    read_pinned,
+    unlink_output,
+    write_json,
+)
 
 Progress = Callable[[float, str], None]
 log = logging.getLogger(__name__)
 PLACEHOLDER = "/__marginalia_base__/"  # apps/desktop/scripts/build-reader.mjs
+READER_FILES = "files.json"  # written by the same script: what the reader consists of
 BASE = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*")
 
 
@@ -107,31 +116,58 @@ def _current(course: Course, record: dict) -> bool:
         return False
 
 
+def _reader_files(built: Path) -> list[PurePosixPath]:
+    """What the reader's build says it consists of. Raises ValueError when that, or its folder, could hold more."""
+    courses = config.COURSES_DIR.resolve()
+    if built.is_relative_to(courses) or courses.is_relative_to(built):
+        raise ValueError("the reader and the courses overlap")
+    # Course content goes there: from anywhere but `export.freeze` it was not confirmed by the user.
+    if any(os.path.lexists(built / name) for name in ("data", "files")):
+        raise ValueError("the reader already has course content")
+    listed = json.loads(read_pinned(built / READER_FILES) or b"{}")
+    names = [PurePosixPath(name) for name in listed.get("files", [])]
+    for name in names:
+        if name.is_absolute() or not name.parts or any(part == ".." or set(part) & set('\\:') for part in name.parts):
+            raise ValueError(f"not a file of the reader: {name}")
+    if PurePosixPath("index.html") not in names:
+        raise ValueError("the reader has no list of its files")
+    return names
+
+
 def _copy_reader(built: Path, out: Path, base: str) -> None:
-    """The desktop app has no Node.js: it brings a reader built for PLACEHOLDER, which only needs its address."""
-    shutil.copytree(built, out)
-    for path in out.rglob("*"):
-        if path.suffix in {".html", ".js", ".css", ".json"}:
-            path.write_bytes(path.read_bytes().replace(PLACEHOLDER.encode(), base.encode()))
+    """The desktop app has no Node.js: it brings a reader built for PLACEHOLDER, which only needs its address. Copies
+    the listed files and nothing else that may be in the folder; `read_pinned` refuses links."""
+    built = built.resolve()
+    for name in _reader_files(built):
+        data = read_pinned(built / name)
+        if data is None:
+            raise ValueError(f"missing from the reader: {name}")
+        if name.suffix in {".html", ".js", ".css", ".json"}:
+            data = data.replace(PLACEHOLDER.encode(), base.encode())
+        target = out / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
 
 
 def _build_reader(out: Path, base: str, progress: Progress) -> None:
     if built := os.environ.get("MARGINALIA_READER"):
-        if not (Path(built) / "index.html").is_file():
-            raise JobError("這個版本沒有附上網站檔案，請重新安裝 Marginalia 後再試")
         progress(0.1, "製作網站")
-        _copy_reader(Path(built), out, base)
+        try:
+            _copy_reader(Path(built), out, base)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            log.error("reader refused: %s", exc)
+            raise JobError("這個版本附的網站檔案不完整或被改過，請重新安裝 Marginalia 後再試") from exc
         return
     web = config.ROOT / "apps" / "web"
     vite = web / "node_modules" / "vite" / "bin" / "vite.js"
-    node = shutil.which("node")
+    node = programs.find("node")
     if not node or not vite.is_file():
         raise JobError("這台電腦缺少產生網站要用的元件（Node.js 或前端套件），請重新安裝 Marginalia 後再試")
     env = {**os.environ, "VITE_MARGINALIA_MODE": "static", "VITE_BASE_PATH": base}
-    with tempfile.TemporaryFile() as log:
+    with tempfile.TemporaryFile() as output:
         build = subprocess.Popen(
             [node, str(vite), "build", "--outDir", str(out), "--emptyOutDir", "--logLevel", "error"],
-            cwd=web, env=env, stdout=log, stderr=log,
+            cwd=web, env=env, stdout=output, stderr=output,
         )  # fmt: skip
         try:
             while build.poll() is None:
@@ -145,8 +181,8 @@ def _build_reader(out: Path, base: str, progress: Progress) -> None:
                 build.kill()
                 build.wait()
         if build.returncode:
-            log.seek(0)
-            raise RuntimeError(f"vite build failed: {log.read()[-2000:].decode(errors='replace')}")
+            output.seek(0)
+            raise RuntimeError(f"vite build failed: {output.read()[-2000:].decode(errors='replace')}")
 
 
 def build_site(course: Course, job: str, options: dict | None = None, progress: Progress = lambda f, m: None) -> Path:
@@ -158,7 +194,9 @@ def build_site(course: Course, job: str, options: dict | None = None, progress: 
     exclude = chosen.exclude.model_dump()
     # Outside the courses folder: export refuses to write into its own source.
     with tempfile.TemporaryDirectory(prefix="marginalia-export-") as tmp:
-        frozen, site = Path(tmp) / "frozen", Path(tmp) / "site"
+        # Its real path: on macOS $TMPDIR is behind a link, and writing through one is refused.
+        private = Path(tmp).resolve()
+        frozen, site = private / "frozen", private / "site"
         frozen.mkdir()
         progress(0.02, "整理筆記和投影片")
         try:

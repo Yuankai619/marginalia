@@ -11,7 +11,7 @@ from pathlib import Path
 import av
 from fastapi import HTTPException
 
-from .. import activity, config, media
+from .. import activity, config, media, programs
 from ..store import Course, atomic_output, read_json, unlink_output, write_json
 from . import store
 
@@ -47,6 +47,7 @@ def remux(record: dict, output: Path) -> None:
             [*cmd, "-y", f"/dev/fd/{fd}" if posix else dest.name],
             stdin=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            cwd=programs.CWD,
             pass_fds=(fd,) if posix else (),
         ) as process:
             with process.stdin as pipe:

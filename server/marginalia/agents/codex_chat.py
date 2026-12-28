@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import signal
 import tempfile
 import weakref
@@ -13,6 +12,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+from .. import programs
 from ..llm.accounts import subscription_auth
 from ..llm.codex import account_home
 from ..store import write_json
@@ -102,7 +102,7 @@ async def _stream(
     auth = subscription_auth(home)
     if not auth:
         raise ValueError("指定的 Codex 帳號未以訂閱登入")
-    binary = shutil.which("codex")
+    binary = programs.find("codex")
     if not binary:
         raise RuntimeError("找不到 Codex")
     with tempfile.TemporaryDirectory(prefix="marginalia-chat-") as tmp:
@@ -184,6 +184,7 @@ async def _stream(
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            cwd=tmp,
             env=env,
             start_new_session=os.name == "posix",
             limit=4 * 1024 * 1024,
