@@ -11,6 +11,7 @@ const { wrap } = await load("wrap");
 
 // What the keys of the note editor do, which the desktop editor goes by
 // (crates/marginalia-core/tests/editor_keys.rs). █ is the cursor, ░ the other end of a selection.
+// A case with a fourth text is one the desktop answers differently on purpose, with that.
 const ANSWERS = new URL("../../../crates/marginalia-core/tests/editor_keys.json", import.meta.url);
 
 const named = (key) => defaultKeymap.find((binding) => binding.key === key);

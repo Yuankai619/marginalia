@@ -1,5 +1,5 @@
 //! The keys of the note editor against what the web editor does (apps/web/tests/editor-keys.test.mjs keeps the answers
-//! in step with it). `█` is the cursor and `░` the other end of a selection.
+//! in step with it). A fourth text is what the desktop does on purpose instead. `█` is the cursor and `░` the other end of a selection.
 
 use std::ops::Range;
 
@@ -90,12 +90,14 @@ fn press(key: &str, marked: &str) -> String {
 #[test]
 fn keys_do_what_they_do_on_the_web() {
     let path = std::env::var("EDITOR_KEYS").unwrap_or_else(|_| "tests/editor_keys.json".into());
-    let cases: Vec<[String; 3]> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases: Vec<Vec<String>> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let mut wrong = Vec::new();
-    for [key, before, after] in &cases {
+    for case in &cases {
+        let [key, before, web, ours @ ..] = case.as_slice() else { panic!("{case:?}") };
+        let after = ours.first().unwrap_or(web);
         let got = std::panic::catch_unwind(|| press(key, before)).unwrap_or_else(|_| "panicked".into());
         if got != *after {
-            wrong.push(format!("{key} {before:?}\n   web {after:?}\n   got {got:?}"));
+            wrong.push(format!("{key} {before:?}\n   want {after:?}\n   got {got:?}"));
         }
     }
     assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
@@ -181,7 +183,14 @@ fn no_key_loses_text_or_panics() {
                     after.sort_unstable();
                     assert_eq!(before, after, "{}", what());
                 }
-                key if key.starts_with("Paste") && after != before && !edit.text.starts_with('[') => {}
+                // Only code, links and lines apart are replaced.
+                key if key.starts_with("Paste") && !edit.text.starts_with('[') => assert!(
+                    before.is_empty()
+                        || replaced.trim_matches([' ', '\n']).contains('\n')
+                        || ["`", "~", "](", "    ", "\t"].iter().any(|mark| doc.contains(mark)),
+                    "{}",
+                    what()
+                ),
                 key if key.starts_with("Paste") => assert!(edit.text.contains(replaced), "{}", what()),
                 key if key.starts_with("Shift-Alt") => assert!(before.is_empty(), "{}", what()),
                 "Mod-b" | "Mod-Shift-h" => assert!(edit.text.contains(replaced), "{}", what()),

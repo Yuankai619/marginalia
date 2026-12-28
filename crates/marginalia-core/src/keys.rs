@@ -211,93 +211,50 @@ fn comment(doc: &str, range: Range<usize>, selection: Range<usize>) -> Edit {
     merge(doc, changes, select).unwrap_or_else(|| nothing(selection))
 }
 
-/// What pasting `text` over a selection does if it is an address: the selected words become a link to it.
+/// What pasting `text` over a selection does if it is an address: the selected words become a link to it, unless they
+/// cannot be one.
 pub fn link(doc: &str, selection: Range<usize>, text: &str) -> Option<Edit> {
+    const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
     let address = text.trim();
     let known = ["http://", "https://", "mailto:", "xmpp:", "www."].iter().any(|start| address.starts_with(start));
-    let selected = &doc[selection.clone()];
-    if selected.is_empty() || !known || address.contains(char::is_whitespace) || !plain(doc, &selection) {
+    // Spaces around the words stay outside: one may belong to a list's or heading's mark.
+    let words = doc[selection.clone()].trim_start_matches(SPACE);
+    let start = selection.end - words.len();
+    let words = words.trim_end_matches(SPACE);
+    let range = start..start + words.len();
+    if words.is_empty() || !known || address.contains(char::is_whitespace) || !linkable(doc, &range) {
         return None;
     }
     let scheme = if address.starts_with("www.") { "https://" } else { "" };
-    let start = selection.start + 1;
-    Some(Edit {
-        text: format!("[{selected}]({scheme}{address})"),
-        select: start..start + selected.len(),
-        range: selection,
-    })
+    Some(Edit { text: format!("[{words}]({scheme}{address})"), select: range.start + 1..range.end + 1, range })
 }
 
-/// Whether `range` is running text: in one paragraph or heading, with no markup in it or right next to it.
-fn plain(doc: &str, range: &Range<usize>) -> bool {
-    // Spaces at the end of a paragraph are not in its text.
-    let range = &(range.start..range.start + doc[range.clone()].trim_end_matches([' ', '\t']).len());
-    if range.is_empty() {
-        return false;
-    }
-    let Some(mut node) = parse(doc, &markdown::ParseOptions::default()) else {
-        return false;
+/// Whether `range` can be the words of a link: not in code or an image, with no link in it or around it, and if it has
+/// several lines, all in one paragraph.
+fn linkable(doc: &str, range: &Range<usize>) -> bool {
+    let words = &doc[range.clone()];
+    let Some(tree) = parse(doc, &markdown::ParseOptions::default()) else {
+        return words.lines().all(|line| !line.trim().is_empty());
     };
-    let mut quoted = false;
-    loop {
-        quoted |= matches!(node, Node::Blockquote(_));
-        let prose = matches!(node, Node::Paragraph(_) | Node::Heading(_));
-        if matches!(node, Node::Link(_) | Node::LinkReference(_)) {
-            return false;
-        }
-        let Some(children) = node.children() else {
-            return false;
-        };
-        let place = |node: &Node| node.position().map_or(0..0, |at| at.start.offset..at.end.offset);
-        let Some(at) = children.iter().position(|child| {
-            let child = place(child);
-            child.start <= range.start && range.end <= child.end
-        }) else {
-            return false;
-        };
-        let text = place(&children[at]);
-        if matches!(children[at], Node::Text(_)) {
-            let clear_before = range.start > text.start || (prose && at == 0 && !doc[..text.start].ends_with('>'));
-            let clear_after = range.end < text.end || (prose && at + 1 == children.len());
-            // The next line of a quote begins with its mark.
-            let one_line = !quoted || !doc[range.clone()].contains('\n');
-            return clear_before && clear_after && one_line && !marked(doc, &text, range);
-        }
-        node = children[at].clone();
-    }
-}
-
-/// Whether `\*`, `&amp;` or words in brackets in `text` touch `range`.
-fn marked(doc: &str, text: &Range<usize>, range: &Range<usize>) -> bool {
-    let touches = |from: usize, to: usize| from <= range.end && range.start <= to;
-    let mut at = text.start;
-    let mut brackets = Vec::new();
-    while at < text.end {
-        let rest = &doc[at..text.end];
-        let next = rest.as_bytes().get(1);
-        let length = if rest.starts_with('\\') && next.is_some_and(u8::is_ascii_punctuation) {
-            2
-        } else if let Some(name) = rest.strip_prefix('&') {
-            let name = name.trim_start_matches('#');
-            let name = name.len() - name.trim_start_matches(|char: char| char.is_ascii_alphanumeric()).len();
-            rest.find(';').filter(|&end| name > 0 && end <= name + 2).map_or(0, |end| end + 1)
-        } else {
-            0
-        };
-        let bracketed = match rest.as_bytes()[0] {
-            b'[' => {
-                brackets.push(at);
-                false
+    let mut together = !words.contains('\n');
+    let mut nodes = vec![&tree];
+    while let Some(node) = nodes.pop() {
+        let at = node.position().map_or(0..0, |at| at.start.offset..at.end.offset);
+        let around = at.start <= range.start && range.end <= at.end;
+        match node {
+            Node::Code(_) if around => return false,
+            Node::InlineCode(_) | Node::Image(_) | Node::ImageReference(_) if around && at != *range => return false,
+            Node::Link(_) | Node::LinkReference(_) | Node::Definition(_)
+                if at.start < range.end && range.start < at.end =>
+            {
+                return false;
             }
-            b']' => brackets.pop().is_some_and(|from| touches(from, at + 1)),
-            _ => false,
-        };
-        if bracketed || (length > 0 && touches(at, at + length)) {
-            return true;
+            Node::Paragraph(_) | Node::Heading(_) => together |= around,
+            _ => {}
         }
-        at += length.max(rest.chars().next().map_or(1, char::len_utf8));
+        nodes.extend(node.children().into_iter().flatten());
     }
-    false
+    together
 }
 
 // ---- lists and quotes ---------------------------------------------------------------------------------------------
