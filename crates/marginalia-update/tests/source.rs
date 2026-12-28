@@ -143,8 +143,10 @@ const CURRENT: Version = Version::new(0, 1, 0);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_release_is_downloaded_and_staged() {
-    // The usual one on many Linux systems: people in the same group can write new files.
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o002));
+    // The usual umask on many Linux systems, where a user's group has nobody else in it. macOS puts everyone in one.
+    if rustix::process::getegid().as_raw() == rustix::process::geteuid().as_raw() {
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o002));
+    }
     let releases = Releases::start();
     releases.publish("0.2.0", &archive("0.2.0"));
     let release = releases.source().check(&CURRENT).await.unwrap().expect("0.2.0 is newer");
