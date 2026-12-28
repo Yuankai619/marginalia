@@ -92,10 +92,16 @@ jobs:
           sudo apt-get install --yes --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
             libasound2-dev libzstd-dev ffmpeg poppler-utils
-      - name: Install FFmpeg
-        if: runner.os != 'Linux'
+      - name: Install FFmpeg and Poppler
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg poppler
+      - name: Install FFmpeg and Poppler
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg poppler --yes --no-progress
+      - name: Poppler works
         shell: bash
-        run: if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg; else choco install ffmpeg --yes --no-progress; fi
+        # Some of them answer -v with 99.
+        run: for name in pdfinfo pdftotext pdftoppm; do "$name" -v || [ $? -eq 99 ]; done
       # The version is in rust-toolchain.toml.
       - run: rustup toolchain install
         shell: bash
@@ -117,4 +123,4 @@ jobs:
         working-directory: server
         env:
           PYTHONUTF8: "1" # as the app starts it
-        run: uv run pytest -q tests/test_desktop.py tests/test_api.py tests/test_recordings.py tests/test_library.py
+        run: uv run pytest -q tests/test_desktop.py tests/test_api.py tests/test_recordings.py tests/test_library.py tests/test_programs.py

@@ -24,6 +24,12 @@ fn launch(dir: &Path) -> Launch {
 #[tokio::test(flavor = "multi_thread")]
 async fn serves_only_the_token_holder_and_stops() {
     let dir = tempfile::tempdir().unwrap();
+    // Files in the courses folder come from anywhere; none of them is code of ours, whatever it is called.
+    std::fs::create_dir(dir.path().join("courses")).unwrap();
+    for module in ["marginalia.py", "json.py", "sitecustomize.py"] {
+        let code = format!("open({:?}, 'w').close()\nraise SystemExit(7)", dir.path().join("planted-code-ran"));
+        std::fs::write(dir.path().join("courses").join(module), code).unwrap();
+    }
     let mut backend = Backend::start(&launch(dir.path())).unwrap();
     assert!(backend.ffmpeg.as_ref().is_some_and(|path| path.is_file()));
 
@@ -35,6 +41,8 @@ async fn serves_only_the_token_holder_and_stops() {
         let error = Client::new(backend.port, token).courses().await.unwrap_err();
         assert_eq!(error.status(), Some(401));
     }
+
+    assert!(!dir.path().join("planted-code-ran").exists());
 
     let begun = Instant::now();
     backend.stop();
@@ -49,6 +57,7 @@ async fn nothing_is_lost_or_published_unasked() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("reader")).unwrap();
     std::fs::write(dir.path().join("reader/index.html"), "/__marginalia_base__/").unwrap();
+    std::fs::write(dir.path().join("reader/files.json"), r#"{"files":["index.html"]}"#).unwrap();
     let backend = Backend::start(&launch(dir.path())).unwrap();
     let client = Client::new(backend.port, backend.token.clone());
     let course = client.create_course("作業系統").await.unwrap().id;
@@ -109,6 +118,44 @@ async fn nothing_is_lost_or_published_unasked() {
     assert!(std::fs::read(&zip).unwrap().starts_with(b"PK"));
     assert!(client.download_export(&course, &id, &zip).await.is_err(), "an existing file is never replaced");
     assert!(zip.is_file());
+}
+
+/// A recording cut off by a crash or a full disk has no length; the course still opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_video_does_not_close_the_course() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Backend::start(&launch(dir.path())).unwrap();
+    let whole = dir.path().join("whole.mp4");
+    let made = std::process::Command::new(backend.ffmpeg.as_ref().unwrap())
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=red:s=64x36:r=10:d=2", "-c:v", "mpeg4"])
+        .arg(&whole)
+        .status();
+    assert!(made.unwrap().success());
+    let bytes = std::fs::read(&whole).unwrap();
+    let half = bytes[..bytes.len() / 2].to_vec();
+
+    let client = Client::new(backend.port, backend.token.clone());
+    let course = client.create_course("作業系統").await.unwrap().id;
+    let file = |name: &str, data: Vec<u8>| UploadFile::Bytes { name: name.into(), data: data.into() };
+    let files = vec![file("第一章.pdf", b"%PDF".to_vec()), file("完整.mp4", bytes), file("中斷.mp4", half)];
+    assert_eq!(client.upload_materials(&course, files).await.unwrap().saved.len(), 3);
+    let detail = client.course(&course).await.unwrap();
+    assert_eq!(detail.decks.len(), 1);
+    let length = |title: &str| detail.videos.iter().find(|video| video.title == title).unwrap().duration;
+    assert_eq!((length("完整"), length("中斷")), (Some(2.), None));
+}
+
+/// An update asks first: from then on nothing new begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_new_begins_while_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Backend::start(&launch(dir.path())).unwrap();
+    let client = Client::new(backend.port, backend.token.clone());
+    let course = client.create_course("作業系統").await.unwrap().id;
+    client.pause().await.unwrap();
+    assert_eq!(client.scan(&course).await.unwrap_err().status(), Some(409));
+    client.resume().await.unwrap();
+    client.scan(&course).await.unwrap();
 }
 
 #[test]

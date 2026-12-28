@@ -64,7 +64,8 @@ impl Runtime {
         let resolved = if cfg!(unix) { courses.canonicalize().ok() } else { None };
         let courses = resolved.as_deref().unwrap_or(courses);
         let mut command = Command::new(&self.python);
-        command.args(["-s", "-u", "-m", "marginalia"]);
+        // -P: `python -m` would put the working directory first on the import path.
+        command.args(["-P", "-s", "-u", "-m", "marginalia"]);
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("PYTHON") {
                 command.env_remove(name);
@@ -79,8 +80,8 @@ impl Runtime {
             // The bundle may be read-only and is replaced as a whole by updates.
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("MARGINALIA_COURSES", courses)
-            // `python -m` puts the working directory on the import path: use one that only holds course data.
-            .current_dir(courses);
+            // Never the courses: programs look for code and settings where they are started.
+            .current_dir(self.python.parent().unwrap_or(Path::new("/")));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;

@@ -56,14 +56,15 @@ fn executable(path: &Path) -> bool {
     path.is_file()
 }
 
-/// This process's PATH plus the usual install locations that exist and are missing from it.
+/// This process's PATH plus the usual install locations that exist and are missing from it. Entries relative to the
+/// working directory are left out: they would find programs among the course files.
 pub fn search_path() -> OsString {
     let current = std::env::var_os("PATH").unwrap_or_default();
     extend(&current, std::env::home_dir().as_deref())
 }
 
 fn extend(current: &OsString, home: Option<&Path>) -> OsString {
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(current).filter(|dir| !dir.as_os_str().is_empty()).collect();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(current).filter(|dir| dir.is_absolute()).collect();
     for dir in usual_locations(home) {
         if dir.is_dir() && !dirs.contains(&dir) {
             dirs.push(dir);
@@ -127,6 +128,12 @@ mod tests {
         assert_eq!(find("claude", &path), Some(home.path().join(".local/bin/claude")));
         let codex = find("codex", &path).unwrap();
         assert!(codex.ends_with("v22.1.0/bin/codex") || !codex.starts_with(home.path()), "{codex:?}");
+    }
+
+    #[test]
+    fn entries_relative_to_the_working_directory_are_dropped() {
+        let path = extend(&".:/usr/bin::materials".into(), None);
+        assert!(std::env::split_paths(&path).all(|dir| dir.is_absolute()), "{path:?}");
     }
 
     #[test]

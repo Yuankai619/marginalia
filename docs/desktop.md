@@ -35,21 +35,23 @@ crates/marginalia-backend/   尋找工具、啟動與關閉 Python 後端
 crates/marginalia-client/    HTTP API 與 SSE 的型別與呼叫
 crates/marginalia-core/      跟畫面無關的規則：筆記格式、檢查意見、批改、時間、字串
 crates/marginalia-media/     用 ffmpeg 解碼播放影音
-crates/marginalia-update/    檢查、下載、驗證、替換與復原；另有獨立程式 marginalia-updater
+crates/marginalia-update/    檢查、下載、驗證、切換版本與復原；另有獨立程式 marginalia-updater
 ```
 
 Rust 版本鎖在 `rust-toolchain.toml`，GPUI 與元件庫用 `=` 鎖定版本，`Cargo.lock` 進版控。
 
 ## 本機後端
 
-應用啟動 `python -m marginalia desktop`：
+應用啟動 `python -P -m marginalia desktop`。工作目錄是 Python 直譯器所在的資料夾，課程資料夾只從環境變數傳入：上傳的檔案
+就算取名 `marginalia.py`，也不會被當成程式執行。後端呼叫 LibreOffice、Poppler、FFmpeg、Claude 和 Codex 時同樣只用完整路徑，
+不在課程資料夾裡執行（`server/marginalia/programs.py`，網頁版也一樣）。
 
 1. 應用產生 256 位元的隨機權杖，從 **stdin** 交給後端。權杖不放在命令列或環境變數，其他程式看不到。
 2. 後端自己綁定 `127.0.0.1`，連接埠由系統分配，開始接受要求後在 stdout 印出一行
    `{"port": …, "ffmpeg": …}`。
 3. 之後每個 HTTP 要求（包含 `/files`、`/docs` 和不存在的路徑）都要有 `Authorization: Bearer <權杖>`，否則在讀取
    內容之前就回 401。後端不允許任何瀏覽器來源，Host 檢查也保留，所以網頁和同一台電腦上的其他程式都碰不到它。
-4. stdin 一關閉，後端就結束，並一起結束它啟動的 soffice、ffmpeg 和模型 CLI。應用當掉時 stdin 也會關閉，不會留下
+4. stdin 一關閉，後端就結束，並一起結束它啟動的 soffice、ffmpeg 和模型 CLI；工作做到一半最多等 5 秒。應用當掉時 stdin 也會關閉，不會留下
    沒人管的後端。Windows 另外用 Job Object 保證。
 
 後端意外停止時，介面會顯示原因並可以重新啟動。同一份資料一次只能開一個應用（`desktop.lock`）。
@@ -68,9 +70,11 @@ Homebrew、`~/.local/bin`、LibreOffice 的安裝位置等常見路徑。
 
 ## 匯出
 
-課程頁的「匯出網站」會建立一個新資料夾，不覆蓋任何現有檔案。閱讀器是打包時先建好的網頁版（基底路徑先放占位字串，
-匯出時換成使用者填的路徑），內容由 `python -m marginalia export <course> --out <folder>` 寫入，範圍跟
-[`architecture.md`](architecture.md) 的 Static export 相同。
+課程頁的「匯出網站」先列出會公開的內容，使用者確認後才開始製作，完成後存成一個 ZIP，不覆蓋任何現有檔案。確認之後課程又有
+變動，就要重新確認。規則和網頁版相同，見 [`architecture.md`](architecture.md) 的 Confirmed export。
+
+閱讀器是打包時先建好的網頁版，由環境變數 `MARGINALIA_READER` 告訴後端位置；基底路徑先放占位字串，匯出時換成使用者填的
+路徑。後端只複製 `files.json` 列出的檔案，資料夾裡多出來的東西不會進 ZIP。
 
 ## 更新
 
@@ -78,11 +82,32 @@ Homebrew、`~/.local/bin`、LibreOffice 的安裝位置等常見路徑。
 
 1. 下載 `releases/latest/download/marginalia-update.json` 和它的 minisign 簽章（Ed25519）。簽章要符合編譯時放進
    應用的公鑰，才會讀取內容。版本沒有比較新就停在這裡，所以重放舊的清單不能讓應用降版。
-2. 使用者按下更新後，下載這個系統的壓縮檔，核對清單裡的大小和 SHA-256，解壓到安裝資料夾旁邊，並試跑新程式的
-   `--version`。到這一步都沒有動到現有安裝。
-3. 沒有進行中的工作、也沒有沒存的內容時才重新啟動；產生筆記、匯入、匯出、助教回答或批改進行中，就等使用者之後自己按。
-4. `marginalia-updater` 等應用結束後交換新舊資料夾（Linux 和 macOS 是一次完成的原子操作），啟動新版。新版要在
-   150 秒內開好視窗並連上後端，才會刪掉舊版；沒有回報就換回舊版並重新開啟，介面會說明更新沒有成功。
+2. 使用者按下更新後，在版本資料夾裡新建一個只有自己能讀寫的資料夾，把這個系統的壓縮檔下載進去。壓縮檔沒有檔名，
+   別的程式沒有路徑可以打開；核對大小和 SHA-256 之後，從同一個檔案代號解壓。符號連結只能指向新版本裡面。
+   最後試跑新程式的 `--version`。
+3. 應用請後端確認沒有進行中的工作，並從那一刻起不接新工作（`POST /api/desktop/pause`）。還有錄製、匯入、產生筆記、匯出、
+   助教回答或批改時就不更新，等使用者之後再按。
+4. `marginalia-updater` 等應用結束後啟動新版。新版要在 150 秒內開好視窗、連上後端，並回報這一次更新的隨機代號，
+   才把它設成使用中的版本。沒有回報就重新開啟舊版，介面會說明更新沒有成功。
+
+### 版本放在哪裡
+
+使用者安裝的那一份永遠不會被更新改動。每個下載的版本各有一個資料夾，`state.json` 記錄使用中的是哪一個：
+
+| Linux | macOS | Windows |
+| --- | --- | --- |
+| `~/.local/opt/marginalia-versions` | `~/Library/Application Support/Marginalia Versions` | `%LOCALAPPDATA%\MarginaliaApp` |
+
+- 更新就是新增一個資料夾，再把 `state.json` 換掉。換檔案是一次完成的操作，所以不論更新程式在哪一步中斷，使用中的都是
+  完整的舊版或完整的新版。
+- 開啟安裝的那一份時，它先看有沒有比自己新的使用中版本，有就改開那一個，打不開就用自己。下載的版本全部壞掉或被刪掉，
+  應用仍然能用。使用者自己裝了更新的版本時，用的是新裝的。
+- 只刪除 `state.json` 列出、而且資料夾裡的代號也相符的版本。使用中的、前一個和正在執行的版本都留著，認不得的東西一律不動。
+- 版本資料夾和課程或設定的資料夾互相重疊、或其他使用者可以寫入時，不更新。
+
+三個系統用同一個做法，因為有些替換在部分系統做不到：macOS 會阻擋應用改動 `/Applications` 裡的
+`.app`，也可能需要管理員權限；Windows 不能替換執行中的檔案，重新命名資料夾也不是一次完成。新增資料夾和換一個小檔案在三個系統都可行。
+代價是 Dock 或工作列上釘選的是安裝的那一份，開啟時會多一次啟動；磁碟上最多會有三份程式。
 
 下載中斷、檔案損壞或簽章不符，都只會顯示原因，原本的版本照常使用。
 
@@ -91,7 +116,9 @@ Homebrew、`~/.local/bin`、LibreOffice 的安裝位置等常見路徑。
 ### 用本機來源測試更新
 
 `apps/desktop/scripts/release-server.py` 把一個打包好的檔案當成 release 提供，用臨時金鑰簽章，並可以模擬檔案損毀、
-簽章不符和下載中斷。用法在檔案開頭。`crates/marginalia-update` 的測試也涵蓋這些情況，以及新版無法啟動時的復原。
+簽章不符和下載中斷。用法在檔案開頭。`crates/marginalia-update` 的測試也涵蓋這些情況。
+`tests/switch.rs` 在三個系統上用真的 `marginalia-updater` 測試切換：新版正常、當掉、沒有回應、回報錯的代號，以及更新程式中途
+被結束。
 
 ## 開發
 

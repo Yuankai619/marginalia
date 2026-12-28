@@ -51,6 +51,19 @@ impl Error {
     }
 }
 
+/// A new, empty file in the folder of `file`.
+fn beside(file: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut options = tempfile::Builder::new();
+    options.prefix(".marginalia-").suffix(".part");
+    #[cfg(unix)]
+    {
+        // As any file the user saves; the default lets only them read it.
+        use std::os::unix::fs::PermissionsExt as _;
+        options.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    options.tempfile_in(file.parent().unwrap_or(Path::new(".")))
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A file to upload: from disk (streamed) or already in memory (pasted images).
@@ -277,25 +290,34 @@ impl Client {
         self.create_job(course, json!({ "kind": "export", "options": options })).await
     }
 
-    /// Writes a finished export's ZIP to `file`, which must not exist. Nothing is left there when it fails.
+    /// Writes a finished export's ZIP to `file`, which must not exist. It appears there complete or not at all, also
+    /// when this future is dropped halfway.
     pub async fn download_export(&self, course: &str, job: &str, file: &Path) -> Result<()> {
         let mut chunks = Self::send(self.request(Method::GET, &path!("/api/courses/{}/export/{}", course, job)))
             .await?
             .bytes_stream();
         let wrap = |source| Error::Write { name: file.display().to_string(), source };
-        let mut out = tokio::fs::File::create_new(file).await.map_err(wrap)?;
-        let written = async {
-            while let Some(chunk) = chunks.next().await {
-                out.write_all(&chunk.map_err(Error::Connection)?).await.map_err(wrap)?;
-            }
-            out.flush().await.map_err(wrap)
+        // Under a random name of its own, which is removed when `partial` is dropped.
+        let partial = beside(file).map_err(wrap)?;
+        let mut out = tokio::fs::File::from_std(partial.as_file().try_clone().map_err(wrap)?);
+        while let Some(chunk) = chunks.next().await {
+            out.write_all(&chunk.map_err(Error::Connection)?).await.map_err(wrap)?;
         }
-        .await;
-        if written.is_err() {
-            drop(out);
-            let _ = tokio::fs::remove_file(file).await;
-        }
-        written
+        out.sync_all().await.map_err(wrap)?;
+        drop(out);
+        partial.persist_noclobber(file).map_err(|error| wrap(error.error))?;
+        Ok(())
+    }
+
+    /// Asks the backend to begin nothing new, before an update ends it. Refused with 409, changing nothing, while
+    /// something is under way.
+    pub async fn pause(&self) -> Result<()> {
+        Self::send(self.request(Method::POST, "/api/desktop/pause")).await.map(drop)
+    }
+
+    /// Undoes [`Self::pause`].
+    pub async fn resume(&self) -> Result<()> {
+        Self::send(self.request(Method::DELETE, "/api/desktop/pause")).await.map(drop)
     }
 
     pub async fn upload_materials(&self, course: &str, files: Vec<UploadFile>) -> Result<Uploaded> {

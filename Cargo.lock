@@ -879,6 +879,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -910,6 +911,7 @@ name = "marginalia-update"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "getrandom 0.4.4",
  "log",
  "minisign",
  "minisign-verify",

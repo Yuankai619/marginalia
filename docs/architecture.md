@@ -35,6 +35,7 @@ server/                   Python 3.12, uv
     ingest.py             scan materials/, unpack zips, register decks + videos
     slides.py             pptx/pdf -> PDF -> webp slides + per-slide text
     media.py              ffmpeg helpers
+    programs.py           finds the programs above and the model CLIs, and where they run (rules in its docstring)
     transcribe.py         faster-whisper, local, multilingual (en + zh)
     align.py              which slide is on screen when (frame matching + Viterbi)
     pipeline.py           scan -> render -> align -> transcribe -> generate -> review, as a job
@@ -212,6 +213,7 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/health` | | `{mode:"local", version}` |
+| POST / DELETE | `/api/desktop/pause` | | 204; desktop backend only. POST: nothing new starts until DELETE, 409 (changing nothing) while a job, a recording, a save or an answer is under way |
 | GET | `/api/courses` | | `[{id,title,subtitle,deckCount,videoCount,updatedAt}]` |
 | POST | `/api/courses` | `{id?, title}` | course; 409 when another course has this title. Without `id`, a taken slug gets a number |
 | GET | `/api/courses/{c}` | | `{info, decks:[deck], videos:[video], status}`; each deck adds `noteCount` and `stale` (its pictures are from an older file), each video `transcriptStatus: "done"|"pending"` |
@@ -248,7 +250,9 @@ steps:[{name,state,progress,message}], createdAt, startedAt?, finishedAt?, error
 Job kinds: `pipeline` (everything for the given decks; `options.review: true` runs the note checks at the end),
 `scan`, `render`, `align`, `transcribe`, `generate`, `review`, `exam` (see Exam prep), `recording` (see Local
 recording) and `export` (builds the static reader for this course into one ZIP per job; it needs Node.js and the
-installed web packages, or `MARGINALIA_READER`, a reader built beforehand as the desktop app brings, and never touches `apps/web/dist`). Export options: `version` and `videoUrls` as the user saw
+installed web packages, or `MARGINALIA_READER`, a reader built beforehand as the desktop app brings, and never touches
+`apps/web/dist`). Of such a reader only the files listed in its `files.json` (`{"files": ["index.html", …]}`) are copied;
+one that has `data/` or `files/`, overlaps the courses, or lists anything behind a link is refused. Export options: `version` and `videoUrls` as the user saw
 them (required, see Confirmed export), `base` (default `/`) and
 `exclude: {transcripts, speakerNotes, edited, editedSections, exams:[id]}`; unknown keys are a 422.
 `error` is written for the user: `errors.JobError` messages pass through, anything else becomes a generic sentence

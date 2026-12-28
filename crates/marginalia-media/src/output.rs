@@ -41,6 +41,10 @@ impl Feed {
         self.complete && self.samples.is_empty()
     }
 
+    fn full(&self, rate: u32) -> bool {
+        self.samples.len() > rate as usize * 2 * AHEAD
+    }
+
     fn fill<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T], channels: usize) {
         for frame in out.chunks_mut(channels) {
             let pair = match (self.playing && self.samples.len() >= 2).then(|| self.samples.drain(..2)) {
@@ -83,7 +87,7 @@ impl Shared {
     /// Waits for room, then queues. `false` when the samples are no longer wanted.
     pub fn push(&self, run: u64, samples: &[f32], rate: u32) -> bool {
         let mut feed = self.feed();
-        while feed.run == run && feed.samples.len() > rate as usize * 2 * AHEAD {
+        while feed.run == run && feed.full(rate) {
             feed = self.room.wait(feed).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         if feed.run == run {
@@ -129,6 +133,22 @@ impl Output {
             .ok()?;
         let rate = opened.recv().ok()?;
         Some(Self { shared, rate, _open: open })
+    }
+}
+
+#[cfg(test)]
+impl Output {
+    /// A sound card that takes nothing.
+    pub(crate) fn silent(rate: u32) -> Self {
+        let shared = Arc::new(Shared { feed: Mutex::default(), room: Condvar::new() });
+        Self { shared, rate, _open: mpsc::channel().0 }
+    }
+}
+
+#[cfg(test)]
+impl Shared {
+    pub fn full(&self, rate: u32) -> bool {
+        self.feed().full(rate)
     }
 }
 

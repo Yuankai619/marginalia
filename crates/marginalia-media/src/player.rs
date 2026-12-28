@@ -88,6 +88,15 @@ pub struct Player {
     ended: bool,
 }
 
+impl Drop for Player {
+    fn drop(&mut self) {
+        // The pictures end with `run`. The sound waits for room on its own, which a paused player never makes.
+        if let Some(output) = &self.output {
+            output.shared.restart(self.runs + 1);
+        }
+    }
+}
+
 impl Player {
     /// Starts at `start`, playing. Without an `output` it plays silently in real time.
     pub fn new(source: Source, output: Option<Output>, start: f64, size: (u32, u32)) -> Result<Self, Error> {
@@ -352,4 +361,38 @@ fn hear(mut out: std::process::ChildStdout, shared: &Shared, run: u64, rate: u32
         }
     }
     shared.complete(run);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paused_player_leaves_no_decoder_behind() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("tone.wav");
+        let ffmpeg = std::env::var_os("MARGINALIA_TEST_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        let made = Command::new(&ffmpeg).args(["-v", "error", "-f", "lavfi", "-i", "sine=d=60"]).arg(&file).status();
+        assert!(made.unwrap().success());
+        let source = Source::open(ffmpeg.as_ref(), &file).unwrap();
+        let output = Output::silent(48000);
+        let shared = Arc::downgrade(&output.shared);
+        let mut player = Player::new(source, Some(output), 0., (64, 36)).unwrap();
+        player.pause();
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // More than a second is waiting, so the decoder waits as well.
+        until("nothing was decoded", &|| shared.upgrade().is_some_and(|shared| shared.full(48000)));
+        let decoder = player.run.decoders[0].clone();
+        drop(player);
+        until("the decoding thread still waits", &|| shared.strong_count() == 0);
+        // `None` would be a process nobody collected.
+        until("ffmpeg was not collected", &|| Arc::strong_count(&decoder) == 1);
+        assert!(decoder.lock().unwrap().try_wait().unwrap().is_some());
+    }
 }

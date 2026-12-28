@@ -60,7 +60,8 @@ pub struct Deck {
 pub struct Video {
     pub id: String,
     pub title: String,
-    pub duration: f64,
+    /// `None` when the file is damaged.
+    pub duration: Option<f64>,
     pub source: Option<String>,
     pub date: Option<String>,
 }
