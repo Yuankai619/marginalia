@@ -23,24 +23,29 @@ pub struct Stage {
     label: SharedString,
     bounds: Bounds<Pixels>,
     origin: Option<Point<f32>>,
-    region: Option<Region>,
+    preview: Option<Region>,
+    selected: Option<Region>,
 }
 
 impl EventEmitter<Region> for Stage {}
 
 impl Stage {
     pub fn new() -> Self {
-        Self { image: None, label: "".into(), bounds: Bounds::default(), origin: None, region: None }
+        Self { image: None, label: "".into(), bounds: Bounds::default(), origin: None, preview: None, selected: None }
     }
 
     pub fn show(&mut self, image: Option<String>, label: String, cx: &mut Context<Self>) {
-        *self =
-            Self { image: image.map(Into::into), label: label.into(), bounds: self.bounds, origin: None, region: None };
+        // A job may refresh this same page. The assistant clears the selection when the page changes.
+        self.image = image.map(Into::into);
+        self.label = label.into();
+        self.origin = None;
+        self.preview = None;
         cx.notify();
     }
 
     pub(super) fn clear_region(&mut self, cx: &mut Context<Self>) {
-        self.region = None;
+        self.selected = None;
+        self.origin = None;
         cx.notify();
     }
 
@@ -93,13 +98,14 @@ impl Render for Stage {
             None => missing(),
         };
         let stage = cx.weak_entity();
+        let region = if self.origin.is_some() { self.preview } else { self.selected };
         let pick = move |event: &MouseUpEvent, stage: &mut Self, cx: &mut Context<Self>| {
             let Some(origin) = stage.origin.take() else {
                 return;
             };
             let region = between(origin, stage.at(event.position));
-            stage.region = (region.w > 0.01 && region.h > 0.01).then_some(region);
-            if let Some(region) = stage.region {
+            if region.w > 0.01 && region.h > 0.01 {
+                stage.selected = Some(region);
                 cx.emit(region);
             }
             cx.notify();
@@ -124,7 +130,7 @@ impl Render for Stage {
                 MouseButton::Left,
                 cx.listener(|stage, event: &MouseDownEvent, _, cx| {
                     stage.origin = Some(stage.at(event.position));
-                    stage.region = None;
+                    stage.preview = None;
                     cx.notify();
                 }),
             )
@@ -132,14 +138,14 @@ impl Render for Stage {
                 if let Some(origin) = stage.origin
                     && event.dragging()
                 {
-                    stage.region = Some(between(origin, stage.at(event.position)));
+                    stage.preview = Some(between(origin, stage.at(event.position)));
                     cx.notify();
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(move |stage, event, _, cx| pick(event, stage, cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(move |stage, event, _, cx| pick(event, stage, cx)))
             .child(slide)
-            .children(self.region.map(|region| {
+            .children(region.map(|region| {
                 div()
                     .id("slide-region")
                     .test_support()
