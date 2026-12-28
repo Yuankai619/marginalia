@@ -127,6 +127,16 @@ pub fn loading(label: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// For what could not be read.
+pub fn retry(id: impl Into<ElementId>, run: impl Fn(&mut Window, &mut App) + 'static) -> Button {
+    outline(id, "再試一次").icon(Icon::new(IconName::RotateCw)).on_click(move |_, window, cx| run(window, cx))
+}
+
+/// Why something did not work, next to what it is about.
+pub fn problem(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
+    div().font_px(13.).text_color(tokens(cx).danger).child(text.into())
+}
+
 /// Nothing here, or something went wrong: an icon, what it is, and what to do about it.
 pub struct Empty {
     icon: IconName,
@@ -239,7 +249,7 @@ pub fn notify_done(text: impl Into<SharedString>, window: &mut Window, cx: &mut 
 
 /// Asks before something that cannot be undone or cut short.
 pub fn confirm(
-    title: &'static str,
+    title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     action: &'static str,
     window: &mut Window,
@@ -250,7 +260,7 @@ pub fn confirm(
 }
 
 pub fn confirm_or(
-    title: &'static str,
+    title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     action: &'static str,
     cancel: &'static str,
@@ -258,18 +268,22 @@ pub fn confirm_or(
     cx: &mut App,
     then: impl Fn(&mut Window, &mut App) + 'static,
 ) {
-    let description = description.into();
+    let (title, description) = (title.into(), description.into());
     let then = std::rc::Rc::new(then);
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let then = then.clone();
-        dialog.confirm().title(title).description(description.clone()).ok_text(action).cancel_text(cancel).on_ok(
-            move |_, window, cx| {
+        dialog
+            .confirm()
+            .title(title.clone())
+            .description(description.clone())
+            .ok_text(action)
+            .cancel_text(cancel)
+            .on_ok(move |_, window, cx| {
                 let then = then.clone();
                 // After the dialog is gone, so that `then` may open another one.
                 window.defer(cx, move |window, cx| then(window, cx));
                 true
-            },
-        )
+            })
     });
 }
 

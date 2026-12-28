@@ -28,8 +28,8 @@ impl Wording {
             label: label.into(),
             placeholder: "".into(),
             action: "儲存".into(),
+            sending: "儲存中…".into(),
             cancel: "取消".into(),
-            failed: "沒有儲存".into(),
         }
     }
 }
@@ -40,8 +40,9 @@ pub struct Wording {
     pub label: SharedString,
     pub placeholder: SharedString,
     pub action: SharedString,
+    /// On the same button while it works.
+    pub sending: SharedString,
     pub cancel: SharedString,
-    pub failed: SharedString,
 }
 
 type Submit<T> =
@@ -56,6 +57,8 @@ struct Prompt<T: 'static> {
     submit: Submit<T>,
     done: Done<T>,
     sending: Option<Task<()>>,
+    /// Stays next to the field.
+    error: Option<SharedString>,
     _events: Subscription,
 }
 
@@ -83,10 +86,9 @@ pub fn open_with<T: Send + 'static>(
     cx: &mut gpui_kit::App,
 ) {
     let title = wording.title.clone();
-    let input = cx.new(|cx| {
-        InputState::new(window, cx).placeholder(wording.placeholder.clone()).default_value(initial.to_owned())
-    });
-    let second = second.map(|(label, value)| (label, cx.new(|cx| InputState::new(window, cx).default_value(value))));
+    let input =
+        cx.new(|cx| limited(window, cx).placeholder(wording.placeholder.clone()).default_value(initial.to_owned()));
+    let second = second.map(|(label, value)| (label, cx.new(|cx| limited(window, cx).default_value(value))));
     let prompt = cx.new(|cx| Prompt {
         second,
         _events: cx.subscribe_in(&input, window, |prompt: &mut Prompt<T>, _, event, window, cx| match event {
@@ -99,6 +101,7 @@ pub fn open_with<T: Send + 'static>(
         submit: Rc::new(submit),
         done: Rc::new(done),
         sending: None,
+        error: None,
     });
     let first = std::cell::Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -107,6 +110,11 @@ pub fn open_with<T: Send + 'static>(
         }
         ui::asking(dialog).title(title.clone()).w(px(420.)).child(prompt.clone())
     });
+}
+
+/// The backend takes titles of up to 200 characters.
+fn limited(window: &mut Window, cx: &mut Context<InputState>) -> InputState {
+    InputState::new(window, cx).validate(|text, _| text.chars().count() <= 200)
 }
 
 impl<T: Send + 'static> Prompt<T> {
@@ -120,6 +128,7 @@ impl<T: Send + 'static> Prompt<T> {
         let Some(request) = (self.submit)(text, second, window, cx) else {
             return;
         };
+        self.error = None;
         self.sending = Some(net::load(window, cx, request, |prompt: &mut Self, result, window, cx| {
             prompt.sending = None;
             match result {
@@ -128,7 +137,7 @@ impl<T: Send + 'static> Prompt<T> {
                     let done = prompt.done.clone();
                     window.defer(cx, move |window, cx| done(value, window, cx));
                 }
-                Err(error) => ui::notify_error(prompt.wording.failed.clone(), error, window, cx),
+                Err(error) => prompt.error = Some(error.to_string().into()),
             }
         }));
         cx.notify();
@@ -146,6 +155,7 @@ fn field(label: &SharedString, input: &Entity<InputState>) -> gpui_kit::Div {
 
 impl<T: Send + 'static> Render for Prompt<T> {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sending = self.sending.is_some();
         let empty = self.input.read(cx).value().trim().is_empty();
         div()
             .flex()
@@ -154,7 +164,7 @@ impl<T: Send + 'static> Render for Prompt<T> {
             .when(!self.wording.description.is_empty(), |form| {
                 form.child(div().font_px(12.5).quiet(cx).child(self.wording.description.clone()))
             })
-            .child(field(&self.wording.label, &self.input))
+            .child(field(&self.wording.label, &self.input).children(self.error.clone().map(|why| ui::problem(why, cx))))
             .children(self.second.as_ref().map(|(label, input)| field(label, input)))
             .child(
                 div()
@@ -166,10 +176,12 @@ impl<T: Send + 'static> Render for Prompt<T> {
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        ui::primary("submit", self.wording.action.clone())
-                            .disabled(empty)
-                            .loading(self.sending.is_some())
-                            .on_click(cx.listener(|prompt, _, window, cx| prompt.send(window, cx))),
+                        ui::primary(
+                            "submit",
+                            if sending { &self.wording.sending } else { &self.wording.action }.clone(),
+                        )
+                        .disabled(empty || sending)
+                        .on_click(cx.listener(|prompt, _, window, cx| prompt.send(window, cx))),
                     ),
             )
     }

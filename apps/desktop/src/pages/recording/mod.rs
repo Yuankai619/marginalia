@@ -6,7 +6,7 @@ mod history;
 mod speakers;
 mod voices;
 
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use gpui_kit::{
@@ -32,9 +32,9 @@ use crate::{
     clock, net,
     player::PlayerView,
     session::{Working, client, session},
-    shell::{self, Route},
+    shell::{self, Crumb, Route},
     theme::tokens,
-    ui::{self, Look as _},
+    ui::{self, Empty, Look as _},
 };
 
 pub(crate) fn queue_path(cx: &App) -> PathBuf {
@@ -76,31 +76,71 @@ impl Library {
     }
 }
 
+/// What the page is opened for.
+pub enum Showing {
+    /// To record into this course, or into a new one.
+    Recorder(Option<String>),
+    Result(String),
+    Voiceprints,
+}
+
 enum View {
     Record,
+    /// The recording with this id is being read.
+    Opening(String),
+    /// Why it could not be read, and the recording when only its result is missing.
+    Unread(String, String, Option<Box<Recording>>),
+    /// Being worked on, or it ended without a result.
+    Progress(Box<Recording>),
     Result(Box<Recording>, Report),
     Voices,
 }
 
+impl View {
+    /// The recording the page is about.
+    fn recording(&self) -> Option<&str> {
+        match self {
+            Self::Opening(id) | Self::Unread(id, ..) => Some(id),
+            Self::Progress(record) | Self::Result(record, _) => Some(&record.id),
+            Self::Record | Self::Voices => None,
+        }
+    }
+}
+
 enum Change {
-    Refresh(&'static str),
+    Refresh(String),
+    /// What is recorded is safe: show what becomes of it.
+    Kept(String),
+    /// The recording itself changed: read it again.
+    Reopen(String, String),
     Report(Box<Recording>, Report, &'static str),
     Samples(String, Vec<VoiceSample>),
     Saved(PathBuf),
 }
 
 enum Form {
-    Move { id: String, title: Entity<InputState>, course: String },
+    Move { title: Entity<InputState>, course: String, course_name: Entity<InputState> },
     Speaker(speakers::Edit),
-    Name { id: String, name: Entity<InputState> },
-    Merge { id: String, into: Option<String> },
+}
+
+/// A person in the voice library as they are being edited.
+struct Profile {
+    name: Entity<InputState>,
+    into: Option<String>,
+    _changes: Subscription,
 }
 
 pub struct RecordingPage {
     focus: FocusHandle,
     queue: Queue,
     library: Library,
+    /// The library was read at least once, or why it was not the last time.
+    loaded: bool,
+    failed: Option<String>,
     view: View,
+    profiles: HashMap<String, Profile>,
+    /// The names the inputs started from.
+    profile_names: HashMap<String, String>,
     form: Option<Form>,
     title: Entity<InputState>,
     course: Option<String>,
@@ -115,16 +155,31 @@ pub struct RecordingPage {
     quit_after_save: bool,
     status: capture::CaptureStatus,
     filter: Option<String>,
-    page: usize,
+    /// Lines of the transcript on the page.
+    shown: usize,
     samples: Option<(String, Vec<VoiceSample>)>,
     player: Option<(Entity<PlayerView>, Subscription)>,
     loading: Option<Task<()>>,
+    looking: Option<Task<()>>,
     request: Option<Task<()>>,
     timer: Option<Task<()>>,
+    _jobs: Subscription,
 }
 
-fn field(value: &str, hint: &'static str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
-    cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(value.to_owned()))
+/// For the name of the next recording.
+fn name_field(window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    let name = limited("", 120, window, cx);
+    name.update(cx, |name, cx| name.set_placeholder("留空會用錄製日期與時間", window, cx));
+    name
+}
+
+fn limited(value: &str, most: usize, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    let state = |window: &mut Window, cx: &mut Context<InputState>| {
+        InputState::new(window, cx)
+            .default_value(value.to_owned())
+            .validate(move |text, _| text.chars().count() <= most)
+    };
+    cx.new(|cx| state(window, cx))
 }
 
 fn row() -> gpui_kit::Div {
@@ -141,7 +196,7 @@ fn date(iso: &str) -> String {
 }
 
 fn choices(
-    id: &'static str,
+    id: impl Into<gpui_kit::ElementId>,
     placeholder: &str,
     options: Vec<(String, String)>,
     selected: Option<&str>,
@@ -185,15 +240,26 @@ pub(super) fn message(error: &anyhow::Error) -> String {
 }
 
 impl RecordingPage {
-    pub fn new(course: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(showing: Showing, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let queue = queue(cx);
+        let (view, course) = match showing {
+            Showing::Recorder(course) => (View::Record, course),
+            Showing::Result(id) => (View::Opening(id), None),
+            Showing::Voiceprints => (View::Voices, None),
+        };
+        // How far the work on a recording is.
+        let jobs = cx.observe(&session(cx), |_, _, cx| cx.notify());
         let mut page = Self {
             focus: cx.focus_handle(),
             queue,
             library: Library::default(),
-            view: View::Record,
+            loaded: false,
+            failed: None,
+            view,
+            profiles: HashMap::new(),
+            profile_names: HashMap::new(),
             form: None,
-            title: field("", "留白使用開始時間", window, cx),
+            title: name_field(window, cx),
             course,
             video: false,
             sources: Vec::new(),
@@ -206,15 +272,18 @@ impl RecordingPage {
             quit_after_save: false,
             status: capture::CaptureStatus::Recording,
             filter: None,
-            page: 0,
+            shown: speakers::LINES,
             samples: None,
             player: None,
             loading: None,
+            looking: None,
             request: None,
             timer: None,
+            _jobs: jobs,
         };
         cx.on_release(|page, cx| page.drop_preview_picture(cx)).detach();
         page.reload(window, cx);
+        page.look(window, cx);
         page.timer = Some(cx.spawn_in(window, async move |this, cx| {
             let mut n = 0u8;
             loop {
@@ -237,6 +306,12 @@ impl RecordingPage {
                                 .any(|r| matches!(r.state, RecordingState::Processing | RecordingState::Recording))
                         {
                             page.reload(window, cx);
+                        }
+                        if n == 0
+                            && page.looking.is_none()
+                            && matches!(&page.view, View::Progress(r) if r.state == RecordingState::Processing)
+                        {
+                            page.look(window, cx);
                         }
                     })
                     .is_err()
@@ -266,22 +341,65 @@ impl RecordingPage {
                             page.course = None;
                         }
                         page.library = lib;
+                        page.loaded = true;
+                        page.failed = None;
+                        page.keep_profiles(window, cx);
                     }
-                    Err(e) => ui::notify_error("無法讀取錄製紀錄", message(&e), window, cx),
+                    Err(e) => page.failed = Some(message(&e)),
                 }
             }));
     }
 
-    fn show(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window, cx);
-        self.preview = None;
-        self.form = None;
-        self.player = None;
-        self.samples = None;
-        self.filter = None;
-        self.page = 0;
-        self.view = view;
-        cx.notify();
+    /// Reads the recording the page is about, and what was made of it.
+    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Some(id)) = (client(cx), self.view.recording().map(str::to_owned)) else { return };
+        let of = id.clone();
+        let work = async move {
+            let record = client.recording(&id).await.map_err(|error| (error, None))?;
+            let report = match record.state {
+                RecordingState::Ready => match client.report(&id).await {
+                    Ok(report) => Some(report),
+                    Err(error) => return Err((error, Some(Box::new(record)))),
+                },
+                _ => None,
+            };
+            Ok((record, report))
+        };
+        self.looking = Some(net::load(window, cx, work, move |page, found, _, cx| {
+            page.looking = None;
+            page.view = match found {
+                Ok((record, Some(report))) => {
+                    page.take_captions(&report, cx);
+                    View::Result(Box::new(record), report)
+                }
+                Ok((record, None)) => View::Progress(Box::new(record)),
+                Err((error, record)) => View::Unread(of, error.to_string(), record),
+            };
+        }));
+    }
+
+    fn take_captions(&self, report: &Report, cx: &mut Context<Self>) {
+        if let Some((player, _)) = &self.player {
+            player.update(cx, |view, cx| view.set_captions(speakers::captions(report), cx));
+        }
+    }
+
+    pub fn crumbs(&self) -> Vec<Crumb> {
+        let here = |label: &'static str| Crumb { label: label.into(), to: None };
+        let recordings = Crumb { label: "錄製".into(), to: Some(Route::Recording(None)) };
+        match self.view {
+            View::Record => vec![here("錄製")],
+            View::Voices => vec![recordings, here("聲紋庫")],
+            _ => vec![recordings, here("錄製結果")],
+        }
+    }
+
+    pub fn actions(&self) -> Vec<gpui_kit::AnyElement> {
+        if matches!(self.view, View::Voices) {
+            return Vec::new();
+        }
+        let button = ui::outline("voices", "聲紋庫").small().icon(IconName::CircleUser);
+        vec![button.on_click(|_, window, cx| shell::go(Route::Voiceprints, window, cx)).into_any_element()]
     }
 
     fn end_work(&mut self, cx: &mut Context<Self>) {
@@ -303,47 +421,48 @@ impl RecordingPage {
         self.working = Some(Working::start("錄製紀錄的變更", cx));
         self.request = Some(net::load(window, cx, work, |page, result, window, cx| {
             page.end_work(cx);
-            if page.form.is_some() {
+            if page.form.is_some() && result.is_ok() {
                 page.focus.focus(window, cx);
+                page.form = None;
             }
             match result {
                 Ok(Change::Refresh(text)) => {
-                    page.form = None;
                     page.samples = None;
                     page.reload(window, cx);
                     ui::notify_done(text, window, cx);
                 }
-                Ok(Change::Report(record, report, text)) => {
-                    if matches!(&page.view, View::Result(r, _) if r.id == record.id) {
-                        if let Some((player, _)) = &page.player {
-                            player.update(cx, |view, cx| view.set_captions(speakers::captions(&report), cx));
-                        }
-                        page.view = View::Result(record, report);
-                        page.form = None;
-                    } else {
-                        page.show(View::Result(record, report), window, cx);
+                Ok(Change::Kept(id)) => {
+                    page.reload(window, cx);
+                    shell::go_on(&cx.entity(), Route::Result(id), window, cx);
+                }
+                Ok(Change::Reopen(id, text)) => {
+                    if !matches!(&page.view, View::Result(..)) {
+                        page.view = View::Opening(id);
                     }
+                    page.look(window, cx);
                     page.reload(window, cx);
                     if !text.is_empty() {
                         ui::notify_done(text, window, cx);
                     }
                 }
-                Ok(Change::Samples(id, samples)) => {
-                    page.form = None;
-                    page.samples = Some((id, samples));
+                Ok(Change::Report(record, report, text)) => {
+                    page.take_captions(&report, cx);
+                    page.view = View::Result(record, report);
+                    page.reload(window, cx);
+                    if !text.is_empty() {
+                        ui::notify_done(text, window, cx);
+                    }
                 }
+                Ok(Change::Samples(id, samples)) => page.samples = Some((id, samples)),
                 Ok(Change::Saved(path)) => ui::notify_done(format!("已儲存至 {}", path.display()), window, cx),
                 Err(error) => {
                     ui::notify_error("操作沒有完成", message(&error), window, cx);
-                    page.form = None;
-                    page.reload(window, cx);
-                    if error.downcast_ref::<marginalia_client::Error>().and_then(|e| e.status()) == Some(409)
-                        && let View::Result(record, _) = &page.view
-                    {
-                        let record = record.clone();
-                        page.show(View::Record, window, cx);
-                        page.open_report(*record, window, cx);
+                    // Consent does not carry over to another try.
+                    if let Some(Form::Speaker(edit)) = &mut page.form {
+                        edit.enroll = false;
                     }
+                    page.samples = None;
+                    page.reload(window, cx);
                 }
             }
         }));
@@ -359,49 +478,112 @@ impl RecordingPage {
     }
 }
 
-impl Render for RecordingPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let home = matches!(self.view, View::Record);
-        let library = matches!(self.view, View::Voices);
-        let title = match &self.view {
-            View::Record => "錄製".to_string(),
-            View::Result(record, _) => record.title.clone(),
-            View::Voices => "聲紋庫".to_string(),
-        };
-        let top = row()
-            .child(div().flex_1().min_w_0().truncate().font_px(26.).strong().child(title))
-            .when(!home, |bar| {
-                bar.child(ui::outline("history", "回到錄製紀錄").disabled(self.busy()).on_click(cx.listener(
-                    |page, _, window, cx| {
-                        page.show(View::Record, window, cx);
-                        page.reload(window, cx);
-                    },
-                )))
+impl RecordingPage {
+    /// The heading of a recording, with what can be done to it.
+    fn title_row(&self, record: &Recording, cx: &Context<Self>) -> gpui_kit::Div {
+        let (edit, course) = (record.clone(), Route::Course(record.course.clone()));
+        row()
+            .child(div().flex_1().min_w(px(200.)).font_px(24.).strong().child(record.title.clone()))
+            .when(matches!(self.view, View::Result(..)) && self.form.is_none(), |bar| {
+                bar.child(
+                    ui::outline("move", "改名或移動")
+                        .icon(IconName::Pencil)
+                        .disabled(self.busy() || !self.loaded)
+                        .on_click(cx.listener(move |page, _, window, cx| page.ask_to_move(&edit, window, cx))),
+                )
             })
-            .when(!library && !self.recording(), |bar| {
-                bar.child(ui::outline("voices", "聲紋庫").disabled(self.busy()).on_click(cx.listener(
-                    |page, _, window, cx| {
-                        page.show(View::Voices, window, cx);
-                        page.reload(window, cx);
-                    },
-                )))
-            });
-        let body = match &self.view {
-            View::Record => div()
+            .child(
+                ui::primary("go-to-course", "前往課程")
+                    .on_click(move |_, window, cx| shell::go(course.clone(), window, cx)),
+            )
+    }
+
+    fn progress(&self, record: &Recording, cx: &Context<Self>) -> gpui_kit::Div {
+        let shared = session(cx);
+        let job = record.job.as_ref().and_then(|id| shared.read(cx).jobs.get(id));
+        match record.state {
+            RecordingState::Failed => {
+                let why = job.and_then(|job| job.error.clone());
+                let (id, url) = (record.id.clone(), record.media_url.clone());
+                let again = ui::primary("process-again", "重新處理").disabled(self.busy()).on_click(cx.listener({
+                    let id = id.clone();
+                    move |page, _, window, cx| {
+                        let Some(client) = client(cx) else { return };
+                        let id = id.clone();
+                        page.submit(window, cx, async move {
+                            client.process_again(&id).await?;
+                            Ok(Change::Reopen(id, String::new()))
+                        });
+                    }
+                }));
+                let download =
+                    url.map(|url| {
+                        ui::outline("download-failed", "下載原始錄製").disabled(self.busy()).on_click(cx.listener(
+                            move |page, _, window, cx| page.save_file(id.clone(), Some(url.clone()), window, cx),
+                        ))
+                    });
+                Empty::failed("這次錄製沒有處理完", why.unwrap_or_else(|| "處理中斷，錄製檔已保留。".into()))
+                    .action(row().justify_center().child(again).children(download))
+                    .render(cx)
+            }
+            RecordingState::Recording => {
+                div().flex().flex_col().items_start().gap_4().child("這次錄製還沒有結束，或中途中斷了。").child(
+                    ui::primary("to-recordings", "前往錄製紀錄復原")
+                        .on_click(|_, window, cx| shell::go(Route::Recording(None), window, cx)),
+                )
+            }
+            _ => div()
                 .flex()
                 .flex_col()
-                .gap_6()
-                .child(self.setup(cx))
-                .when(!self.recording(), |view| view.child(self.history(cx))),
-            View::Result(record, report) => self.report(record, report, cx),
-            View::Voices => self.voices(cx),
-        };
-        let scroller = if home {
-            "recordings"
-        } else if library {
-            "profiles"
-        } else {
-            "report"
+                .gap_3()
+                .child(
+                    job.map(|job| job.message.clone())
+                        .filter(|text| !text.is_empty())
+                        .map_or_else(|| SharedString::from("正在準備錄製檔"), SharedString::from),
+                )
+                .child(crate::jobs::bar("處理進度", job.map_or(0., |job| job.progress), cx))
+                .child("可以先離開，處理完會在錄製紀錄裡。"),
+        }
+    }
+}
+
+impl Render for RecordingPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = |text: &'static str| div().font_px(24.).strong().child(text);
+        let (scroller, body) = match &self.view {
+            View::Record => (
+                "recordings",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .child(title(if self.recording() { "錄製中" } else { "新增錄製" }))
+                    .child(self.setup(cx))
+                    .when(!self.recording(), |view| view.child(self.history(cx))),
+            ),
+            View::Voices => ("profiles", div().child(title("聲紋庫")).child(self.voices(cx))),
+            View::Opening(_) => ("report", div().child(ui::loading("讀取中", cx))),
+            View::Unread(id, why, record) => {
+                let (page, id) = (cx.entity(), id.clone());
+                let again = ui::retry("retry-result", move |window, cx| {
+                    page.update(cx, |page, cx| {
+                        page.view = View::Opening(id.clone());
+                        page.look(window, cx);
+                        cx.notify();
+                    })
+                });
+                let failed = Empty::failed("讀不到這次錄製", why.clone()).action(again).render(cx);
+                ("report", div().children(record.as_ref().map(|record| self.title_row(record, cx))).child(failed))
+            }
+            View::Progress(record) => {
+                let page = div().flex().flex_col().gap_6();
+                ("report", page.child(self.title_row(record, cx)).child(self.progress(record, cx)))
+            }
+            View::Result(record, report) => {
+                let page = div().flex().flex_col().gap_4();
+                let page = page.child(self.title_row(record, cx)).children(self.move_form(record, cx));
+                ("report", page.child(self.report(record, report, cx)))
+            }
         };
         div()
             .track_focus(&self.focus)
@@ -412,19 +594,12 @@ impl Render for RecordingPage {
             .min_h_0()
             .font_px(14.)
             .child(
-                div().id(scroller).flex_1().min_h_0().overflow_y_scroll().child(
-                    div()
-                        .w_full()
-                        .max_w(px(1000.))
-                        .mx_auto()
-                        .px_6()
-                        .py_8()
-                        .flex()
-                        .flex_col()
-                        .gap_5()
-                        .child(top)
-                        .child(body),
-                ),
+                div()
+                    .id(scroller)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(div().w_full().max_w(px(1000.)).mx_auto().px_6().py_8().child(body)),
             )
             .children(self.player.as_ref().map(|(player, _)| player.clone()))
     }

@@ -530,3 +530,134 @@ fn going_back_to_an_older_version_is_said(cx: &mut TestAppContext) {
     }
     driver.close();
 }
+
+/// Of every kind: a choice, two blanks, a text; then more choices, so that the list is longer than the window.
+fn long_quiz(hash: &str) -> String {
+    let choice = |n: usize| {
+        serde_json::json!({"id": format!("q{n}"), "type": "choice", "origin": "new", "prompt": format!("第 {n} 題"), "points": 1,
+            "answer": ["A"], "multiple": false, "options": [{"id": "A", "text": "對"}, {"id": "B", "text": "錯"}]})
+    };
+    let mut questions = vec![
+        choice(1),
+        serde_json::json!({"id": "q2", "type": "fill", "origin": "past", "prompt": "{{1}} 與 {{2}}", "points": 2,
+            "blanks": [["甲"], ["乙"]]}),
+        serde_json::json!({"id": "q3", "type": "short", "origin": "new", "prompt": "為什麼？", "points": 3}),
+    ];
+    questions.extend((4..=30).map(choice));
+    serde_json::json!({"version": 1, "generatedAt": "2026-11-04T00:00:00Z", "hash": hash, "questions": questions})
+        .to_string()
+}
+
+/// Opens the numbers and picks the question at `index`.
+fn jump(driver: &mut Driver, index: usize) {
+    driver.click("answered");
+    driver.click(("go-to-question", index));
+    driver.until("the numbers to go", |window, _| window.try_find(("go-to-question", index)).is_none().then_some(()));
+}
+
+#[gpui_kit::test]
+fn a_question_left_out_is_found_by_its_number(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    make_folder(&dir.path().join("courses"), "筆記", 16);
+    fs::write(dir.path().join("courses/demo/exams/midterm/quiz.json"), long_quiz("one")).unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let quiz = open_quiz(&mut driver, &shell);
+    driver.click("option-q1-0");
+    assert!(!is_there(&mut driver, "option-q28-0"), "it is far below");
+
+    driver.click("answered");
+    driver.until("the numbers", |window, _| window.try_find_by_label("第 1 題，已作答"));
+    assert!(driver.act(|window, _| window.try_find_by_label("第 28 題，未作答")).is_some());
+    driver.act(|window, cx| window.press("escape", cx));
+
+    // It comes to the top with the focus in it, so that the keyboard goes on from there.
+    jump(&mut driver, 27);
+    driver.until("the question", |window, _| window.try_find("option-q28-0"));
+    driver.act(|window, cx| window.press("space", cx));
+    jump(&mut driver, 1);
+    driver.until("the blanks", |window, _| window.try_find("blank-q2-0"));
+    driver.act(|window, cx| window.input("甲", cx));
+    jump(&mut driver, 2);
+    driver.act(|window, cx| window.input("因為", cx));
+    let given = driver.act(|_, cx| quiz.read(cx).paper().0.answers.clone());
+    assert_eq!(given["q28"].list(), ["A"]);
+    assert_eq!(given["q2"].list(), ["甲", ""]);
+    assert_eq!(given["q3"].text(), "因為");
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn looking_at_an_attempt_keeps_the_paper(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    make_folder(&dir.path().join("courses"), "筆記", 16);
+    let (mut driver, shell) = open(dir.path(), cx);
+    let quiz = open_quiz(&mut driver, &shell);
+    driver.click("option-q1-1");
+    driver.click("submit-quiz");
+    driver.click("retry");
+    driver.click("option-q1-0");
+    driver.click("history");
+    driver.until("the attempts", |window, cx| {
+        window.press("down", cx);
+        window.press("enter", cx);
+        window.try_find("retry")
+    });
+    driver.click("retry");
+    driver.until("the paper", |window, _| window.try_find("submit-quiz"));
+    assert_eq!(answers(&mut driver, &quiz), ["A"]);
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn an_exam_keeps_the_decks_it_does_not_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let courses = dir.path().join("courses");
+    make_folder(&courses, "筆記", 16);
+    let file = courses.join("demo/exams/midterm/exam.json");
+    let scope = || {
+        let exam: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        exam["scope"]["decks"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    fs::write(&file, r#"{"title": "期中考", "uid": "bbbb", "scope": {"decks": ["ch1", "gone"]}}"#).unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(exam(Tab::Setup), window, cx));
+    // Nothing picked is not the whole course: it is not saved.
+    driver.click("scope-ch1");
+    driver.act(|_, _| ());
+    driver.click(("type", 0usize));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(scope(), ["ch1", "gone"]);
+    driver.click("scope-ch1");
+    driver.until("the types", |_, _| fs::read_to_string(&file).unwrap().contains("types").then_some(()));
+    assert_eq!(scope(), ["ch1", "gone"]);
+    driver.click(("remove-away", 0usize));
+    driver.until("the whole course", |_, _| scope().is_empty().then_some(()));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn an_upload_can_be_stopped(cx: &mut TestAppContext) {
+    use crate::pages::import::Import;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    // Holds no data, but takes a while to send.
+    let big = dir.path().join("第二週.mp4");
+    fs::File::create(&big).unwrap().set_len(8 << 30).unwrap();
+    driver.act(|window, cx| go(Route::Course("demo".into()), window, cx));
+    driver.until("the course", |window, _| window.try_find("choose"));
+    let import = driver.act(|_, cx| Import::of("demo", gpui_kit::WeakEntity::new_invalid(), cx));
+    driver.act(|window, cx| import.update(cx, |import, cx| import.upload(vec![big], window, cx)));
+    driver.click("cancel-upload");
+    driver.until("another try", |window, _| window.try_find("choose"));
+    driver.act(|_, cx| {
+        assert!(!import.read(cx).busy());
+        assert!(session(cx).read(cx).busy().is_none(), "nothing keeps the app from closing");
+    });
+    let kept = || {
+        let files = fs::read_dir(dir.path().join("courses/demo/materials")).unwrap();
+        files.map(|file| file.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>()
+    };
+    driver.until("nothing of it left", |_, _| (kept() == ["ch1.pdf"]).then_some(()));
+    driver.close();
+}

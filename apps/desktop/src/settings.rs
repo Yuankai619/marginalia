@@ -33,6 +33,8 @@ pub struct Draft {
     pub answers: Answers,
     pub started_at: String,
     pub timer: bool,
+    /// When the countdown was switched on.
+    pub timer_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +61,10 @@ pub struct Settings {
     pub volume: u8,
     /// By `<folder>|exam/<uid>`.
     pub drafts: BTreeMap<String, Draft>,
+    /// Text pasted into an exam's setup and not added yet, by `<folder>|paste/<uid>`.
+    pub pasted: BTreeMap<String, String>,
+    /// Finished jobs whose card was closed; the last few are enough.
+    pub dismissed: Vec<String>,
     /// The first-start check was read and closed.
     pub welcomed: bool,
     pub check_updates: bool,
@@ -83,6 +89,8 @@ impl Default for Settings {
             muted: false,
             volume: 100,
             drafts: BTreeMap::new(),
+            pasted: BTreeMap::new(),
+            dismissed: Vec::new(),
             welcomed: false,
             check_updates: true,
             window: None,

@@ -1,16 +1,18 @@
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::{Focusable as _, component::checkbox::Checkbox};
 use marginalia_client::{Correction, Speaker, Utterance};
 use marginalia_core::time::VideoTime;
 
 use super::*;
 
-const LINES: usize = 80;
+/// Lines shown at first, and added each time.
+pub(super) const LINES: usize = 150;
 
 pub(super) struct Edit {
     speaker: Speaker,
     name: Entity<InputState>,
     role: Entity<InputState>,
-    enroll: bool,
+    pub(super) enroll: bool,
+    _changes: Subscription,
 }
 
 fn correction(speaker: &Speaker, name: String, role: String, enroll: bool, profiles: &[Voiceprint]) -> Correction {
@@ -30,9 +32,8 @@ fn placeholder(name: &str) -> bool {
 fn identification(person: &Speaker) -> &'static str {
     match person.identification.as_str() {
         "automatic" => "聲紋自動辨識",
-        "uncertain" => "辨識結果不確定",
+        "uncertain" if person.suggestion.is_none() => "聲紋比對不確定",
         "manual" if person.voiceprint.is_some() => "已儲存聲紋",
-        "manual" => "已手動確認",
         _ => "",
     }
 }
@@ -43,34 +44,33 @@ pub(super) fn captions(report: &Report) -> Vec<marginalia_client::Line> {
         .iter()
         .map(|line| {
             let mut caption = line.line.clone();
-            caption.text = format!("{}：{}", attribution(report, line), caption.text);
+            let name = speaker_name(report, line).unwrap_or("不確定");
+            caption.text = format!("{name}　{}", caption.text);
             caption
         })
         .collect()
 }
 
+fn speaker_name<'a>(report: &'a Report, line: &Utterance) -> Option<&'a str> {
+    report.speakers.iter().find(|s| Some(&s.id) == line.speaker.as_ref()).map(|person| person.name.as_str())
+}
+
 fn attribution(report: &Report, line: &Utterance) -> String {
-    if let Some(person) = report.speakers.iter().find(|s| Some(&s.id) == line.speaker.as_ref()) {
-        return person.name.clone();
-    }
     match line.uncertain.as_deref() {
-        Some("overlap") => "多人同時說話",
-        Some("short") => "語音太短",
-        _ => "無法判斷",
+        Some("overlap") => "不確定（同時說話）".into(),
+        Some("short") => "不確定（語音過短）".into(),
+        Some(_) => "不確定（歸屬不明）".into(),
+        None => speaker_name(report, line).unwrap_or("不確定").into(),
     }
-    .to_string()
+}
+
+/// What the speaker list and the lines say about this person now.
+fn differs(id: &str, before: &Report, now: &Report) -> bool {
+    let find = |report: &Report| report.speakers.iter().find(|s| s.id == id).cloned();
+    find(before) != find(now)
 }
 
 impl RecordingPage {
-    pub(super) fn open_report(&mut self, record: Recording, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = client(cx) else { return };
-        self.preview = None;
-        self.submit(window, cx, async move {
-            let report = client.report(&record.id).await?;
-            Ok(Change::Report(Box::new(record), report, ""))
-        });
-    }
-
     fn play(&mut self, time: f64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((view, _)) = &self.player {
             view.update(cx, |view, cx| view.go(time, window, cx));
@@ -103,16 +103,25 @@ impl RecordingPage {
 
     fn correct(&mut self, id: String, change: Correction, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = client(cx) else { return };
-        let View::Result(record, _) = &self.view else { return };
-        let record = record.clone();
+        let View::Result(record, before) = &self.view else { return };
+        let (record, before) = (record.clone(), before.clone());
         let text = if matches!(change, Correction::Undo { .. }) {
-            "已復原並移除這份樣本。請檢查其他錄製，先前辨識的姓名不會自動更改。"
+            "已復原確認。請檢查其他錄製中自動辨識的姓名。"
         } else {
-            "已更新說話者"
+            ""
         };
         self.submit(window, cx, async move {
-            let report = client.correct(&record.id, &id, &change).await?;
-            Ok(Change::Report(record, report, text))
+            match client.correct(&record.id, &id, &change).await {
+                Ok(report) => Ok(Change::Report(record, report, text)),
+                // Decided about elsewhere since: show how it is now. Never repeat an enrolment.
+                Err(error) if error.status() == Some(409) => match client.report(&record.id).await {
+                    Ok(report) if differs(&id, &before, &report) => {
+                        Ok(Change::Report(record, report, "說話者資料已變更，已載入最新結果。"))
+                    }
+                    _ => Err(error.into()),
+                },
+                Err(error) => Err(error.into()),
+            }
         });
     }
 
@@ -120,11 +129,8 @@ impl RecordingPage {
         let Some(Form::Speaker(edit)) = &mut self.form else { return };
         let name = edit.name.read(cx).value().trim().to_owned();
         let role = edit.role.read(cx).value().trim().to_owned();
-        if name.is_empty() || name.chars().count() > 120 || role.chars().count() > 40 {
-            return ui::notify_error("請檢查姓名與角色", "姓名請填 1 到 120 個字，角色最多 40 個字。", window, cx);
-        }
-        if edit.enroll && placeholder(&name) {
-            return ui::notify_error("請先更改姓名", "儲存聲紋前，請把預設名稱改成能辨識的姓名。", window, cx);
+        if name.is_empty() || (edit.enroll && placeholder(&name)) {
+            return;
         }
         let id = edit.speaker.id.clone();
         let change = correction(&edit.speaker, name.clone(), role, edit.enroll, &self.library.profiles);
@@ -133,9 +139,9 @@ impl RecordingPage {
             edit.enroll = false;
             let page = cx.entity();
             ui::confirm(
-                "是聲紋庫裡的同一個人嗎？",
-                format!("會把這段聲音的特徵加入「{name}」。如果只是同名，請取消並改用其他名稱。"),
-                "同一人，加入樣本",
+                format!("聲紋庫已有「{name}」，是同一人嗎？"),
+                "這次的聲音會加入既有樣本。",
+                "是同一人，加入",
                 window,
                 cx,
                 move |window, cx| {
@@ -150,34 +156,49 @@ impl RecordingPage {
 
     fn edit_speaker(&self, edit: &Edit, cx: &Context<Self>) -> gpui_kit::Div {
         let busy = self.busy();
+        let name = edit.name.read(cx).value().trim().to_owned();
+        let label = |text: &'static str| div().mb_1p5().font_px(13.).medium().child(text);
+        let role = if edit.speaker.role_inferred { "角色（推測）" } else { "角色" };
         div()
             .flex()
             .flex_col()
             .gap_3()
             .mt_3()
             .child(
-                row()
-                    .child("姓名")
+                div()
+                    .flex()
+                    .gap_3()
                     .child(
                         div()
                             .flex_1()
+                            .child(label("姓名"))
                             .child(Input::new(&edit.name).id("speaker-name").aria_label("姓名").disabled(busy)),
                     )
-                    .child("角色")
-                    .child(div().flex_1().child(Input::new(&edit.role).aria_label("角色").disabled(busy)))
-                    .child(self.cancel(cx))
                     .child(
-                        ui::primary("save-speaker", "儲存")
-                            .disabled(busy)
-                            .on_click(cx.listener(|page, _, window, cx| page.save_speaker(window, cx))),
+                        div()
+                            .flex_1()
+                            .child(label(role))
+                            .child(Input::new(&edit.role).id("speaker-role").aria_label(role).disabled(busy)),
                     ),
             )
+            .children(edit.speaker.suggestion.clone().map(|name| {
+                row().child(
+                    ui::outline("take-suggestion", format!("填入建議姓名「{name}」")).small().disabled(busy).on_click(
+                        cx.listener(move |page, _, window, cx| {
+                            if let Some(Form::Speaker(edit)) = &page.form {
+                                edit.name.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                )
+            }))
             .when(edit.speaker.can_enroll, |form| {
                 form.child(
                     Checkbox::new("enroll")
                         .checked(edit.enroll)
                         .disabled(busy)
-                        .label("已取得本人同意，將聲紋存到本機，供之後的錄製辨識")
+                        .label("已取得本人同意，將聲紋存到本機，供下次錄製辨識")
                         .on_change(cx.listener(|page, checked: &bool, _, cx| {
                             if !page.busy()
                                 && let Some(Form::Speaker(edit)) = &mut page.form
@@ -188,9 +209,20 @@ impl RecordingPage {
                         })),
                 )
             })
-            .when(!edit.speaker.can_enroll && edit.speaker.voiceprint.is_none(), |form| {
-                form.child(hint("單人語音不足，無法儲存聲紋。", cx))
+            .when(!edit.speaker.can_enroll, |form| {
+                form.child(if edit.speaker.voiceprint.is_some() {
+                    "改名只套用到這次錄製。"
+                } else {
+                    "單人語音太短或聲音不一致，無法儲存聲紋。"
+                })
             })
+            .child(
+                row().justify_end().child(self.cancel(cx)).child(
+                    ui::primary("save-speaker", if busy { "儲存中…" } else { "儲存" })
+                        .disabled(busy || name.is_empty() || (edit.enroll && placeholder(&name)))
+                        .on_click(cx.listener(|page, _, window, cx| page.save_speaker(window, cx))),
+                ),
+            )
     }
 
     fn speaker(&self, n: usize, person: &Speaker, cx: &Context<Self>) -> gpui_kit::Div {
@@ -200,28 +232,35 @@ impl RecordingPage {
         let item = person.clone();
         let mut bar = row()
             .child(div().medium().child(person.name.clone()))
-            .child(hint(role, cx))
-            .child(hint(matched, cx))
-            .child(div().flex_1())
-            .child(ui::outline(("edit-speaker", n), "編輯").small().disabled(busy).on_click(cx.listener(
-                move |page, _, window, cx| {
+            .child(div().font_px(13.).child(role))
+            .child(div().font_px(13.).text_color(tokens(cx).brand).child(matched))
+            .child(div().flex_1());
+        if let Some(handle) = person.undo_confirmation.clone() {
+            let id = person.id.clone();
+            let undo = ui::outline(("undo-speaker", n), "復原確認並移除樣本");
+            bar = bar.child(undo.small().disabled(busy).on_click(cx.listener(move |page, _, window, cx| {
+                page.correct(id.clone(), Correction::Undo { undo_confirmation: handle.clone() }, window, cx)
+            })));
+        }
+        bar = bar.child(
+            ui::tool(("edit-speaker", n), IconName::Pencil, format!("編輯{}", person.name)).disabled(busy).on_click(
+                cx.listener(move |page, _, window, cx| {
+                    let name = limited(&item.name, 120, window, cx);
+                    let role = limited(&item.role, 40, window, cx);
+                    role.update(cx, |input, cx| input.set_placeholder("例如：老師", window, cx));
+                    name.read(cx).focus_handle(cx).focus(window, cx);
                     page.form = Some(Form::Speaker(Edit {
+                        _changes: cx.observe(&name, |_, _, cx| cx.notify()),
                         speaker: item.clone(),
-                        name: field(&item.name, "姓名", window, cx),
-                        role: field(&item.role, "角色", window, cx),
+                        name,
+                        role,
+                        // Consent given in an earlier, cancelled edit does not count.
                         enroll: false,
                     }));
                     cx.notify();
-                },
-            )));
-        if let Some(handle) = person.undo_confirmation.clone() {
-            let id = person.id.clone();
-            bar = bar.child(ui::ghost(("undo-speaker", n), "復原確認").small().disabled(busy).on_click(cx.listener(
-                move |page, _, window, cx| {
-                    page.correct(id.clone(), Correction::Undo { undo_confirmation: handle.clone() }, window, cx)
-                },
-            )));
-        }
+                }),
+            ),
+        );
         let mut card = div().card(cx).p_3().child(bar);
         if let Some(Form::Speaker(edit)) = &self.form
             && edit.speaker.id == person.id
@@ -232,30 +271,28 @@ impl RecordingPage {
             card = card.child(
                 row()
                     .mt_2()
-                    .child(format!("可能是「{name}」。確認會把這份聲紋加入本機樣本。"))
-                    .child(
-                        ui::primary(("confirm-speaker", n), "已取得同意，確認並儲存")
-                            .small()
-                            .disabled(busy || !person.can_enroll)
-                            .on_click(cx.listener(move |page, _, window, cx| {
-                                page.correct(
-                                    id.clone(),
-                                    Correction::Confirm { confirm_suggestion: accept.clone(), enroll: true },
-                                    window,
-                                    cx,
-                                )
-                            })),
-                    )
-                    .child(ui::ghost(("reject-speaker", n), "不是這個人").small().disabled(busy).on_click(
+                    .font_px(13.)
+                    .child(format!("可能是「{name}」。加入本機聲紋庫前，請先取得本人同意。"))
+                    .child(ui::primary(("confirm-speaker", n), "確認並加入樣本").small().disabled(busy).on_click(
                         cx.listener(move |page, _, window, cx| {
+                            page.correct(
+                                id.clone(),
+                                Correction::Confirm { confirm_suggestion: accept.clone(), enroll: true },
+                                window,
+                                cx,
+                            )
+                        }),
+                    ))
+                    .child(ui::ghost(("reject-speaker", n), "不是").small().disabled(busy).on_click(cx.listener(
+                        move |page, _, window, cx| {
                             page.correct(
                                 other.clone(),
                                 Correction::Dismiss { dismiss_suggestion: reject.clone() },
                                 window,
                                 cx,
                             )
-                        }),
-                    )),
+                        },
+                    ))),
             );
         }
         card
@@ -263,15 +300,16 @@ impl RecordingPage {
 
     pub(super) fn report(&self, record: &Recording, report: &Report, cx: &Context<Self>) -> gpui_kit::Div {
         let (id, url) = (record.id.clone(), record.media_url.clone());
-        let mut filters = vec![("all".into(), "全部說話者".into()), ("".into(), "無法判斷與重疊語音".into())];
+        let mut filters = vec![("all".into(), "全部發言".into())];
         filters.extend(report.speakers.iter().map(|s| (s.id.clone(), s.name.clone())));
+        filters.push(("".into(), "不確定".into()));
         let selected = self.filter.as_deref().unwrap_or("all");
         let lines = report
             .segments
             .iter()
             .filter(|line| selected == "all" || line.speaker.as_deref().unwrap_or("") == selected);
         let total = lines.clone().count();
-        let table = lines.skip(self.page * LINES).take(LINES).enumerate().map(|(n, line)| {
+        let table = lines.take(self.shown).enumerate().map(|(n, line)| {
             let time = line.line.start;
             div()
                 .flex()
@@ -283,10 +321,18 @@ impl RecordingPage {
                 .child(
                     ui::ghost(("play-line", n), format_time(time))
                         .small()
+                        .icon(IconName::Play)
+                        .accessibility_label(format!("播放 {}", format_time(time)))
                         .on_click(cx.listener(move |page, _, window, cx| page.play(time, window, cx))),
                 )
-                .child(div().w(px(130.)).truncate().pt_1().medium().child(attribution(report, line)))
-                .child(div().flex_1().pt_1().child(line.line.text.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pt_1()
+                        .child(div().font_px(13.).medium().child(attribution(report, line)))
+                        .child(div().mt_1().font_px(15.).line_height(px(27.)).child(line.line.text.clone())),
+                )
         });
         div()
             .flex()
@@ -310,44 +356,29 @@ impl RecordingPage {
                     ),
             )
             .child(heading("說話者"))
+            .when(report.speakers.is_empty(), |view| view.child("沒有足夠的單人語音。"))
             .children(report.speakers.iter().enumerate().map(|(n, s)| self.speaker(n, s, cx)))
-            .child(
-                row()
-                    .mt_3()
-                    .child(heading("逐字稿"))
-                    .child(hint(format!("{total} 段"), cx))
-                    .child(div().flex_1())
-                    .child(choices(
-                        "speaker-filter",
-                        "全部說話者",
-                        filters,
-                        Some(selected),
-                        cx,
-                        |page, key, _, _| {
-                            page.filter = Some(key);
-                            page.page = 0;
-                        },
-                    ))
-                    .when(total > LINES, |r| {
-                        r.child(ui::ghost("prev-lines", "上一頁").disabled(self.page == 0).on_click(cx.listener(
-                            |page, _, _, cx| {
-                                page.page = page.page.saturating_sub(1);
-                                cx.notify();
-                            },
-                        )))
-                        .child(format!("{} / {}", self.page + 1, total.div_ceil(LINES)))
-                        .child(
-                            ui::ghost("next-lines", "下一頁").disabled((self.page + 1) * LINES >= total).on_click(
-                                cx.listener(|page, _, _, cx| {
-                                    page.page += 1;
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                    }),
-            )
+            .child(row().mt_3().child(heading("逐字稿")).child(div().flex_1()).child(choices(
+                "speaker-filter",
+                "全部發言",
+                filters,
+                Some(selected),
+                cx,
+                |page, key, _, _| {
+                    page.filter = Some(key);
+                    page.shown = LINES;
+                },
+            )))
             .child(div().children(table))
-            .when(total == 0, |v| v.child(hint("沒有符合的逐字稿", cx)))
+            .when(total == 0, |v| v.child(div().py_4().child("沒有符合的發言。")))
+            .when(total > self.shown, |v| {
+                v.child(row().child(ui::outline("more-lines", "載入更多發言").on_click(cx.listener(
+                    |page, _, _, cx| {
+                        page.shown += LINES;
+                        cx.notify();
+                    },
+                ))))
+            })
     }
 }
 
@@ -368,7 +399,7 @@ mod tests {
             "segments":[{"start":1.0,"end":2.0,"text":"Hello","speaker":"s1"}]
         })).unwrap();
         assert_eq!(identification(&report.speakers[0]), "已儲存聲紋");
-        assert_eq!(captions(&report)[0].text, "Ada：Hello");
+        assert_eq!(captions(&report)[0].text, "Ada　Hello");
     }
 
     #[test]
@@ -384,7 +415,7 @@ mod tests {
             suggestion: None,
             undo_confirmation: None,
         };
-        let profiles = [Voiceprint { id: "p".into(), name: "Eva".into(), samples: 1 }];
+        let profiles = [Voiceprint { id: "p".into(), name: "Eva".into(), samples: 1, created_at: String::new() }];
         let change = |opt_in| correction(&speaker, "Eva".into(), String::new(), opt_in, &profiles);
         assert!(matches!(change(true),Correction::Enroll{add_to:Some(id),..} if id=="p"));
         assert!(matches!(change(false), Correction::Label { .. }));

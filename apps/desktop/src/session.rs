@@ -66,7 +66,8 @@ pub struct Session {
     pub settings: Settings,
     pub state: State,
     folder: String,
-    /// The newest state of every job seen since the backend started.
+    /// The newest state of every job the backend knows, also of those that ended before it started. Only what happens
+    /// from now on is an event.
     pub jobs: BTreeMap<String, Job>,
     /// Work outside the backend's job list that must not be cut off: agent replies, an export. Named for the user.
     working: Vec<(Weak<()>, &'static str)>,
@@ -192,8 +193,9 @@ impl Session {
                     let client = Client::new(backend.port, backend.token.clone());
                     let asked = client.clone();
                     let old = net::send(async move { asked.jobs().await }).await.unwrap_or_default();
-                    known = old.into_iter().map(|job| job.id).collect();
+                    known = old.iter().map(|job| job.id.clone()).collect();
                     let ready = this.update(cx, |this, cx| {
+                        this.jobs = old.into_iter().map(|job| (job.id.clone(), job)).collect();
                         this.ffmpeg = backend.ffmpeg.clone();
                         this.backend = Some(backend);
                         // The backend makes a new one, which only then has a real path.

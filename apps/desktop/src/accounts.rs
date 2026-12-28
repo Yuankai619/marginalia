@@ -257,6 +257,75 @@ fn menu(cx: &App) -> gpui_kit::Div {
     menu.child(line())
 }
 
+/// Whether Claude, which writes the notes, can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claude {
+    /// The accounts have not answered yet.
+    Asking,
+    Ready,
+    Missing,
+    Unknown,
+}
+
+pub fn claude(cx: &App) -> Claude {
+    let accounts = accounts(cx).read(cx);
+    match &accounts.list {
+        None => Claude::Asking,
+        Some(Err(_)) if accounts.checking => Claude::Asking,
+        Some(Err(_)) => Claude::Unknown,
+        Some(Ok(list)) if list.iter().any(|account| account.provider == "claude" && account.logged_in) => Claude::Ready,
+        Some(Ok(_)) => Claude::Missing,
+    }
+}
+
+/// Before work that needs Claude when nobody is logged in, instead of letting the job fail later.
+pub fn claude_notice(cx: &App) -> Option<gpui_kit::Div> {
+    let t = *tokens(cx);
+    let state = accounts(cx).read(cx);
+    let (text, action) = match claude(cx) {
+        Claude::Asking | Claude::Ready => return None,
+        Claude::Unknown => (
+            format!("還無法確認 Claude 帳號：{}", state.error().unwrap_or_default()),
+            ui::outline("recheck-claude", "重新檢查")
+                .on_click(|_, _, cx| accounts(cx).update(cx, |accounts, cx| accounts.reload(cx))),
+        ),
+        Claude::Missing => (
+            "寫筆記要用你的 Claude 帳號，這台電腦還沒登入。".into(),
+            ui::outline("connect-claude", "連上 Claude").on_click(|_, window, cx| open_connect(window, cx)),
+        ),
+    };
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded(px(8.))
+            .bg(crate::theme::mix(t.warning, t.background, 0.1))
+            .px_3()
+            .py_2p5()
+            .font_px(13.)
+            .child(Icon::new(IconName::CircleAlert).size(px(16.)).text_color(t.warning))
+            .child(div().flex_1().min_w_0().child(text))
+            .child(action.small()),
+    )
+}
+
+struct Connect(gpui_kit::Subscription);
+
+impl gpui_kit::Render for Connect {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = &self.0;
+        connect_view(cx)
+    }
+}
+
+/// The account connection steps, for pages without the assistant panel.
+pub fn open_connect(window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::WindowExt as _;
+    let view = cx.new(|cx| Connect(cx.observe(&accounts(cx), |_, _, cx| cx.notify())));
+    window.open_dialog(cx, move |dialog, _, _| ui::asking(dialog).w(px(440.)).child(view.clone()));
+}
+
 /// How to connect: which accounts are logged in and how to log in to the others.
 pub fn connect_view(cx: &App) -> gpui_kit::Div {
     let t = *tokens(cx);

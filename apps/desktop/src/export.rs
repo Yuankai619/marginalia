@@ -4,15 +4,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
     Styled as _, Subscription, Task, Window,
-    assets::IconName,
     component::{
-        Disableable as _, Icon, Sizable as _, WindowExt as _,
+        Disableable as _, Sizable as _, WindowExt as _,
+        button::Button,
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
     },
@@ -20,10 +19,12 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use marginalia_client::{Client, ExportContents, ExportExclude, ExportOffer, ExportOptions, JobState};
+use marginalia_client::{Client, ExportContents, ExportExclude, ExportOffer, ExportOptions};
 
 use crate::{
-    clock, net,
+    clock,
+    conflict::undo_note,
+    net,
     session::{Working, client},
     theme::tokens,
     ui::{self, Look as _},
@@ -109,15 +110,9 @@ impl From<marginalia_client::Error> for Refused {
     }
 }
 
-/// Has the backend make the site and writes its ZIP into `folder`, never over another file. Returns the file.
-/// `listed`: the videos the user was asked an address for; those of other videos stay as they are.
-pub async fn publish(
-    client: Client,
-    course: String,
-    options: ExportOptions,
-    listed: Vec<String>,
-    folder: PathBuf,
-) -> Result<PathBuf, Refused> {
+/// Has the backend make the site, which goes on as a job of the course. `listed`: the videos the user was asked an
+/// address for; those of other videos stay as they are.
+async fn start(client: Client, course: String, options: ExportOptions, listed: Vec<String>) -> Result<String, Refused> {
     let mut urls = client.course(&course).await?.info.video_urls;
     let before = urls.clone();
     urls.retain(|video, _| !listed.contains(video));
@@ -125,29 +120,75 @@ pub async fn publish(
     if urls != before {
         client.set_video_urls(&course, &urls).await?;
     }
-    let id = match client.start_export(&course, &options).await {
-        Err(error) if error.status() == Some(409) => return Err(Refused::Changed),
-        id => id?,
-    };
-    loop {
-        let jobs = client.jobs().await?;
-        let job = jobs.into_iter().find(|job| job.id == id).ok_or(Refused::Failed("匯出工作不見了".into()))?;
-        match job.state {
-            JobState::Queued | JobState::Running => tokio::time::sleep(Duration::from_millis(300)).await,
-            JobState::Done => break,
-            JobState::Failed | JobState::Cancelled => {
-                return Err(Refused::Failed(job.error.filter(|error| !error.is_empty()).unwrap_or(job.message)));
-            }
-        }
+    match client.start_export(&course, &options).await {
+        Err(error) if error.status() == Some(409) => Err(Refused::Changed),
+        id => Ok(id?),
     }
-    save(client, course, id, folder).await
 }
 
-/// Writes the ZIP of a finished export into `folder`.
+/// Writes the ZIP of a finished export into `folder`, never over another file. It expires once the course no longer
+/// matches what it published.
 async fn save(client: Client, course: String, job: String, folder: PathBuf) -> Result<PathBuf, Refused> {
+    if client.export_offer(&course).await?.latest.is_none_or(|latest| latest.job != job) {
+        return Err(Refused::Changed);
+    }
     let file = free_name(&folder, &course);
     client.download_export(&course, &job, &file).await?;
     Ok(file)
+}
+
+/// The button that saves a finished export where the user wants it.
+pub fn download(course: &str, job: &str) -> Button {
+    let (course, job) = (course.to_owned(), job.to_owned());
+    ui::outline(SharedString::from(format!("download-{job}")), "下載網站（ZIP）").small().on_click(
+        move |_, window, cx| {
+            let (course, job) = (course.clone(), job.clone());
+            let chosen = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("存在這裡".into()),
+            });
+            window
+                .spawn(cx, async move |cx| {
+                    let folder = match chosen.await {
+                        Ok(Ok(Some(folders))) => folders.into_iter().next(),
+                        Ok(Err(error)) => {
+                            let _ = cx.update(|window, cx| ui::notify_error("無法開啟檔案視窗", error, window, cx));
+                            return;
+                        }
+                        _ => None,
+                    };
+                    let Some(folder) = folder else { return };
+                    let Ok(Some((client, working))) =
+                        cx.update(|_, cx| client(cx).map(|client| (client, Working::start("匯出", cx))))
+                    else {
+                        return;
+                    };
+                    let result = net::send(save(client, course, job, folder)).await;
+                    let _ = cx.update(|window, cx| {
+                        working.finish(cx);
+                        match result {
+                            Ok(file) => saved(&file, window, cx),
+                            Err(Refused::Changed) => {
+                                let why = "匯出之後課程內容改過，請重新匯出。";
+                                ui::notify_error("這份網站已經過期", why, window, cx)
+                            }
+                            Err(Refused::Failed(why)) => ui::notify_error("無法下載", why, window, cx),
+                        }
+                    });
+                })
+                .detach();
+        },
+    )
+}
+
+/// There is no browser's list of downloads here, so this says where the file is.
+fn saved(file: &Path, window: &mut Window, cx: &mut App) {
+    let folder = file.parent().unwrap_or(file).to_owned();
+    let text = format!("已存到 {}", file.display());
+    let note = undo_note(text, "打開資料夾", move |_, cx| cx.open_with_system(&folder));
+    window.push_notification(note, cx);
 }
 
 /// `<folder>/<course>-site.zip`, with a number when that exists.
@@ -155,13 +196,6 @@ fn free_name(folder: &Path, course: &str) -> PathBuf {
     let numbered = (2..).map(|n| folder.join(format!("{course}-site-{n}.zip")));
     let mut names = std::iter::once(folder.join(format!("{course}-site.zip"))).chain(numbered);
     names.find(|name| name.symlink_metadata().is_err()).expect("the names do not end")
-}
-
-/// What to write into the folder the user chooses.
-enum Site {
-    New(ExportOptions),
-    /// One made earlier, by its job.
-    Made(String),
 }
 
 struct Form {
@@ -173,13 +207,12 @@ struct Form {
     base: Entity<InputState>,
     /// Where each video can be played by others: its id, title and address.
     urls: Vec<(String, SharedString, Entity<InputState>)>,
-    busy: bool,
+    starting: Option<Task<()>>,
     error: Option<SharedString>,
-    done: Option<PathBuf>,
     subscriptions: Vec<Subscription>,
 }
 
-pub fn open(course: String, title: String, window: &mut Window, cx: &mut App) {
+pub fn open(course: String, window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| {
         let base = cx.new(|cx| InputState::new(window, cx).placeholder("/"));
         let mut form = Form {
@@ -190,16 +223,13 @@ pub fn open(course: String, title: String, window: &mut Window, cx: &mut App) {
             subscriptions: vec![redraw_on_change(&base, cx)],
             base,
             urls: Vec::new(),
-            busy: false,
+            starting: None,
             error: None,
-            done: None,
         };
         form.look(window, cx);
         form
     });
-    window.open_dialog(cx, move |dialog, _, _| {
-        ui::asking(dialog).title(format!("匯出「{title}」")).w(px(520.)).child(form.clone())
-    });
+    window.open_dialog(cx, move |dialog, _, _| ui::asking(dialog).title("匯出網站").w(px(520.)).child(form.clone()));
 }
 
 fn redraw_on_change(input: &Entity<InputState>, cx: &mut Context<Form>) -> Subscription {
@@ -276,70 +306,26 @@ impl Form {
         })
     }
 
-    fn choose(&mut self, site: Site, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt =
-            PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("存在這裡".into()) };
-        let chosen = cx.prompt_for_paths(prompt);
-        cx.spawn_in(window, async move |form, cx| {
-            let result = chosen.await;
-            let _ = form.update_in(cx, |form, window, cx| match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(folder) = paths.into_iter().next() {
-                        form.run(site, folder, window, cx);
-                    }
-                }
-                Ok(Err(error)) => ui::notify_error("無法開啟檔案視窗", error, window, cx),
-                _ => {}
-            });
-        })
-        .detach();
-    }
-
-    fn run(&mut self, site: Site, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = client(cx).filter(|_| !self.busy) else {
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Taken now: this is what the user has read and agreed to.
+        let (Some(options), Some(client), None) = (self.options(cx), client(cx), &self.starting) else {
             return;
         };
-        self.busy = true;
         self.error = None;
-        cx.notify();
-        let working = Working::start("匯出", cx);
         let listed = self.urls.iter().map(|(id, ..)| id.clone()).collect();
-        let course = self.course.clone();
-        let request = net::send(async move {
-            match site {
-                Site::New(options) => publish(client, course, options, listed, folder).await,
-                Site::Made(job) => save(client, course, job, folder).await,
+        let work = start(client, self.course.clone(), options, listed);
+        self.starting = Some(net::load(window, cx, work, |form: &mut Self, result, window, cx| {
+            form.starting = None;
+            match result {
+                Ok(_) => window.close_dialog(cx),
+                Err(Refused::Changed) => {
+                    form.error = Some("課程內容剛剛有變動，上面已經更新。請看過再開始匯出。".into());
+                    form.look(window, cx);
+                }
+                Err(Refused::Failed(why)) => form.error = Some(format!("無法開始：{why}").into()),
             }
-        });
-        // Goes on when the dialog is closed, and tells in a notification then.
-        cx.spawn_in(window, async move |form, cx| {
-            let result = request.await;
-            let _ = cx.update(|window, cx| {
-                working.finish(cx);
-                let Some(form) = form.upgrade() else {
-                    return match result {
-                        Ok(file) => ui::notify_done(format!("匯出完成：{}", file.display()), window, cx),
-                        Err(Refused::Changed) => {
-                            ui::notify_error("沒有匯出", "課程內容剛剛有變動，請再匯出一次。", window, cx)
-                        }
-                        Err(Refused::Failed(why)) => ui::notify_error("匯出失敗", why, window, cx),
-                    };
-                };
-                form.update(cx, |form, cx| {
-                    form.busy = false;
-                    match result {
-                        Ok(file) => form.done = Some(file),
-                        Err(Refused::Changed) => {
-                            form.error = Some("課程內容剛剛有變動，上面已經更新。請看過再開始匯出。".into());
-                            form.look(window, cx);
-                        }
-                        Err(Refused::Failed(why)) => form.error = Some(format!("匯出失敗：{why}").into()),
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
+        }));
+        cx.notify();
     }
 
     fn list(&self, contents: &ExportContents, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -385,41 +371,6 @@ impl Form {
                 ))
             })
     }
-
-    fn finished(file: &Path, cx: &App) -> gpui_kit::Div {
-        let t = *tokens(cx);
-        let folder = file.parent().unwrap_or(file).to_owned();
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .font_px(13.5)
-                    .child(Icon::new(IconName::CircleCheck).size(px(16.)).text_color(t.success))
-                    .child("匯出完成"),
-            )
-            .child(div().rounded(px(6.)).bg(t.muted).px_3().py_2().font_px(12.5).child(file.display().to_string()))
-            .child(
-                div()
-                    .font_px(12.5)
-                    .quiet(cx)
-                    .child("解壓縮後放到靜態網站空間（例如 GitHub Pages）就能看；直接點開 index.html 不會顯示內容。"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(ui::ghost("close-export", "關閉").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(
-                        ui::primary("show-export", "打開資料夾").on_click(move |_, _, cx| cx.open_with_system(&folder)),
-                    ),
-            )
-    }
 }
 
 fn field(label: SharedString, input: &Entity<InputState>, wrong: Option<&'static str>, cx: &App) -> gpui_kit::Div {
@@ -431,11 +382,8 @@ fn field(label: SharedString, input: &Entity<InputState>, wrong: Option<&'static
 
 impl Render for Form {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(file) = &self.done {
-            return Self::finished(file, cx);
-        }
         let t = *tokens(cx);
-        let ready = self.options(cx).is_some();
+        let (ready, starting) = (self.options(cx).is_some(), self.starting.is_some());
         let contents = match &self.offer {
             None => div().font_px(13.).child("正在整理會公開的內容…").into_any_element(),
             Some(Ok(offer)) => {
@@ -464,9 +412,7 @@ impl Render for Form {
                 .gap_2()
                 .font_px(13.)
                 .child(div().flex_1().min_w_0().child(format!("上次匯出：{when}")))
-                .child(ui::outline("save-again", "再存一份").small().disabled(self.busy).on_click(
-                    cx.listener(move |form, _, window, cx| form.choose(Site::Made(latest.job.clone()), window, cx)),
-                ))
+                .child(download(&self.course, &latest.job))
         });
         let bad_base = base_path(&self.base.read(cx).value()).is_none();
         let addresses: Vec<_> = self
@@ -530,15 +476,9 @@ impl Render for Form {
                     .gap_2()
                     .child(ui::ghost("cancel-export", "取消").on_click(|_, window, cx| window.close_dialog(cx)))
                     .child(
-                        ui::primary("choose-export", if self.busy { "匯出中…" } else { "選擇位置並匯出" })
-                            .loading(self.busy)
-                            .disabled(self.busy || !ready)
-                            .on_click(cx.listener(|form, _, window, cx| {
-                                // Taken now: this is what the user has read and agreed to.
-                                if let Some(options) = form.options(cx) {
-                                    form.choose(Site::New(options), window, cx);
-                                }
-                            })),
+                        ui::primary("start-export", if starting { "開始中…" } else { "開始匯出" })
+                            .disabled(starting || !ready)
+                            .on_click(cx.listener(|form, _, window, cx| form.start(window, cx))),
                     ),
             )
     }
@@ -547,7 +487,7 @@ impl Render for Form {
 #[cfg(test)]
 mod tests {
     use marginalia_backend::{Backend, Launch, Runtime, tools};
-    use marginalia_client::ExportedExam;
+    use marginalia_client::{ExportedExam, JobState};
 
     use super::*;
 
@@ -575,7 +515,19 @@ mod tests {
 
         let version = client.export_offer(&course).await.unwrap().version;
         let folder = dir.path().to_owned();
-        let run = |version| publish(client.clone(), course.clone(), options(version), listed.clone(), folder.clone());
+        let run = async |version| {
+            let job = start(client.clone(), course.clone(), options(version), listed.clone()).await?;
+            loop {
+                let jobs = client.jobs().await?;
+                let made = jobs.into_iter().find(|made| made.id == job).unwrap();
+                if made.state.finished() {
+                    assert_eq!(made.state, JobState::Done, "{:?}", made.error);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            save(client.clone(), course.clone(), job, folder.clone()).await
+        };
         let file = run(version.clone()).await.unwrap();
         assert!(std::fs::read(&file).unwrap().starts_with(b"PK"));
         // 「old」was listed and left empty; the address of a video not listed is kept, for when it is restored.
@@ -583,6 +535,7 @@ mod tests {
         assert_eq!(saved.into_keys().collect::<Vec<_>>(), ["gone"]);
 
         let made = client.export_offer(&course).await.unwrap().latest.expect("nothing changed since").job;
+        let old = made.clone();
         let again = save(client.clone(), course.clone(), made, folder.clone()).await.unwrap();
         assert_ne!(again, file);
         assert_eq!(std::fs::read(&again).unwrap(), std::fs::read(&file).unwrap());
@@ -591,6 +544,7 @@ mod tests {
         assert!(matches!(run(version).await, Err(Refused::Changed)));
         let offer = client.export_offer(&course).await.unwrap();
         assert_eq!(offer.latest, None, "the last export is not what the course would publish now");
+        assert!(matches!(save(client.clone(), course.clone(), old, folder.clone()).await, Err(Refused::Changed)));
         let version = offer.version;
         assert_ne!(run(version).await.unwrap(), file, "an earlier export is not replaced");
     }

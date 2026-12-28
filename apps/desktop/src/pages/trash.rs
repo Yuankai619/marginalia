@@ -59,18 +59,23 @@ pub fn deleted(title: String, token: String, changed: Changed, window: &mut Wind
     });
 }
 
+/// What is about to be deleted, and what the question says about it.
+pub struct Doomed {
+    pub title: String,
+    pub description: &'static str,
+    pub action: &'static str,
+}
+
 /// Asks, deletes, and offers to take it back. `changed` runs after the first, `restored` after the second.
 pub fn delete(
-    title: String,
-    what_goes: &'static str,
+    Doomed { title, description, action }: Doomed,
     request: impl Fn(marginalia_client::Client) -> net::Request<marginalia_client::Result<String>> + 'static,
     changed: Changed,
     restored: Changed,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let description = format!("「{title}」{what_goes}30 天內可以從「最近刪除」復原。");
-    ui::confirm("要刪除嗎？", description, "刪除", window, cx, move |window, cx| {
+    ui::confirm(format!("刪除「{title}」？"), description, action, window, cx, move |window, cx| {
         let Some(client) = client(cx) else { return };
         let (request, title) = (request(client), title.clone());
         let (changed, restored) = (changed.clone(), restored.clone());
@@ -82,7 +87,7 @@ pub fn delete(
                         changed(window, cx);
                         deleted(title, token, restored, window, cx);
                     }
-                    Err(error) => ui::notify_error("沒有刪除", error, window, cx),
+                    Err(error) => ui::notify_error("刪除失敗", error, window, cx),
                 });
             })
             .detach();
@@ -188,11 +193,16 @@ impl Render for List {
                 )
             })
             .when(!damaged.is_empty(), |list| {
-                list.child(div().font_px(13.).child(format!(
-                    "有 {} 個項目的紀錄讀不出來，沒辦法從這裡復原。檔案還在課程資料夾的 .trash 裡：{}",
-                    damaged.len(),
-                    damaged.iter().map(|entry| entry.token.as_str()).collect::<Vec<_>>().join("、")
-                )))
+                let tokens = damaged.iter().map(|entry| div().font_px(12.).child(entry.token.clone()));
+                list.child(
+                    div()
+                        .font_px(13.)
+                        .child(format!(
+                            "有 {} 個項目的紀錄讀不出來，沒辦法從這裡復原。檔案還在課程資料夾旁的 .trash 裡：",
+                            damaged.len()
+                        ))
+                        .children(tokens),
+                )
             })
     }
 }

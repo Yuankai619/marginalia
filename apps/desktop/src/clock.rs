@@ -14,6 +14,12 @@ pub fn date_time(iso: &str) -> Option<String> {
     Some(format!("{}/{}/{} {:02}:{:02}", at.year(), at.month(), at.day(), at.hour(), at.minute()))
 }
 
+/// `2026/9/3`.
+pub fn day(iso: &str) -> Option<String> {
+    let at = parse(iso)?;
+    Some(format!("{}/{}/{}", at.year(), at.month(), at.day()))
+}
+
 pub fn time_now() -> String {
     let now = ZonedDateTime::now();
     format!("{:02}:{:02}", now.hour(), now.minute())

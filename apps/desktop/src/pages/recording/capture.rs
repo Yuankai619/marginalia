@@ -142,9 +142,7 @@ impl RecordingPage {
             return ui::notify_error("無法開始錄製", "請在設定的電腦檢查安裝 FFmpeg。", window, cx);
         };
         let title = self.title.read(cx).value().trim().to_owned();
-        if title.chars().count() > 120 {
-            return ui::notify_error("名稱太長", "請輸入 120 個字以內的名稱。", window, cx);
-        }
+
         let Some(preview) = self.preview.take() else { return };
         self.drop_preview_picture(cx);
         self.status = CaptureStatus::Recording;
@@ -237,13 +235,14 @@ impl RecordingPage {
             };
             let gaps = interruptions(active);
             let quit = std::mem::take(&mut self.quit_after_save);
+            let recording = active.record.id.clone();
             self.active = None;
             self.end_work(cx);
             window.set_window_title("Marginalia");
             match res {
                 Ok(_) if quit => shell::quit_after_capture(window, cx),
                 Ok(_) => {
-                    self.title = field("", "留白使用開始時間", window, cx);
+                    self.title = name_field(window, cx);
                     if reason.is_some() || !gaps.is_empty() {
                         let text = format!("已儲存收到的完整分段。{gaps}");
                         window.push_notification(
@@ -253,6 +252,7 @@ impl RecordingPage {
                     } else {
                         ui::notify_done("已儲存，正在整理逐字稿與說話者", window, cx);
                     }
+                    shell::go_on(&cx.entity(), Route::Result(recording), window, cx);
                 }
                 Err(e) => {
                     window.push_notification(
@@ -323,8 +323,9 @@ impl RecordingPage {
             cx,
             move |video, window, cx| page.update(cx, |page, cx| page.mode(video, window, cx)),
         );
-        let mut courses = vec![(String::new(), "自動建立新課程".into())];
+        let mut courses = vec![(String::new(), "開始時建立新課程".into())];
         courses.extend(self.library.courses.iter().map(|c| (c.id.clone(), c.title.clone())));
+        let name = if self.course.is_some() { "錄製名稱" } else { "課程與錄製名稱" };
         let ready = levels.is_some_and(|l| {
             if self.video {
                 l.screen == State::Live && (l.mic == State::Live || l.system == State::Live)
@@ -356,17 +357,17 @@ impl RecordingPage {
             })
             .child(
                 row()
-                    .child("名稱")
-                    .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.title).aria_label("錄製名稱")))
-                    .child("存入")
+                    .child("存入課程")
                     .child(choices(
                         "course",
-                        "自動建立新課程",
+                        "開始時建立新課程",
                         courses,
                         Some(self.course.as_deref().unwrap_or("")),
                         cx,
                         |page, key, _, _| page.course = (!key.is_empty()).then_some(key),
-                    )),
+                    ))
+                    .child(name)
+                    .child(div().flex_1().min_w(px(200.)).child(Input::new(&self.title).id("title").aria_label(name))),
             )
             .children(levels.map(|l| {
                 row()
@@ -377,7 +378,14 @@ impl RecordingPage {
             }))
             .child(
                 row()
-                    .child(hint("錄製前請取得所有參與者同意。", cx))
+                    .child(div().font_px(13.).child(format!(
+                        "錄製前請先取得所有參與者同意。{}",
+                        if self.preview.is_some() {
+                            "請試說一句，確認收到聲音。"
+                        } else {
+                            "測試沒問題就能開始錄製。"
+                        }
+                    )))
                     .child(div().flex_1())
                     .child(
                         ui::outline("probe", if levels.is_some() { "結束測試" } else { "測試音量" })

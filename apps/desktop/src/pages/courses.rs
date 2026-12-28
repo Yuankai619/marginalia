@@ -55,12 +55,12 @@ impl CoursesPage {
     fn create(window: &mut Window, cx: &mut gpui_kit::App) {
         let wording = Wording {
             title: "新增課程".into(),
-            description: "建立後把投影片和上課錄影拖進課程頁，就能開始產生筆記。".into(),
+            description: "".into(),
             label: "課程名稱".into(),
             placeholder: "例如：作業系統".into(),
             action: "建立課程".into(),
+            sending: "建立中…".into(),
             cancel: "取消".into(),
-            failed: "建立課程失敗".into(),
         };
         prompt::open(
             wording,
@@ -94,7 +94,15 @@ impl CoursesPage {
             })
             .collect();
         if shown.is_empty() {
-            return Empty::new(IconName::Search, "找不到符合的課程").description("換個關鍵字試試。").render(cx);
+            let clear = cx.listener(|page, _, window, cx| {
+                page.query.update(cx, |query, cx| {
+                    query.set_value("", window, cx);
+                    query.focus(window, cx);
+                });
+            });
+            return Empty::new(IconName::Search, "找不到符合的課程")
+                .action(ui::outline("clear-search", "清除搜尋").on_click(clear))
+                .render(cx);
         }
         div().grid().grid_cols(3).gap_3().children(shown.into_iter().map(|course| card(course, cx)))
     }
@@ -153,9 +161,27 @@ fn card(course: &Course, cx: &gpui_kit::App) -> impl IntoElement + use<> {
 impl Render for CoursesPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let many = matches!(&self.courses, Some(Ok(courses)) if courses.len() > 3);
+        let any = match &self.courses {
+            Some(Ok(courses)) => !courses.is_empty(),
+            Some(Err(_)) => true,
+            None => false,
+        };
         let content = match &self.courses {
             None => ui::loading("讀取課程", cx),
-            Some(Err(error)) => Empty::failed("無法讀取課程", error.clone()).render(cx).into_any_element(),
+            Some(Err(error)) => {
+                let page = cx.entity();
+                let again = move |window: &mut Window, cx: &mut gpui_kit::App| {
+                    page.update(cx, |page, cx| {
+                        page.courses = None;
+                        page.load(window, cx);
+                        cx.notify();
+                    });
+                };
+                Empty::failed("無法讀取課程", error.clone())
+                    .action(ui::retry("read-again", again))
+                    .render(cx)
+                    .into_any_element()
+            }
             Some(Ok(courses)) => self.list(courses, cx).into_any_element(),
         };
         let page = cx.entity().downgrade();
@@ -176,21 +202,18 @@ impl Render for CoursesPage {
                         .justify_between()
                         .gap_4()
                         .child(
-                            div().child(div().font_px(28.).strong().child("我的課程")).child(
-                                div()
-                                    .mt_1p5()
-                                    .font_px(14.)
-                                    .quiet(cx)
-                                    .child("投影片、上課錄影和逐頁筆記放在一起讀；每句筆記都能跳回老師講到的那一秒。"),
-                            ),
+                            div()
+                                .child(div().font_px(28.).strong().child("我的課程"))
+                                .child(div().mt_1p5().font_px(14.).quiet(cx).child("投影片、錄影和筆記放在一起讀")),
                         )
                         .child(div().flex_1())
                         .child(super::recording::button(None))
-                        .child(
+                        // The empty page has its own, in the middle of it.
+                        .children(any.then(|| {
                             ui::primary("create", "新增課程")
                                 .icon(IconName::Plus)
-                                .on_click(|_, window, cx| Self::create(window, cx)),
-                        ),
+                                .on_click(|_, window, cx| Self::create(window, cx))
+                        })),
                 )
                 .when(many, |page| {
                     page.child(
