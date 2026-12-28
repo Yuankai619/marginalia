@@ -166,6 +166,8 @@ def main() -> None:
             shutil.copy2(ROOT / "apps/desktop/assets/marginalia.png", app)
             for name in ("marginalia.desktop", "install.sh"):
                 shutil.copy2(HERE / name, app)
+            # Last: the list of files that installing copies and removing deletes, and nothing else.
+            run(app / "marginalia-updater", "--record", app)
         archive = args.out / f"marginalia-desktop-{target()}.tar.gz"
         with tarfile.open(archive, "w:gz", compresslevel=6) as tar:
             tar.add(app, app.name)

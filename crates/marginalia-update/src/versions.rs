@@ -543,6 +543,41 @@ fn own_files(folder: &Path) -> Result<Vec<String>, Error> {
     Ok(own)
 }
 
+#[cfg(target_os = "linux")]
+impl Space {
+    /// The user removes the app: every version goes, also the one in use, on the terms of [`Versions::remove`].
+    /// Returns what stays.
+    pub fn remove_all(mut self) -> Result<Vec<PathBuf>, Error> {
+        // First: from here on none of them is started.
+        (self.state.current, self.state.previous) = (None, None);
+        self.save()?;
+        let names: Vec<_> = self.state.versions.iter().map(|entry| entry.name.clone()).collect();
+        let mut left = Vec::new();
+        for name in names {
+            match self.remove(&name) {
+                Ok(()) => {}
+                Err(Error::Unfamiliar(path)) => left.push(path),
+                Err(error) => {
+                    log::warn!("{name}: {error}");
+                    left.push(self.versions.root.join(name));
+                }
+            }
+        }
+        if self.state.versions.is_empty() {
+            for file in [STATE, "updater.log", "lock"] {
+                match fs::remove_file(self.versions.root.join(file)) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                    _ => {}
+                }
+            }
+            if fs::remove_dir(&self.versions.root).is_err() {
+                left.push(self.versions.root.clone());
+            }
+        }
+        Ok(left)
+    }
+}
+
 /// 128 random bits, hex.
 pub(crate) fn new_id() -> String {
     let mut bytes = [0u8; 16];

@@ -111,6 +111,9 @@ pub struct Strings {
     pub quiz_changed: &'static str,
     pub quiz_outdated: &'static str,
     pub reload_quiz: &'static str,
+    old_answers: &'static str,
+    pub use_answers: &'static str,
+    pub drop_answers: &'static str,
     slide: &'static str,
     pub language: &'static str,
     pub back_to_course: &'static str,
@@ -150,6 +153,10 @@ impl Strings {
 
     pub fn slide(&self, n: impl std::fmt::Display) -> String {
         fill(self.slide, n)
+    }
+
+    pub fn old_answers(&self, n: impl std::fmt::Display) -> String {
+        fill(self.old_answers, n)
     }
 
     pub fn answered(&self, done: usize, all: usize) -> String {
@@ -273,6 +280,9 @@ pub const ZH: Strings = Strings {
     quiz_changed: "題目已重新產生，這份紀錄只能檢視。",
     quiz_outdated: "這份模擬考在你作答期間重新產生了，題目已經不同，答案無法交卷。請載入新題目重新開始。",
     reload_quiz: "載入新題目重新開始",
+    old_answers: "這台電腦上有一份還沒交卷的作答（{0} 題），題目和這份相同，但可能是另一個資料夾裡同名的考試。",
+    use_answers: "接著作答",
+    drop_answers: "刪除",
     slide: "第 {0} 頁",
     language: "English",
     back_to_course: "回到課程",
@@ -388,6 +398,9 @@ pub const EN: Strings = Strings {
     quiz_changed: "The questions were regenerated; this attempt is view-only.",
     quiz_outdated: "This mock exam was regenerated while you were answering, so your answers no longer match its questions. Load the new questions and start again.",
     reload_quiz: "Load the new questions",
+    old_answers: "This computer has answers that were not handed in ({0} questions). The questions are the same, but they may be from an exam of the same name in another folder.",
+    use_answers: "Continue with them",
+    drop_answers: "Delete",
     slide: "slide {0}",
     language: "中文",
     back_to_course: "Back to course",

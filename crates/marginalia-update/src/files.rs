@@ -78,6 +78,58 @@ impl Files {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Files {
+    /// Deletes what is listed and unchanged, wherever something else is, and returns what is left.
+    pub fn clear(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut folders = Vec::new();
+        for (path, _) in self.0.iter().filter(|(_, kind)| **kind == Kind::Folder) {
+            // What is in a folder that is a link by now is not ours.
+            let real = path.ancestors().filter(|path| !path.as_os_str().is_empty());
+            if real.into_iter().all(|path| root.join(path).symlink_metadata().is_ok_and(|meta| meta.is_dir())) {
+                folders.push(path.as_path());
+            }
+        }
+        for (path, kind) in self.0.iter().filter(|(_, kind)| **kind != Kind::Folder) {
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let full = root.join(path);
+            if (parent.as_os_str().is_empty() || folders.contains(&parent)) && is(kind, &full) {
+                fs::remove_file(full)?;
+            }
+        }
+        for folder in folders.iter().rev() {
+            match fs::remove_dir(root.join(folder)) {
+                Err(error) if error.kind() != ErrorKind::DirectoryNotEmpty => return Err(error),
+                _ => {}
+            }
+        }
+        self.others(root, |known, path| *known == Kind::Folder && is(known, path))
+    }
+
+    /// Everything below `root` that is not listed or has changed; of a folder that is not listed, only itself.
+    pub fn strangers(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+        self.others(root, is)
+    }
+
+    fn others(&self, root: &Path, ours: impl Fn(&Kind, &Path) -> bool) -> io::Result<Vec<PathBuf>> {
+        let mut others: Vec<PathBuf> = Vec::new();
+        walk(root, Path::new(""), &mut |path, full, _| {
+            let inside = others.last().is_some_and(|other| full.starts_with(other));
+            if !inside && !self.0.get(&path).is_some_and(|known| ours(known, full)) {
+                others.push(full.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(others)
+    }
+}
+
+/// Whether what is at `path` is still `known`.
+#[cfg(target_os = "linux")]
+pub(crate) fn is(known: &Kind, path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| same(known, path, &meta))
+}
+
 /// What an operation has made so far, to take exactly that back when it fails.
 #[derive(Default)]
 pub(crate) struct Made(Vec<PathBuf>);
@@ -137,7 +189,7 @@ fn walk(root: &Path, below: &Path, visit: &mut Visit) -> io::Result<()> {
     Ok(())
 }
 
-fn kind(path: &Path, meta: &fs::Metadata) -> io::Result<Kind> {
+pub(crate) fn kind(path: &Path, meta: &fs::Metadata) -> io::Result<Kind> {
     if meta.is_dir() {
         Ok(Kind::Folder)
     } else if meta.is_file() {

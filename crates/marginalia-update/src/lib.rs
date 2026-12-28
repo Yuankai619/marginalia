@@ -16,6 +16,8 @@ mod files;
 pub mod install;
 mod manifest;
 mod private;
+#[cfg(target_os = "linux")]
+pub mod setup;
 mod versions;
 
 pub use data::{CopyError, copy_data};

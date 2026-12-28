@@ -69,6 +69,17 @@ pub fn copy_data(from: &Path, chosen: &Path) -> Result<PathBuf, CopyError> {
 fn copy(from: &Path, chosen: &Path, made: &mut Made) -> Result<PathBuf, CopyError> {
     let to = if fs::read_dir(chosen)?.next().is_none() { chosen.to_owned() } else { new_folder(chosen, made)? };
     let files = Files::of(from)?;
+    copy_files(&files, from, &to, true, made)?;
+    // Reads both again: what is on the disk is compared, and a change to the original meanwhile is noticed.
+    if Files::of(from)? != files || Files::of(&to)? != files {
+        return Err(CopyError::Differs);
+    }
+    Ok(to)
+}
+
+/// Copies what is listed from one folder to another, which exists. Without `sync` the caller makes sure that it is on
+/// the disk: thousands of small files take long one by one.
+pub(crate) fn copy_files(files: &Files, from: &Path, to: &Path, sync: bool, made: &mut Made) -> io::Result<()> {
     for (path, kind) in &files.0 {
         let (source, target) = (from.join(path), to.join(path));
         match kind {
@@ -84,13 +95,15 @@ fn copy(from: &Path, chosen: &Path, made: &mut Made) -> Result<PathBuf, CopyErro
                 let meta = old.metadata()?;
                 new.set_modified(meta.modified()?)?;
                 new.set_permissions(meta.permissions())?;
-                new.sync_all()?;
+                if sync {
+                    new.sync_all()?;
+                }
             }
-            Kind::Link(to) => {
+            Kind::Link(place) => {
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(to, &target)?;
+                std::os::unix::fs::symlink(place, &target)?;
                 #[cfg(not(unix))]
-                return Err(io::Error::other(format!("{} is a link to {}", source.display(), to.display())).into());
+                return Err(io::Error::other(format!("{} is a link to {}", source.display(), place.display())));
                 #[cfg(unix)]
                 made.add(&target);
             }
@@ -101,11 +114,7 @@ fn copy(from: &Path, chosen: &Path, made: &mut Made) -> Result<PathBuf, CopyErro
     for (path, _) in files.0.iter().filter(|(_, kind)| **kind == Kind::Folder) {
         fs::set_permissions(to.join(path), fs::metadata(from.join(path))?.permissions())?;
     }
-    // Reads both again: what is on the disk is compared, and a change to the original meanwhile is noticed.
-    if Files::of(from)? != files || Files::of(&to)? != files {
-        return Err(CopyError::Differs);
-    }
-    Ok(to)
+    Ok(())
 }
 
 fn new_folder(chosen: &Path, made: &mut Made) -> io::Result<PathBuf> {

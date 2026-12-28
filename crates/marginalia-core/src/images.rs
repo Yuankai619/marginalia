@@ -23,6 +23,12 @@ pub fn file_url(course: &str, parts: &[&str]) -> String {
     url
 }
 
+/// The course a [`file_url`] is about.
+pub fn course_of(url: &str) -> Option<String> {
+    let course = url.strip_prefix("/files/")?.split('/').next()?;
+    Some(percent_encoding::percent_decode_str(course).decode_utf8_lossy().into_owned())
+}
+
 pub fn image_url(source: &ImageSource, src: &str) -> Option<String> {
     match source {
         ImageSource::Note { course, deck } => Some(file_url(course, &["notes", deck, "assets", &asset_name(src)?])),

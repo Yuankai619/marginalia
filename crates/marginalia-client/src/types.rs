@@ -142,6 +142,21 @@ impl Note {
     }
 }
 
+/// A recording made with the web version, as far as an update has to know about it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Recording {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    /// `recording` until it is finished or discarded.
+    pub state: String,
+    /// How many parts have arrived.
+    pub next_chunk: u32,
+    /// Something arrived lately, so its device is still there.
+    pub active: bool,
+}
+
 /// A text as it is saved now, and the name of that text.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]

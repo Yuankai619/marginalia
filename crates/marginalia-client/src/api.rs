@@ -326,6 +326,24 @@ impl Client {
         Self::send(self.request(Method::DELETE, "/api/desktop/pause")).await.map(drop)
     }
 
+    /// Recordings of this computer and of other devices, whatever became of them.
+    pub async fn recordings(&self) -> Result<Vec<Recording>> {
+        self.get("/api/recordings").await
+    }
+
+    /// Ends a recording whose device is gone, with what has arrived. Refused with 409 while it still sends.
+    pub async fn finish_recording(&self, recording: &Recording) -> Result<()> {
+        let path = path!("/api/recordings/{}/finish?force=true", &recording.id);
+        let body = json!({ "chunks": recording.next_chunk });
+        Self::send(self.request(Method::POST, &path).json(&body)).await.map(drop)
+    }
+
+    /// Deletes an unfinished recording whose device is gone.
+    pub async fn discard_recording(&self, recording: &Recording) -> Result<()> {
+        let path = path!("/api/recordings/{}?force=true&pending=true", &recording.id);
+        Self::send(self.request(Method::DELETE, &path)).await.map(drop)
+    }
+
     pub async fn upload_materials(&self, course: &str, files: Vec<UploadFile>) -> Result<Uploaded> {
         self.upload(&path!("/api/courses/{}/upload", course), "files", files).await
     }
