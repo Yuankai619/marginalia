@@ -1,6 +1,7 @@
 use std::{
+    ffi::OsString,
     fs::{self, File},
-    io::{ErrorKind, Read as _, Write as _},
+    io::{ErrorKind, Read as _, Seek as _, Write as _},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -9,68 +10,68 @@ use std::{
 
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
+use tar::EntryType;
 
-use crate::{Error, Release, Source, install::Layout, target};
+use crate::{Error, Release, Source, Versions, install::Layout, private, target};
 
 const MAX_UNPACKED: u64 = 6 * 1024 * 1024 * 1024;
 
-/// A verified new version, unpacked beside the installed one and ready to be exchanged with it.
+/// A verified new version in a folder of its own, ready to be switched to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Staged {
     pub version: semver::Version,
-    /// The unpacked app folder; it has the installed folder's shape.
-    pub app: PathBuf,
-}
-
-/// The working folder: beside the app, so the exchange is a rename on one file system.
-pub fn staging(install: &Path) -> Result<PathBuf, Error> {
-    let name = install.file_name().ok_or_else(|| Error::Manifest("the app folder has no name".into()))?;
-    Ok(install.with_file_name(format!(".{}.update", name.to_string_lossy())))
-}
-
-/// Removes what an earlier update left behind. Never touches the installed app.
-pub fn clean_up(install: &Path) {
-    if let Ok(staging) = staging(install)
-        && staging.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-        && let Err(error) = fs::remove_dir_all(&staging)
-    {
-        log::warn!("could not remove {}: {error}", staging.display());
-    }
+    /// Its name in [`Versions`].
+    pub name: String,
 }
 
 impl Source {
-    /// Downloads, verifies and unpacks `release` for the app installed at `install`. `progress` gets 0..1.
-    /// Any failure removes everything that was written.
+    /// Downloads, verifies and unpacks `release` into a new folder of `versions`. `progress` gets 0..1. The version in
+    /// use stays as it is; any failure removes what was written.
     pub async fn download(
         &self,
         release: &Release,
-        install: &Path,
+        versions: &Versions,
+        running: &Path,
         progress: impl FnMut(f32),
     ) -> Result<Staged, Error> {
-        clean_up(install);
-        let result = self.download_into(release, install, progress).await;
-        if result.is_err() {
-            clean_up(install);
-        }
-        result
+        let mut space = versions.enter(Duration::from_secs(5))?;
+        space.clean(versions.name_of(running).as_deref());
+        let name = space.prepare(&release.version)?;
+        let archive = match self.fetch(release, &versions.root().join(&name), progress).await {
+            Ok(archive) => archive,
+            Err(error) => {
+                space.discard(&name);
+                return Err(error);
+            }
+        };
+        let version = release.version.clone();
+        // Unpacking and the trial run take seconds: keep them off the async threads. The thread also keeps the
+        // versions locked until it is done, whoever stops waiting for it.
+        let (sender, done) = oneshot();
+        thread::spawn(move || {
+            let app = space.versions.app(&name);
+            let result = unpack(archive, &app).and_then(|()| trial_run(&app, &version));
+            let result = result.and_then(|()| Ok(space.finish(&name)?));
+            sender(match result {
+                Ok(()) => Ok(Staged { version, name }),
+                Err(error) => {
+                    space.discard(&name);
+                    Err(error)
+                }
+            });
+        });
+        done.await
     }
 
-    async fn download_into(
-        &self,
-        release: &Release,
-        install: &Path,
-        mut progress: impl FnMut(f32),
-    ) -> Result<Staged, Error> {
+    /// The verified archive, at its start. It has no name in the folder (on Windows: one nobody else can open), so
+    /// what is unpacked is what was checked.
+    async fn fetch(&self, release: &Release, folder: &Path, mut progress: impl FnMut(f32)) -> Result<File, Error> {
         let asset = release.asset().ok_or_else(|| Error::Manifest(format!("nothing for {}", target())))?;
-        let staging = staging(install)?;
-        fs::create_dir(&staging)?;
-        let archive = staging.join("download");
-
         let mut response = self.http.get(self.asset(release, &asset.name)).send().await?;
         if response.status().as_u16() != 200 {
             return Err(Error::Status(response.status().as_u16()));
         }
-        let mut file = File::create_new(&archive)?;
+        let mut file = tempfile::tempfile_in(folder)?;
         let mut hash = Sha256::new();
         let mut received = 0u64;
         loop {
@@ -93,29 +94,12 @@ impl Source {
         if received < asset.size {
             return Err(Error::Interrupted { received, expected: asset.size });
         }
-        file.sync_all()?;
-        drop(file);
         let digest: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
         if !digest.eq_ignore_ascii_case(&asset.sha256) {
             return Err(Error::Damaged("the checksum differs".into()));
         }
-
-        let name = install.file_name().unwrap_or_default().to_owned();
-        let version = release.version.clone();
-        // Unpacking and the trial run take seconds: keep them off the async threads.
-        let (sender, done) = oneshot();
-        thread::spawn(move || {
-            let result = unpack(&archive, &staging.join("unpacked")).and_then(|app| {
-                fs::remove_file(&archive)?;
-                // Bundles are named after the app; keep whatever name the user gave the installed folder.
-                let renamed = staging.join(&name);
-                fs::rename(app, &renamed)?;
-                trial_run(&renamed, &version)?;
-                Ok(Staged { version, app: renamed })
-            });
-            sender(result);
-        });
-        done.await
+        file.rewind()?;
+        Ok(file)
     }
 }
 
@@ -150,28 +134,69 @@ fn oneshot<T: Send + 'static>() -> (impl FnOnce(T) + Send, impl Future<Output = 
     (send, receive)
 }
 
-/// Unpacks a `.tar.gz` holding exactly one folder and returns that folder. The checksum already ties the archive to
-/// the signed manifest; the path checks keep a packaging mistake from writing elsewhere.
-fn unpack(archive: &Path, into: &Path) -> Result<PathBuf, Error> {
+/// Unpacks a `.tar.gz` holding exactly one folder, whose contents become `app`. The checksum already ties the archive
+/// to the signed manifest; the checks here keep a packaging mistake from reaching anything outside `app`.
+fn unpack(archive: File, app: &Path) -> Result<(), Error> {
     let damaged = |error: std::io::Error| Error::Damaged(error.to_string());
-    fs::create_dir(into)?;
-    let mut tar = tar::Archive::new(GzDecoder::new(File::open(archive)?).take(MAX_UNPACKED));
-    tar.set_preserve_permissions(true);
+    private::create(app)?;
+    let mut tar = tar::Archive::new(GzDecoder::new(archive).take(MAX_UNPACKED));
+    let mut bundle: Option<OsString> = None;
+    let mut links = Vec::new();
     for entry in tar.entries().map_err(damaged)? {
         let mut entry = entry.map_err(damaged)?;
         let path = entry.path().map_err(damaged)?.into_owned();
-        if !path.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir)) {
-            return Err(Error::Damaged(format!("unexpected path {}", path.display())));
+        let unexpected = || Error::Damaged(format!("unexpected entry {}", path.display()));
+        let mut parts = path.components().filter(|part| *part != Component::CurDir);
+        let Some(Component::Normal(top)) = parts.next() else {
+            return Err(unexpected());
+        };
+        if *bundle.get_or_insert_with(|| top.to_owned()) != *top {
+            return Err(Error::Damaged("the archive must hold one folder".into()));
         }
-        if !entry.unpack_in(into).map_err(damaged)? {
-            return Err(Error::Damaged(format!("unexpected path {}", path.display())));
+        let inside: PathBuf = parts.collect();
+        if !inside.components().all(|part| matches!(part, Component::Normal(_))) {
+            return Err(unexpected());
+        }
+        let target = app.join(&inside);
+        match entry.header().entry_type() {
+            EntryType::Directory => fs::create_dir_all(&target)?,
+            EntryType::Regular if !inside.as_os_str().is_empty() => {
+                fs::create_dir_all(target.parent().expect("it is inside the app"))?;
+                let mut file = File::create_new(&target)?;
+                std::io::copy(&mut entry, &mut file).map_err(damaged)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let programs = entry.header().mode().map_err(damaged)? & 0o100 != 0;
+                    file.set_permissions(fs::Permissions::from_mode(if programs { 0o755 } else { 0o644 }))?;
+                }
+            }
+            // Made last, so that nothing is ever written through one.
+            EntryType::Symlink if cfg!(unix) && !inside.as_os_str().is_empty() => {
+                links.push((target, entry.link_name().map_err(damaged)?.ok_or_else(unexpected)?.into_owned()));
+            }
+            _ => return Err(unexpected()),
         }
     }
-    let mut folders = fs::read_dir(into)?.collect::<Result<Vec<_>, _>>()?;
-    match (folders.pop(), folders.is_empty()) {
-        (Some(folder), true) if folder.file_type()?.is_dir() => Ok(folder.path()),
-        _ => Err(Error::Damaged("the archive must hold one folder".into())),
+    if bundle.is_none() {
+        return Err(Error::Damaged("the archive is empty".into()));
     }
+    link(&links, app)
+}
+
+/// Makes the symbolic links, all of which have to lead to something inside `app`.
+fn link(links: &[(PathBuf, PathBuf)], app: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    for (path, to) in links {
+        std::os::unix::fs::symlink(to, path)?;
+    }
+    let root = app.canonicalize()?;
+    for (path, to) in links {
+        if to.is_absolute() || !path.canonicalize().is_ok_and(|real| real.starts_with(&root)) {
+            return Err(Error::Damaged(format!("the link {} leads outside the app", path.display())));
+        }
+    }
+    Ok(())
 }
 
 /// Runs `<app> --version`: catches a wrong architecture or a missing library before anything is replaced.
@@ -218,4 +243,79 @@ fn trial_run(app: &Path, version: &semver::Version) -> Result<(), Error> {
         return Err(Error::Unusable(format!("it says it is version {:?}", output.trim())));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn archive(fill: impl FnOnce(&mut tar::Builder<File>)) -> File {
+        let mut tar = tar::Builder::new(tempfile::tempfile().unwrap());
+        fill(&mut tar);
+        let mut plain = tar.into_inner().unwrap();
+        plain.rewind().unwrap();
+        let mut packed = flate2::write::GzEncoder::new(tempfile::tempfile().unwrap(), Default::default());
+        std::io::copy(&mut plain, &mut packed).unwrap();
+        let mut packed = packed.finish().unwrap();
+        packed.rewind().unwrap();
+        packed
+    }
+
+    fn file(tar: &mut tar::Builder<File>, path: &str, mode: u32) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(mode);
+        tar.append_data(&mut header, path, &b"text"[..]).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn symlink(tar: &mut tar::Builder<File>, path: &str, to: &str) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(EntryType::Symlink);
+        header.set_size(0);
+        tar.append_link(&mut header, path, to).unwrap();
+    }
+
+    #[test]
+    fn one_folder_becomes_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        let packed = archive(|tar| {
+            file(tar, "Marginalia/bin/run", 0o4777);
+            file(tar, "Marginalia/data", 0o666);
+            #[cfg(unix)]
+            symlink(tar, "Marginalia/bin/again", "../data");
+        });
+        unpack(packed, &app).unwrap();
+        assert_eq!(fs::read(app.join("bin/run")).unwrap(), b"text");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &str| app.join(path).metadata().unwrap().permissions().mode() & 0o7777;
+            assert_eq!((mode("bin/run"), mode("data")), (0o755, 0o644), "others cannot write, whatever it says");
+            assert_eq!(fs::read(app.join("bin/again")).unwrap(), b"text");
+        }
+        let two = archive(|tar| ["a/x", "b/x"].iter().for_each(|path| file(tar, path, 0o644)));
+        assert!(matches!(unpack(two, &dir.path().join("two")), Err(Error::Damaged(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_cannot_lead_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("private"), "secret").unwrap();
+        let absolute = dir.path().join("private").display().to_string();
+        for (n, to) in [absolute.as_str(), "../private", "../../private", "missing"].into_iter().enumerate() {
+            let packed = archive(|tar| symlink(tar, "Marginalia/link", to));
+            let result = unpack(packed, &dir.path().join(format!("app{n}")));
+            assert!(matches!(result, Err(Error::Damaged(_))), "{to}: {result:?}");
+        }
+        // Nothing is written through a link either.
+        let packed = archive(|tar| {
+            symlink(tar, "Marginalia/out", "..");
+            file(tar, "Marginalia/out/planted", 0o644);
+        });
+        assert!(unpack(packed, &dir.path().join("through")).is_err());
+        assert!(!dir.path().join("planted").exists());
+    }
 }

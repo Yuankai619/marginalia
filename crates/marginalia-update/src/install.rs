@@ -1,6 +1,7 @@
-//! Exchanging the installed app with a staged one, from a separate process (`marginalia-updater`).
+//! Switching to a downloaded version, from a separate process (`marginalia-updater`), and only for good once it works.
 
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -8,10 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Error, Staged, download::staging};
+use crate::{Error, Staged, Versions, versions};
 
-/// Tells the new version where to report that it is up.
+/// Tells the new version where to report that it is up, and [`READY_ID_VARIABLE`] what to write there.
 pub const READY_VARIABLE: &str = "MARGINALIA_UPDATE_READY";
+pub const READY_ID_VARIABLE: &str = "MARGINALIA_UPDATE_READY_ID";
 /// Set for the old version when it is started again after a failed update.
 pub const FAILED_VARIABLE: &str = "MARGINALIA_UPDATE_FAILED";
 
@@ -42,30 +44,24 @@ impl Layout {
     }
 }
 
-/// Starts the updater, which waits for this process to end. The caller quits next.
-pub fn hand_over(staged: &Staged, install: &Path) -> Result<(), Error> {
-    // Run a copy: the folder it comes from is about to be renamed, which Windows refuses while it runs from there.
-    let staging = staging(install)?;
-    let runner = staging.join(format!("updater{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(Layout::of(install).updater, &runner)?;
-    Command::new(&runner)
-        .args(["--pid", &std::process::id().to_string()])
-        .arg("--install")
-        .arg(install)
-        .arg("--staged")
-        .arg(&staged.app)
-        .current_dir(&staging)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(staging.join("updater.log"))?)
-        .spawn()?;
+/// Starts the updater, which waits for this process to end. The caller quits next. `running` is the app folder of this
+/// process; it is started again when the new version does not work.
+pub fn hand_over(staged: &Staged, versions: &Versions, running: &Path) -> Result<(), Error> {
+    let log = fs::File::create(versions.root().join("updater.log"))?;
+    let mut command = Command::new(Layout::of(running).updater);
+    command.args(["--pid", &std::process::id().to_string(), "--name", &staged.name]);
+    command.arg("--root").arg(versions.root()).arg("--old").arg(running);
+    for path in versions.protected() {
+        command.arg("--keep-out").arg(path);
+    }
+    command.current_dir(versions.root()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).spawn()?;
     Ok(())
 }
 
 /// Reports to the updater that this version works. Called once the main window is up.
 pub fn report_ready() {
-    if let Some(file) = std::env::var_os(READY_VARIABLE)
-        && let Err(error) = fs::write(&file, "ok")
+    if let (Some(file), Some(id)) = (std::env::var_os(READY_VARIABLE), std::env::var_os(READY_ID_VARIABLE))
+        && let Err(error) = fs::write(&file, id.as_encoded_bytes())
     {
         log::warn!("could not report to the updater: {error}");
     }
@@ -74,53 +70,83 @@ pub fn report_ready() {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Updated,
-    /// The new version did not come up; the old one is back in place and running.
+    /// The new version did not come up; the old one, still the one in use, is running again.
     RolledBack,
 }
 
-/// The updater's work: wait for `pid`, exchange, start, and undo the exchange unless the new version reports back.
-pub fn run(pid: u32, install: &Path, staged: &Path) -> io::Result<Outcome> {
-    if !wait_for_exit(pid, QUIT_TIMEOUT) {
-        return Err(io::Error::other("the app is still running; nothing was changed"));
-    }
-    replace(install, staged, READY_TIMEOUT)
+/// What the updater was started for.
+pub struct Handover {
+    pub versions: Versions,
+    /// The new version's name in `versions`.
+    pub name: String,
+    /// The app folder that handed over.
+    pub old: PathBuf,
+    pub pid: u32,
+    pub patience: Duration,
 }
 
-fn replace(install: &Path, staged: &Path, patience: Duration) -> io::Result<Outcome> {
-    let ready = staged.with_file_name("ready");
-    let _ = fs::remove_file(&ready);
-    if let Err(error) = exchange(install, staged) {
-        start(install, FAILED_VARIABLE, "1".as_ref())?;
-        return Err(error);
-    }
-    let started = start(install, READY_VARIABLE, ready.as_os_str());
-    let up = match started {
-        Ok(mut child) => {
-            let up = wait_until_ready(&mut child, &ready, patience);
-            if !up {
-                let _ = child.kill();
-                let _ = child.wait();
+impl Handover {
+    /// The updater's command line; `None` when it is not one.
+    pub fn parse(args: impl Iterator<Item = OsString>) -> Option<Self> {
+        let mut args = args;
+        let (mut pid, mut name, mut root, mut old, mut keep_out) = (None, None, None, None, Vec::new());
+        let mut patience = READY_TIMEOUT;
+        while let Some(option) = args.next() {
+            let value = args.next()?;
+            match option.to_str()? {
+                "--pid" => pid = Some(value.to_str()?.parse().ok()?),
+                "--name" => name = Some(value.into_string().ok()?),
+                "--root" => root = Some(PathBuf::from(value)),
+                "--old" => old = Some(PathBuf::from(value)),
+                "--keep-out" => keep_out.push(PathBuf::from(value)),
+                "--patience" => patience = Duration::from_secs(value.to_str()?.parse().ok()?),
+                _ => return None,
             }
-            up
         }
-        Err(error) => {
-            log::error!("the new version did not start: {error}");
-            false
-        }
-    };
-    if up {
-        // `staged` now holds the old version. The new one removes the rest at its next start (clean_up).
-        let _ = fs::remove_dir_all(staged);
-        return Ok(Outcome::Updated);
+        Some(Self { versions: Versions::new(root?, keep_out), name: name?, old: old?, pid: pid?, patience })
     }
-    exchange(install, staged)?;
-    start(install, FAILED_VARIABLE, "1".as_ref())?;
-    Ok(Outcome::RolledBack)
+
+    /// Waits for the app to end, starts the new version, and makes it the one in use when it reports back. Until then
+    /// the old one is: whatever ends this process early, the next start is the old version.
+    pub fn run(&self) -> Result<Outcome, Error> {
+        if !wait_for_exit(self.pid, QUIT_TIMEOUT) {
+            return Err(io::Error::other("the app is still running; nothing was changed").into());
+        }
+        match self.try_new() {
+            Ok(true) => Ok(Outcome::Updated),
+            result => {
+                start(&self.old, &[(FAILED_VARIABLE, "1".into())])?;
+                result.map(|_| Outcome::RolledBack)
+            }
+        }
+    }
+
+    fn try_new(&self) -> Result<bool, Error> {
+        let mut space = self.versions.enter(Duration::from_secs(10))?;
+        let before = self.versions.name_of(&self.old);
+        let app = space.ready(&self.name).ok_or(Error::Damaged("the downloaded version is not there".into()))?;
+        let id = versions::new_id();
+        let ready = self.versions.root().join(&self.name).join(format!("ready-{id}"));
+        let mut child = start(&app, &[(READY_VARIABLE, ready.clone().into()), (READY_ID_VARIABLE, (&id).into())])?;
+        let up = wait_until_ready(&mut child, &ready, &id, self.patience);
+        let _ = fs::remove_file(&ready);
+        let result = if up { space.switch(&self.name, before.clone()).map(|()| true) } else { Ok(false) };
+        if !matches!(result, Ok(true)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            space.discard(&self.name);
+        }
+        space.clean(before.as_deref());
+        Ok(result?)
+    }
 }
 
-fn start(install: &Path, variable: &str, value: &std::ffi::OsStr) -> io::Result<Child> {
-    let mut command = Command::new(Layout::of(install).app);
-    command.env_remove(READY_VARIABLE).env_remove(FAILED_VARIABLE).env(variable, value);
+fn start(app: &Path, variables: &[(&str, OsString)]) -> io::Result<Child> {
+    let mut command = Command::new(Layout::of(app).app);
+    for variable in [READY_VARIABLE, READY_ID_VARIABLE, FAILED_VARIABLE] {
+        command.env_remove(variable);
+    }
+    command.envs(variables.iter().cloned());
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(home) = std::env::home_dir() {
         command.current_dir(home);
@@ -128,58 +154,44 @@ fn start(install: &Path, variable: &str, value: &std::ffi::OsStr) -> io::Result<
     command.spawn()
 }
 
-fn wait_until_ready(child: &mut Child, ready: &Path, patience: Duration) -> bool {
+fn wait_until_ready(child: &mut Child, ready: &Path, id: &str, patience: Duration) -> bool {
+    let reported = || fs::read_to_string(ready).is_ok_and(|text| text == id);
     let deadline = Instant::now() + patience;
     while Instant::now() < deadline {
-        if ready.exists() {
-            return true;
-        }
+        // One that reported and then ended does not work either.
         if !matches!(child.try_wait(), Ok(None)) {
-            return ready.exists();
+            return false;
+        }
+        if reported() {
+            return true;
         }
         thread::sleep(Duration::from_millis(50));
     }
     false
 }
 
-/// Swaps two folders. Linux and macOS do it in one step, so no moment exists without an installed app.
-fn exchange(install: &Path, staged: &Path) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        match renameat_with(CWD, install, CWD, staged, RenameFlags::EXCHANGE) {
-            Ok(()) => return Ok(()),
-            // Not every file system can; fall through to two renames.
-            Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => {}
-            Err(error) => return Err(error.into()),
-        }
+/// Becomes the downloaded version in use when that is newer than this one. Returns when there is none, or when it
+/// does not start: then this version goes on.
+pub fn start_newest(versions: &Versions, own: &semver::Version, running: &Path) {
+    // Started from there already, or by the updater, which decides itself what runs.
+    let decided = [READY_VARIABLE, FAILED_VARIABLE].iter().any(|name| std::env::var_os(name).is_some());
+    if decided || versions.name_of(running).is_some() {
+        return;
     }
-    exchange_by_renaming(install, staged)
-}
-
-fn exchange_by_renaming(install: &Path, staged: &Path) -> io::Result<()> {
-    let aside = staged.with_file_name("previous");
-    retry(|| fs::rename(install, &aside))?;
-    if let Err(error) = retry(|| fs::rename(staged, install)) {
-        retry(|| fs::rename(&aside, install))?;
-        return Err(error);
-    }
-    retry(|| fs::rename(&aside, staged))
-}
-
-/// Windows keeps files locked for a moment after a process ends (and virus scanners hold new ones).
-fn retry(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    let mut left = if cfg!(windows) { 40 } else { 1 };
-    loop {
-        match action() {
-            Ok(()) => return Ok(()),
-            Err(error) if left <= 1 => return Err(error),
-            Err(_) => {
-                left -= 1;
-                thread::sleep(Duration::from_millis(250));
-            }
-        }
-    }
+    let Some(app) = versions.to_start(own) else { return };
+    let mut command = Command::new(Layout::of(&app).app);
+    command.args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    let error = {
+        use std::os::unix::process::CommandExt as _;
+        command.exec()
+    };
+    #[cfg(not(unix))]
+    let error = match command.spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(error) => error,
+    };
+    log::error!("could not start {}: {error}", app.display());
 }
 
 fn wait_for_exit(pid: u32, patience: Duration) -> bool {
@@ -230,73 +242,9 @@ fn running(pid: u32) -> bool {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
-
-    /// An app folder whose program is a script; it logs its name and what the updater told it.
-    fn app(root: &Path, name: &str, script: &str) {
-        let program = Layout::of(root).app;
-        fs::create_dir_all(program.parent().unwrap()).unwrap();
-        fs::write(root.join("name"), name).unwrap();
-        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    fn name(root: &Path) -> String {
-        fs::read_to_string(root.join("name")).unwrap()
-    }
-
-    fn wait_for(path: &Path) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match fs::read_to_string(path) {
-                Ok(text) if !text.is_empty() => return text,
-                _ if Instant::now() > deadline => panic!("{} never appeared", path.display()),
-                _ => thread::sleep(Duration::from_millis(10)),
-            }
-        }
-    }
-
-    #[test]
-    fn a_working_version_replaces_the_old_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (install, staged) = (dir.path().join("app"), dir.path().join("staging/app"));
-        app(&install, "old", "exit 1");
-        app(&staged, "new", "echo ok > \"$MARGINALIA_UPDATE_READY\"; sleep 2");
-        assert_eq!(replace(&install, &staged, Duration::from_secs(10)).unwrap(), Outcome::Updated);
-        assert_eq!(name(&install), "new");
-        assert!(!staged.exists(), "the old version is gone");
-    }
-
-    #[test]
-    fn a_version_that_dies_or_hangs_is_rolled_back() {
-        for script in ["exit 3", "exec sleep 30"] {
-            let dir = tempfile::tempdir().unwrap();
-            let (install, staged) = (dir.path().join("app"), dir.path().join("staging/app"));
-            let seen = dir.path().join("seen");
-            app(&install, "old", &format!("echo \"failed=$MARGINALIA_UPDATE_FAILED\" > '{}'", seen.display()));
-            app(&staged, "new", script);
-            assert_eq!(replace(&install, &staged, Duration::from_secs(1)).unwrap(), Outcome::RolledBack);
-            assert_eq!(name(&install), "old");
-            assert_eq!(wait_for(&seen).trim(), "failed=1", "the old version runs again and knows why");
-        }
-    }
-
-    #[test]
-    fn renaming_undoes_itself_when_the_new_folder_is_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (install, staged) = (dir.path().join("app"), dir.path().join("staging/app"));
-        app(&install, "old", "");
-        fs::create_dir(dir.path().join("staging")).unwrap();
-        assert!(exchange_by_renaming(&install, &staged).is_err());
-        assert_eq!(name(&install), "old");
-        app(&staged, "new", "");
-        exchange_by_renaming(&install, &staged).unwrap();
-        assert_eq!((name(&install).as_str(), name(&staged).as_str()), ("new", "old"));
-    }
 
     #[test]
     fn nothing_changes_while_the_app_still_runs() {

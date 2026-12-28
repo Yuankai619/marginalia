@@ -3,18 +3,21 @@
 //! 1. [`Source::check`] downloads a small manifest and its minisign signature. Nothing in it is read before the
 //!    signature matches the public key built into the app.
 //! 2. [`Source::download`] fetches this platform's archive, checks size and SHA-256 against the manifest, unpacks
-//!    it beside the installed app and runs the new binary once.
-//! 3. The app starts `marginalia-updater` ([`install`]) and quits. The updater exchanges the two folders, starts
-//!    the new version, and puts the old one back unless the new one reports that it came up.
+//!    the checked bytes into a new folder of [`Versions`] and runs the new program once.
+//! 3. The app starts `marginalia-updater` ([`install`]) and quits. The updater starts the new version and, once that
+//!    reports that it came up, makes it the one in use by replacing one small file. Otherwise the old one goes on.
 //!
-//! The installed folder is not touched before step 3, and user data lives elsewhere.
+//! No installed file is ever changed, and nothing outside the versions' own folder is written or deleted.
 
 mod download;
 pub mod install;
 mod manifest;
+mod private;
+mod versions;
 
-pub use download::{Staged, clean_up};
+pub use download::Staged;
 pub use manifest::{Asset, Release};
+pub use versions::Versions;
 
 use std::time::Duration;
 
@@ -37,7 +40,13 @@ pub enum Error {
     Damaged(String),
     #[error("the new version does not start on this computer: {0}")]
     Unusable(String),
-    #[error("cannot write beside the installed app: {0}")]
+    #[error("other people can change what is in {0}")]
+    Shared(std::path::PathBuf),
+    #[error("the folder for new versions and {0} are inside one another")]
+    Overlap(std::path::PathBuf),
+    #[error("another update is under way")]
+    Busy,
+    #[error("cannot write the new version: {0}")]
     Io(#[from] std::io::Error),
 }
 

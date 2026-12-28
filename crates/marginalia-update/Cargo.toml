@@ -10,8 +10,14 @@ publish.workspace = true
 name = "marginalia-updater"
 path = "src/main.rs"
 
+# Its own main: the test program also plays the app that is updated.
+[[test]]
+name = "switch"
+harness = false
+
 [dependencies]
 flate2 = "1"
+getrandom = "0.4"
 log.workspace = true
 minisign-verify = "0.3"
 reqwest = { workspace = true, features = ["stream", "system-proxy"] }
@@ -20,15 +26,24 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
+tempfile.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 minisign = "0.11"
-tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs", "process"] }

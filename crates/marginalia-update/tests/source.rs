@@ -6,13 +6,14 @@ use std::{
     fs,
     io::{Read as _, Write as _},
     net::TcpListener,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
 };
 
 use flate2::{Compression, write::GzEncoder};
-use marginalia_update::{Error, Source, install::Layout, target};
+use marginalia_update::{Error, Source, Versions, install::Layout, target};
 use minisign::{KeyAlgorithm, KeyPair};
 use semver::Version;
 use sha2::{Digest as _, Sha256};
@@ -101,9 +102,9 @@ fn archive(version: &str) -> Vec<u8> {
     tar.into_inner().unwrap().finish().unwrap()
 }
 
-/// An installed app and the user data beside it, with a check that neither changed.
+/// An installed app, the user's notes beside it, and an empty place for new versions.
 struct Installed {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     root: PathBuf,
 }
 
@@ -113,35 +114,59 @@ impl Installed {
         let root = dir.path().join("marginalia");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("marginalia"), "the installed version").unwrap();
-        fs::write(dir.path().join("notes.md"), "使用者的筆記").unwrap();
-        Self { _dir: dir, root }
+        fs::create_dir(dir.path().join("courses")).unwrap();
+        fs::write(dir.path().join("courses/notes.md"), "使用者的筆記").unwrap();
+        Self { dir, root }
     }
 
+    fn versions(&self) -> Versions {
+        Versions::new(self.dir.path().join("versions"), vec![self.dir.path().join("courses")])
+    }
+
+    /// Nothing changed and nothing is left behind.
     fn assert_untouched(&self) {
         assert_eq!(fs::read_to_string(self.root.join("marginalia")).unwrap(), "the installed version");
-        assert_eq!(fs::read_to_string(self.root.with_file_name("notes.md")).unwrap(), "使用者的筆記");
-        let mut names: Vec<_> =
-            fs::read_dir(self.root.parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-        names.sort();
-        assert_eq!(names, ["marginalia", "notes.md"], "nothing is left behind");
+        assert_eq!(fs::read_to_string(self.dir.path().join("courses/notes.md")).unwrap(), "使用者的筆記");
+        assert_eq!(names(&self.dir.path().join("versions")), ["lock", "state.json"]);
+        assert_eq!(self.versions().to_start(&CURRENT), None);
     }
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    let entries = fs::read_dir(folder).unwrap();
+    let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
 }
 
 const CURRENT: Version = Version::new(0, 1, 0);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_release_is_downloaded_and_staged() {
+    // The usual one on many Linux systems: people in the same group can write new files.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o002));
     let releases = Releases::start();
     releases.publish("0.2.0", &archive("0.2.0"));
     let release = releases.source().check(&CURRENT).await.unwrap().expect("0.2.0 is newer");
     assert_eq!((release.version.to_string().as_str(), release.notes.as_str()), ("0.2.0", "修正"));
 
     let installed = Installed::new();
+    let versions = installed.versions();
     let mut seen = 0.0;
-    let staged = releases.source().download(&release, &installed.root, |fraction| seen = fraction).await.unwrap();
+    let download = releases.source();
+    let watch = |fraction| {
+        seen = fraction;
+        // While it downloads, nobody else can enter the folder, and the archive has no name in it.
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let new = names(versions.root()).into_iter().find(|name| name.starts_with("0.2.0-")).unwrap();
+        assert_eq!((mode(versions.root()), mode(&versions.root().join(&new))), (0o700, 0o700));
+        assert_eq!(names(&versions.root().join(new)), ["id"]);
+    };
+    let staged = download.download(&release, &versions, &installed.root, watch).await.unwrap();
     assert_eq!(seen, 1.0);
-    assert!(Layout::of(&staged.app).app.is_file());
-    marginalia_update::clean_up(&installed.root);
+    assert!(versions.root().join(&staged.name).join("id").is_file());
+    assert_eq!(versions.to_start(&CURRENT), None, "downloaded is not in use");
+    versions.clean(&installed.root).unwrap();
     installed.assert_untouched();
 }
 
@@ -184,24 +209,24 @@ async fn damaged_and_interrupted_downloads_leave_the_app_alone() {
     let mut damaged = good.clone();
     damaged[good.len() / 2] ^= 1;
     releases.put(path, damaged);
-    let result = releases.source().download(&release, &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await;
     assert!(matches!(result, Err(Error::Damaged(_))), "{result:?}");
     installed.assert_untouched();
 
     let half = good[..good.len() / 2].to_vec();
     releases.files.lock().unwrap().insert(path.into(), Reply { length: good.len(), body: half });
-    let result = releases.source().download(&release, &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await;
     assert!(matches!(result, Err(Error::Interrupted { .. })), "{result:?}");
     installed.assert_untouched();
 
     releases.files.lock().unwrap().remove(path);
-    let result = releases.source().download(&release, &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await;
     assert!(matches!(result, Err(Error::Status(404))), "{result:?}");
     installed.assert_untouched();
 
     // The same release works once the source is healthy again.
     releases.put(path, good);
-    assert!(releases.source().download(&release, &installed.root, |_| {}).await.is_ok());
+    assert!(releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -210,7 +235,20 @@ async fn a_program_that_does_not_run_or_is_mislabelled_is_refused() {
     releases.publish("0.2.0", &archive("0.1.5"));
     let release = releases.source().check(&CURRENT).await.unwrap().unwrap();
     let installed = Installed::new();
-    let result = releases.source().download(&release, &installed.root, |_| {}).await;
+    let result = releases.source().download(&release, &installed.versions(), &installed.root, |_| {}).await;
     assert!(matches!(result, Err(Error::Unusable(_))), "{result:?}");
     installed.assert_untouched();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn courses_where_new_versions_go_stop_the_update() {
+    let releases = Releases::start();
+    releases.publish("0.2.0", &archive("0.2.0"));
+    let release = releases.source().check(&CURRENT).await.unwrap().unwrap();
+    let installed = Installed::new();
+    let courses = installed.dir.path().join("courses");
+    let versions = Versions::new(courses.join("versions"), vec![courses.clone()]);
+    let result = releases.source().download(&release, &versions, &installed.root, |_| {}).await;
+    assert!(matches!(result, Err(Error::Overlap(_))), "{result:?}");
+    assert_eq!(names(&courses), ["notes.md"]);
 }
