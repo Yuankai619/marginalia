@@ -242,6 +242,54 @@ test("saving a copy leaves an original that was typed on since", async () => {
   assert.equal(one.keptDraft(["since"]).markdown, "甲乙");
   assert.equal(await first.save(), "conflict");
 });
+test("an open tab stores its text again when a changed copy of it was saved", async () => {
+  const note = server();
+  const one = await openTab({ locks: false });
+  const first = one.editor();
+  first.start(note.target("open"), note.now);
+  first.change("甲的原稿");
+  const two = await openTab({ locks: false });
+  const second = two.editor();
+  const offered = await second.restore(note.target("open"), note.now);
+  second.accept(note.target("open"), note.now, offered);
+  second.change("乙改過的");
+  assert.equal(await second.save(), "saved");
+  first.keepAgain(); // what the browser's storage event does
+  assert.equal(one.keptDraft(["open"]).markdown, "甲的原稿");
+  assert.equal(await first.save(), "conflict");
+  // Nothing typed, nothing stored.
+  second.keepAgain();
+  assert.equal(two.keptDraft(["open"]), null);
+});
+test("text whose place is gone moves to a new one", async () => {
+  const { editor, keptDraft, keepDraft, draftsUnder } = await openTab();
+  const note = server();
+  const session = editor();
+  keepDraft(["book", "uid", 4], { markdown: "第四節", base: "舊", version: "v1" });
+  keepDraft(["book", "uid-2", 9], { markdown: "別本", base: "", version: null });
+  assert.deepEqual(draftsUnder(["book", "uid"]), ["4"]);
+  note.now = null;
+  await session.restore(note.target("book", "uid", 4), { markdown: "", version: null });
+  assert.equal(session.move(note.target("book", "uid", 3)), true);
+  assert.deepEqual(draftsUnder(["book", "uid"]), ["3"]);
+  assert.equal(await session.save(), "saved");
+  assert.equal(note.now.markdown, "第四節");
+  assert.deepEqual(draftsUnder(["book", "uid"]), []);
+  // The same number can be free again: then only what it was written on is forgotten.
+  note.now = null;
+  session.start(note.target("book", "uid", 3), { markdown: "舊的", version: "v7" });
+  session.change("改過的");
+  assert.equal(session.move(note.target("book", "uid", 3)), true);
+  assert.equal(keptDraft(["book", "uid", 3]).version, null);
+  assert.equal(await session.save(), "saved");
+  // Never over other unsaved text.
+  session.start(note.target("book", "uid", 5), { markdown: "", version: null });
+  session.change("第五節");
+  keepDraft(["book", "uid", 3], { markdown: "先來的", base: "", version: null });
+  assert.equal(session.move(note.target("book", "uid", 3)), false);
+  assert.equal(keptDraft(["book", "uid", 3]).markdown, "先來的");
+  assert.equal(keptDraft(["book", "uid", 5]).markdown, "第五節");
+});
 test("a copy never replaces what is being typed", async () => {
   const { editor } = await openTab();
   const note = server();

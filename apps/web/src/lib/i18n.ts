@@ -99,6 +99,8 @@ const zh = {
   elsewhere: "這裡有還沒儲存的修改",
   elsewhereHint: "可能還開在另一個分頁。",
   continueHere: "在這裡接著改",
+  sectionMoved: "講義變短了，你沒儲存的這節接在最後",
+  sectionMovedHint: "確認內容後再儲存。",
   newerDraft: "你已經又改過這份內容，所以沒有換掉。",
   notBackedUp: "還沒儲存，瀏覽器無法備份草稿，離開前請先儲存",
   unsaved: "還沒儲存",
@@ -267,6 +269,9 @@ const en: typeof zh = {
   elsewhere: "There are unsaved changes here",
   elsewhereHint: "They may still be open in another tab.",
   continueHere: "Continue here",
+  sectionMoved:
+    "The handout got shorter, so your unsaved section is now the last",
+  sectionMovedHint: "Check it, then save.",
   newerDraft: "You have changed this again since, so it was not replaced.",
   notBackedUp:
     "Not saved, and the browser cannot back up your draft. Save before you leave",
