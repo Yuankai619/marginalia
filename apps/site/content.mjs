@@ -136,13 +136,13 @@ export const zh = {
     {
       scene: "record",
       title: "上課當場錄音",
-      text: "想專心聽課的學生，先徵得老師同意，用筆電錄下來。下課後就有逐字稿，老師和同學的話分開列。只錄聲音不會對應到投影片，要對應就連畫面一起錄。錄製目前只有網頁版。",
+      text: "想專心聽課的學生，先徵得老師同意，用筆電錄下來。下課後就有逐字稿，老師和同學的話分開列。只錄聲音不會對應到投影片，要對應就連畫面一起錄。網頁版和桌面版都能錄。",
       alt: "新增錄製的畫面，可以選「只錄麥克風」或「畫面與聲音」。",
     },
     {
       scene: "meeting",
       title: "在 Google Meet 或 Teams 開會",
-      text: "開會的人想留下紀錄，又不想請機器人加入會議。用瀏覽器開會，分享那個分頁並勾選分頁音訊，就能一起錄下兩邊的聲音。電腦版 Chrome 和 Edge 最穩定，桌面版還不能錄。",
+      text: "開會的人想留下紀錄，又不想請機器人加入會議。桌面版可以直接錄螢幕、電腦的聲音和麥克風，其他程式的聲音也可能錄進去。用網頁版就分享會議分頁並勾選分頁音訊，電腦版 Chrome 和 Edge 最穩定。",
       alt: "錄製前的測試，麥克風和共享聲音各有一個音量表。",
     },
     {
@@ -181,7 +181,8 @@ export const zh = {
         "分辨說話者和比對聲紋都在本機執行，聲紋不會送給 Claude 或 Codex，也不會放進匯出的網站。聲紋庫裡可以隨時刪除。",
       ],
     ],
-    limit: "錄製目前在網頁版，桌面版還沒有這個畫面。錄製前請先取得所有人同意。",
+    limit:
+      "網頁版和桌面版都能錄。桌面版的錄製在 Linux 上操作過，macOS 和 Windows 還沒在實機測過。錄製前請先取得所有人同意。",
     try: "試著幫說話者改名",
     library: "看聲紋庫",
   },
@@ -336,13 +337,13 @@ export const en = {
     {
       scene: "record",
       title: "Recording a lecture in the room",
-      text: "You’d rather listen than type. With the teacher’s permission, record on your laptop. Afterwards the transcript separates the teacher from the students. Sound alone can’t be matched to slides, so record the screen too if you need that. Recording is in the web app only for now.",
+      text: "You’d rather listen than type. With the teacher’s permission, record on your laptop. Afterwards the transcript separates the teacher from the students. Sound alone can’t be matched to slides, so record the screen too if you need that. Both the web and desktop apps can record.",
       alt: "The new recording screen, with a choice of microphone only or screen and sound.",
     },
     {
       scene: "meeting",
       title: "Meeting on Google Meet or Teams",
-      text: "You want a record of the call without inviting a bot. Join from the browser, share that tab and tick its audio option to capture both sides. Chrome and Edge on a computer work best. The desktop app can’t record yet.",
+      text: "You want a record of the call without inviting a bot. The desktop app records your screen, computer audio and microphone directly, and may pick up sound from other programs. In the web app, share the meeting tab and tick its audio option. Chrome and Edge on a computer work best.",
       alt: "The sound check before recording, with one meter for the microphone and one for the call.",
     },
     {
@@ -382,7 +383,7 @@ export const en = {
       ],
     ],
     limit:
-      "Recording is in the web app for now. The desktop app doesn’t have it yet. Get everyone’s consent before you record.",
+      "Both the web and desktop apps can record. We’ve used desktop recording on Linux, but haven’t tested it on physical macOS or Windows devices. Get everyone’s consent before you record.",
     try: "Try naming a speaker",
     library: "See the voiceprint library",
   },
