@@ -950,6 +950,13 @@ async function exportWithoutVideo(browser, base) {
   console.log('PASS export after a recording with a public address was deleted; its address is kept for a restore');
  } finally {await context.close();}
 }
+// Pause the next response until the test has interacted with the page in its pending state.
+async function holdResponse(page,url) {
+ let send;
+ const waiting=new Promise(resolve=>{send=resolve;});
+ await page.route(url,async route=>json(route,await waiting),{times:1});
+ return send;
+}
 // Recording pages: questions are asked in the page, everything works by keyboard and fits a phone.
 async function recordingPages(browser, base) {
  for(const options of [{},{viewport:{width:375,height:667},hasTouch:true,isMobile:true}]){
@@ -960,7 +967,7 @@ async function recordingPages(browser, base) {
    const item={id,course:'fixture',title:'第一次討論',kind:'audio',format:'webm',createdAt:meta.updatedAt,state:'ready',nextChunk:3,bytes:10,job:null,video:'rec-'+id,mediaUrl:null};
    let items=[item,{...item,id:'b'.repeat(32),title:'失敗的錄製',state:'failed',job:'job-1'}];
    let people=[{id:'p1',name:'測試講師',createdAt:meta.updatedAt,samples:1},{id:'p2',name:'測試學生',createdAt:meta.updatedAt,samples:1}];
-   const result={speakers:[{id:'s1',name:'說話者 1',role:'老師',roleInferred:true,match:'unknown',voiceprint:null,canEnroll:true}],segments:[{start:1,end:3,text:'合成發言',speaker:'s1',uncertain:null}]};
+   const result={speakers:[{id:'s1',name:'說話者 1',role:'老師',roleInferred:true,match:'uncertain',suggestion:'測試講師',voiceprint:null,canEnroll:true}],segments:[{start:1,end:3,text:'合成發言',speaker:'s1',uncertain:null}]};
    let down=true;
    await page.route('**/api/recordings**',route=>{
     const request=route.request(),path=new URL(request.url()).pathname;
@@ -1034,13 +1041,26 @@ async function recordingPages(browser, base) {
    await page.getByRole('button',{name:'編輯說話者 1'}).click();
    await page.getByLabel('姓名',{exact:true}).fill('測試講師');
    await page.getByRole('checkbox').check();
-   await page.getByRole('button',{name:'儲存',exact:true}).click();
+   const library=await holdResponse(page,'**/api/voiceprints');
+   await Promise.all([page.waitForRequest('**/api/voiceprints'),page.getByRole('button',{name:'儲存',exact:true}).click()]);
+   const fields=[page.getByLabel('姓名',{exact:true}),page.getByLabel(/^角色/),page.getByRole('checkbox'),page.getByRole('button',{name:/填入建議姓名/})];
+   const locked=await Promise.all(fields.map(field=>field.isDisabled()));
+   library(people);
    await page.getByRole('dialog',{name:/聲紋庫已有「測試講師」/}).getByRole('button',{name:'取消'}).click();
    assert.equal(await page.getByLabel('姓名',{exact:true}).inputValue(),'測試講師');assert.deepEqual(calls,[]);
    await page.getByRole('button',{name:'儲存',exact:true}).click();
    await page.getByRole('button',{name:'是同一人，加入'}).click();
    await page.getByRole('dialog').first().waitFor({state:'hidden'});
    assert.equal(JSON.parse(calls.splice(0)[0][2]).addTo,'p1');
+   // A stale copy of the original name must not be editable while confirmation is in flight.
+   const confirm=await holdResponse(page,'**/speakers/s1');
+   await Promise.all([page.waitForRequest('**/speakers/s1'),page.getByRole('button',{name:'確認並加入樣本'}).click()]);
+   const pencilLocked=await page.getByRole('button',{name:'編輯說話者 1'}).isDisabled();
+   confirm({...result,speakers:[{...result.speakers[0],name:'測試講師',suggestion:null,undoConfirmation:'sample'}]});
+   const editConfirmed=page.getByRole('button',{name:'編輯測試講師'});
+   await editConfirmed.waitFor();
+   assert.deepEqual({pencilLocked,locked},{pencilLocked:true,locked:[true,true,true,true]});
+   assert(await editConfirmed.isEnabled());
    await page.goto(base+'/voiceprints');await page.getByLabel('測試講師 的姓名').waitFor();await fits();
    await page.getByRole('button',{name:'刪除聲紋'}).first().click();
    await page.getByRole('dialog').getByRole('button',{name:'刪除聲紋'}).click();
@@ -1284,6 +1304,25 @@ async function handoutAndConversion(browser, base) {
    await save();await page.locator(`#section-${left+1} .prose-note`).getByText('第四節我改過的').waitFor();
    assert.equal(await page.evaluate(()=>Object.keys(localStorage).filter(key=>key.startsWith('marginalia:draft:')).length),0);
   }
+  // A late refresh for section 4 must not move the draft that replaced it.
+  const original=[1,2,3,4].map(n=>({...section,section:n,title:`第${n}節`,markdown:`內容${n}`}));
+  const handout='**/exams/midterm/handout';
+  await page.route(handout,route=>json(route,original));
+  await page.goto(base+'/c/fixture/exam/midterm/handout');
+  await page.locator('#section-4').getByRole('button',{name:'編輯'}).click();
+  await page.locator('.cm-content').fill('放棄的第四節');
+  await page.route(handout+'/4',route=>route.fulfill({status:404,json:{detail:'找不到講義段落'}}));
+  const refresh=await holdResponse(page,handout);
+  await Promise.all([page.waitForRequest(handout),save()]);
+  await page.locator('#section-1').getByRole('button',{name:'編輯'}).click();
+  await page.getByRole('dialog').getByRole('button',{name:'放棄修改'}).click();
+  await page.locator('#section-1 .cm-content').fill('只改第一節');
+  await page.route(handout+'/*',route=>json(route,{meta:original[0],version:'saved'}));
+  refresh(original.slice(0,2));
+  const [write]=await Promise.all([page.waitForRequest(handout+'/*'),save()]);
+  assert.equal(new URL(write.url()).pathname.split('/').at(-1),'1');
+  assert.deepEqual(write.postDataJSON(),{markdown:'只改第一節',version:section.version});
+  await page.locator('#section-1 .prose-note').getByText('只改第一節').waitFor();
   // Converting failed before this page was opened: the reason is here, not only on the course page.
   await page.route('**/api/courses/fixture/decks/deck',route=>json(route,{deck:course.decks[0],slides:[]}));
   await page.route('**/api/jobs?*',route=>json(route,state.started.length?[state.job]:[{...state.job,kind:'render',state:'failed',error:'這份 PDF 打不開，檔案可能壞了',params:{decks:['deck']}}]));
