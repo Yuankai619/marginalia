@@ -532,14 +532,21 @@ impl Client {
         self.get(&path!("/api/courses/{}/exams/{}", course, exam)).await
     }
 
+    /// What is `None` stays as it is on disk; another window may have changed it.
     pub async fn update_exam(
         &self,
         course: &str,
         exam: &str,
-        scope: &ExamScope,
-        options: &ExamOptions,
+        scope: Option<&ExamScope>,
+        options: Option<&ExamOptions>,
     ) -> Result<ExamInfo> {
-        let body = json!({ "scope": scope, "options": options });
+        let mut body = serde_json::Map::new();
+        if let Some(scope) = scope {
+            body.insert("scope".into(), json!(scope));
+        }
+        if let Some(options) = options {
+            body.insert("options".into(), json!(options));
+        }
         self.call(Method::PUT, &path!("/api/courses/{}/exams/{}", course, exam), &body).await
     }
 

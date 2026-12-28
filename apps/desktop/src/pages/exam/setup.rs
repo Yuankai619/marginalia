@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*,
     px, relative,
 };
-use marginalia_client::{CourseDetail, Deck, ExamDetail, ExamOptions, ExamUpload, QuestionType, UploadFile};
+use marginalia_client::{CourseDetail, Deck, ExamDetail, ExamOptions, ExamScope, ExamUpload, QuestionType, UploadFile};
 
 use crate::{
     accounts,
@@ -50,6 +50,13 @@ impl Scope {
     }
 }
 
+/// What the user changed here and is not saved yet; everything else shows what is on disk.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Edit {
+    scope: Option<Scope>,
+    options: Option<ExamOptions>,
+}
+
 pub struct Setup {
     course_id: String,
     /// Names the exam for pasted text that was not added yet.
@@ -58,11 +65,10 @@ pub struct Setup {
     /// The course's decks with their titles, also the hidden ones.
     titles: Vec<(String, String)>,
     detail: ExamDetail,
-    scope: Scope,
-    options: ExamOptions,
+    edit: Edit,
     count: Entity<InputState>,
     pub minutes: Entity<InputState>,
-    text: Entity<TextareaState>,
+    pub text: Entity<TextareaState>,
     /// The generation started here; it may not have been heard of yet.
     job: Option<String>,
     saving: Option<Task<()>>,
@@ -82,7 +88,7 @@ impl Setup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let options = detail.exam.options.clone();
+        let options = &detail.exam.options;
         let number = |value: Option<u32>, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             let value = value.map(|value| value.to_string()).unwrap_or_default();
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value))
@@ -96,14 +102,14 @@ impl Setup {
         let subscriptions = vec![
             cx.subscribe_in(&count, window, |setup: &mut Self, input, event, window, cx| {
                 if let InputEvent::Change = event {
-                    setup.options.question_count = whole_number(&input.read(cx).value(), 100);
-                    setup.autosave(window, cx);
+                    let value = whole_number(&input.read(cx).value(), 100);
+                    setup.change_options(|options| options.question_count = value, window, cx);
                 }
             }),
             cx.subscribe_in(&minutes, window, |setup: &mut Self, input, event, window, cx| {
                 if let InputEvent::Change = event {
-                    setup.options.minutes = whole_number(&input.read(cx).value(), 600);
-                    setup.autosave(window, cx);
+                    let value = whole_number(&input.read(cx).value(), 600);
+                    setup.change_options(|options| options.minutes = value, window, cx);
                 }
             }),
             cx.subscribe(&text, |setup: &mut Self, text, event, cx| {
@@ -115,17 +121,14 @@ impl Setup {
             cx.observe(&session(cx), |_, _, cx| cx.notify()),
             cx.observe(&accounts::accounts(cx), |_, _, cx| cx.notify()),
         ];
-        let decks = course.visible_decks();
-        let shown: Vec<_> = decks.iter().map(|deck| deck.id.clone()).collect();
         Self {
             job: None,
             course_id,
             key,
             titles: course.decks.iter().map(|deck| (deck.id.clone(), deck.title.clone())).collect(),
-            decks,
-            scope: Scope::new(&detail.exam.scope.decks, &shown),
+            decks: course.visible_decks(),
             detail,
-            options,
+            edit: Edit::default(),
             count,
             minutes,
             text,
@@ -152,9 +155,36 @@ impl Setup {
         self.decks.iter().map(|deck| deck.id.clone()).collect()
     }
 
+    fn saved_scope(&self) -> Scope {
+        Scope::new(&self.detail.exam.scope.decks, &self.shown())
+    }
+
+    fn scope(&self) -> Scope {
+        self.edit.scope.clone().unwrap_or_else(|| self.saved_scope())
+    }
+
+    /// As they are on screen.
+    pub fn options(&self) -> &ExamOptions {
+        self.edit.options.as_ref().unwrap_or(&self.detail.exam.options)
+    }
+
+    fn change_scope(&mut self, change: impl FnOnce(&mut Scope), window: &mut Window, cx: &mut Context<Self>) {
+        let mut scope = self.scope();
+        change(&mut scope);
+        self.edit.scope = Some(scope);
+        self.autosave(window, cx);
+    }
+
+    fn change_options(&mut self, change: impl FnOnce(&mut ExamOptions), window: &mut Window, cx: &mut Context<Self>) {
+        let mut options = self.options().clone();
+        change(&mut options);
+        self.edit.options = Some(options);
+        self.autosave(window, cx);
+    }
+
     /// An exam about nothing cannot be saved: on disk that would be the whole course.
     fn valid(&self) -> bool {
-        !self.scope.picked.is_empty() || self.decks.is_empty()
+        !self.scope().picked.is_empty() || self.decks.is_empty()
     }
 
     /// Takes what a finished job changed; choices not saved yet stay.
@@ -164,35 +194,44 @@ impl Setup {
         cx.notify();
     }
 
-    fn dirty(&self) -> bool {
-        let sorted = |mut decks: Vec<String>| {
-            decks.sort();
-            decks
-        };
-        let scope = sorted(self.scope.saved(&self.shown())) != sorted(self.detail.exam.scope.decks.clone());
-        self.valid() && (scope || self.options != self.detail.exam.options)
+    /// The parts of the edit that differ from what is saved.
+    fn changes(&self) -> Edit {
+        Edit {
+            scope: self.edit.scope.clone().filter(|scope| *scope != self.saved_scope()),
+            options: self.edit.options.clone().filter(|options| *options != self.detail.exam.options),
+        }
+    }
+
+    /// Whether leaving now would drop a change.
+    pub fn unsaved(&self) -> bool {
+        self.changes() != Edit::default()
     }
 
     /// Resolves to whether the settings are saved; the page says so either way.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
-        let Some(client) = client(cx) else {
+        let Some(client) = client(cx).filter(|_| self.valid()) else {
             return Task::ready(false);
         };
         let (course, exam) = (self.course_id.clone(), self.detail.exam.id.clone());
-        let mut scope = self.detail.exam.scope.clone();
-        // Only what changed: hidden and deleted decks stay in the scope until the user takes them out.
-        scope.decks = self.scope.saved(&self.shown());
-        let options = self.options.clone();
+        let (edit, Edit { scope, options }) = (self.edit.clone(), self.changes());
+        let scope =
+            scope.map(|scope| ExamScope { decks: scope.saved(&self.shown()), ..self.detail.exam.scope.clone() });
         self.failed = false;
-        let request = net::send(async move { client.update_exam(&course, &exam, &scope, &options).await });
+        let request =
+            net::send(async move { client.update_exam(&course, &exam, scope.as_ref(), options.as_ref()).await });
         cx.spawn_in(window, async move |setup, cx| {
             let result = request.await;
             setup
-                .update(cx, |setup, cx| {
+                .update_in(cx, |setup, window, cx| {
                     cx.notify();
                     match result {
                         Ok(exam) => {
                             setup.detail.exam = exam;
+                            // Anything changed while this was on its way is saved next.
+                            if setup.edit == edit {
+                                setup.edit = Edit::default();
+                                setup.show_numbers(window, cx);
+                            }
                             true
                         }
                         Err(error) => {
@@ -206,6 +245,17 @@ impl Setup {
         })
     }
 
+    /// The fields take what another window saved.
+    fn show_numbers(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.options();
+        for (input, saved, max) in [(&self.count, saved.question_count, 100), (&self.minutes, saved.minutes, 600)] {
+            if whole_number(&input.read(cx).value(), max) != saved {
+                let text = saved.map(|value| value.to_string()).unwrap_or_default();
+                input.update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+        }
+    }
+
     /// Saves after a change, one request at a time, until nothing is left to save.
     fn autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.failed = false;
@@ -216,7 +266,9 @@ impl Setup {
         self.saving = Some(cx.spawn_in(window, async move |setup, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
-                let next = setup.update_in(cx, |setup, window, cx| setup.dirty().then(|| setup.save(window, cx)));
+                let next = setup.update_in(cx, |setup, window, cx| {
+                    (setup.valid() && setup.unsaved()).then(|| setup.save(window, cx))
+                });
                 let Ok(Some(saved)) = next else { break };
                 if !saved.await {
                     break;
@@ -229,27 +281,21 @@ impl Setup {
         }));
     }
 
-    /// As they are on screen.
-    pub fn options(&self) -> &ExamOptions {
-        &self.options
-    }
-
-    /// Whether leaving now would drop a change.
-    pub fn unsaved(&self) -> bool {
-        self.dirty()
-    }
-
     /// The user gave the changes up.
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         self.saving = None;
         self.failed = false;
-        self.scope = Scope::new(&self.detail.exam.scope.decks, &self.shown());
-        self.options = self.detail.exam.options.clone();
+        self.edit = Edit::default();
         cx.notify();
     }
 
     pub fn save_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
         self.saving = None;
+        if !self.valid() {
+            let s = strings(cx);
+            ui::notify_error(s.save_failed, s.scope_empty, window, cx);
+            return Task::ready(false);
+        }
         let saved = self.save(window, cx);
         cx.spawn_in(window, async move |setup, cx| {
             let saved = saved.await;
@@ -287,7 +333,7 @@ impl Setup {
         };
         let (course, exam) = (self.course_id.clone(), self.detail.exam.id.clone());
         let files = paths.into_iter().map(UploadFile::Path).collect();
-        self.change_uploads(async move { client.upload_exam_files(&course, &exam, files).await }, false, window, cx);
+        self.change_uploads(async move { client.upload_exam_files(&course, &exam, files).await }, window, cx);
     }
 
     fn add_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -296,11 +342,23 @@ impl Setup {
             return;
         };
         let (course, exam) = (self.course_id.clone(), self.detail.exam.id.clone());
-        let work = async move {
-            client.upload_exam_text(&course, &exam, &text).await?;
-            client.exam(&course, &exam).await.map(|detail| detail.uploads)
-        };
-        self.change_uploads(work, true, window, cx);
+        let sent = text.clone();
+        let work = async move { client.upload_exam_text(&course, &exam, &text).await };
+        self.uploading = Some(net::load(window, cx, work, move |setup: &mut Self, result, window, cx| {
+            setup.uploading = None;
+            match result {
+                Ok(_) => {
+                    // What was typed meanwhile stays. Setting the value does not count as a change.
+                    if setup.text.read(cx).value() == sent {
+                        setup.text.update(cx, |text, cx| text.set_value("", window, cx));
+                        setup.keep_text(String::new(), cx);
+                    }
+                    setup.reload_uploads(window, cx);
+                }
+                Err(error) => ui::notify_error(strings(cx).upload_failed, error, window, cx),
+            }
+        }));
+        cx.notify();
     }
 
     fn remove(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,25 +389,19 @@ impl Setup {
         let Some(client) = client(cx) else { return };
         let (course, exam) = (self.course_id.clone(), self.detail.exam.id.clone());
         let work = async move { client.exam(&course, &exam).await.map(|detail| detail.uploads) };
-        self.change_uploads(work, false, window, cx);
+        self.change_uploads(work, window, cx);
     }
 
     fn change_uploads(
         &mut self,
         work: impl Future<Output = marginalia_client::Result<Vec<ExamUpload>>> + Send + 'static,
-        clear_text: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.uploading = Some(net::load(window, cx, work, move |setup: &mut Self, uploads, window, cx| {
             setup.uploading = None;
             match uploads {
-                Ok(uploads) => {
-                    setup.detail.uploads = uploads;
-                    if clear_text {
-                        setup.text.update(cx, |text, cx| text.set_value("", window, cx));
-                    }
-                }
+                Ok(uploads) => setup.detail.uploads = uploads,
                 Err(error) => ui::notify_error(strings(cx).upload_failed, error, window, cx),
             }
         }));
@@ -361,7 +413,7 @@ impl Setup {
         if self.starting.is_some() {
             return;
         }
-        let saved = if self.dirty() { self.save(window, cx) } else { Task::ready(true) };
+        let saved = if self.unsaved() { self.save(window, cx) } else { Task::ready(true) };
         let (course, exam) = (self.course_id.clone(), self.detail.exam.id.clone());
         self.starting = Some(cx.spawn_in(window, async move |setup, cx| {
             let started = if saved.await {
@@ -386,8 +438,8 @@ impl Setup {
         cx.notify();
     }
 
-    fn scope(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (t, s) = (*tokens(cx), strings(cx));
+    fn scope_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (t, s, scope) = (*tokens(cx), strings(cx), self.scope());
         let rows: Vec<_> = self
             .decks
             .iter()
@@ -406,13 +458,11 @@ impl Setup {
                         div().flex_1().min_w_0().overflow_hidden().child(
                             Checkbox::new(SharedString::from(format!("scope-{id}")))
                                 .label(deck.title.clone())
-                                .checked(self.scope.picked.contains(&id))
+                                .checked(scope.picked.contains(&id))
                                 .on_change(cx.listener(move |setup, checked: &bool, window, cx| {
-                                    let old = &setup.scope.picked;
-                                    let wanted =
-                                        |deck: &String| if *deck == id { *checked } else { old.contains(deck) };
-                                    setup.scope.picked = setup.shown().into_iter().filter(wanted).collect();
-                                    setup.autosave(window, cx);
+                                    let (old, mut picked) = (setup.scope().picked, setup.shown());
+                                    picked.retain(|deck| if *deck == id { *checked } else { old.contains(deck) });
+                                    setup.change_scope(|scope| scope.picked = picked, window, cx);
                                 })),
                         ),
                     )
@@ -422,8 +472,8 @@ impl Setup {
                     }))
             })
             .collect();
-        let (picked, all) = (self.scope.picked.len(), self.decks.len());
-        let away = self.scope.away.iter().enumerate().map(|(n, id)| {
+        let (picked, all) = (scope.picked.len(), self.decks.len());
+        let away = scope.away.iter().enumerate().map(|(n, id)| {
             let title = self.titles.iter().find(|(deck, _)| deck == id).map(|(_, title)| title.clone());
             let title = title.unwrap_or_else(|| s.deleted_deck(id));
             let id = id.clone();
@@ -432,8 +482,7 @@ impl Setup {
                     .small()
                     .accessibility_label(format!("{} {title}", s.remove))
                     .on_click(cx.listener(move |setup, _, window, cx| {
-                        setup.scope.away.retain(|other| *other != id);
-                        setup.autosave(window, cx);
+                        setup.change_scope(|scope| scope.away.retain(|other| *other != id), window, cx);
                     })),
             )
         });
@@ -446,8 +495,8 @@ impl Setup {
                         .checked(picked == all)
                         .indeterminate(picked > 0 && picked < all)
                         .on_change(cx.listener(move |setup, _: &bool, window, cx| {
-                            setup.scope.picked = if picked == all { Vec::new() } else { setup.shown() };
-                            setup.autosave(window, cx);
+                            let next = if picked == all { Vec::new() } else { setup.shown() };
+                            setup.change_scope(|scope| scope.picked = next, window, cx);
                         })),
                 ),
             )
@@ -585,7 +634,7 @@ impl Setup {
                 .child(div().mb_1p5().font_px(12.5).medium().child(label))
                 .child(Input::new(input).aria_label(label).w(px(112.)))
         };
-        let chosen = self.options.types.clone().unwrap_or(QuestionType::ALL.to_vec());
+        let chosen = self.options().types.clone().unwrap_or(QuestionType::ALL.to_vec());
         let types = QuestionType::ALL.map(|kind| {
             let chosen = chosen.clone();
             Checkbox::new(("type", kind as usize)).label(s.type_name(kind)).checked(chosen.contains(&kind)).on_change(
@@ -596,9 +645,9 @@ impl Setup {
                         .collect();
                     // At least one type has to stay.
                     if !next.is_empty() {
-                        setup.options.types = Some(next);
+                        setup.change_options(|options| options.types = Some(next), window, cx);
                     }
-                    setup.autosave(window, cx);
+                    cx.notify();
                 }),
             )
         });
@@ -619,7 +668,8 @@ impl Setup {
                             .xsmall()
                             .on_click(cx.listener(|setup, _, window, cx| setup.autosave(window, cx))),
                     ),
-                    () if self.saving.is_some() || self.dirty() => line.quiet(cx).child(s.saving),
+                    () if self.unsaved() && !self.valid() => line.quiet(cx).child(s.unsaved),
+                    () if self.saving.is_some() || self.unsaved() => line.quiet(cx).child(s.saving),
                     () => line.quiet(cx).child(s.saved),
                 }
             }))
@@ -732,7 +782,7 @@ impl Render for Setup {
                 .gap_5()
                 .px_6()
                 .py_8()
-                .child(self.scope(cx))
+                .child(self.scope_panel(cx))
                 .child(self.papers(cx))
                 .child(self.question_settings(cx))
                 .child(self.generate(cx)),

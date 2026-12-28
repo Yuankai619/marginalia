@@ -274,11 +274,14 @@ impl Render for Import {
             Some(_) => ("正在整理檔案", "檔案都傳完了，馬上就好".into()),
         };
         let buttons = if sent.is_some() {
-            div().child(
-                ui::outline("cancel-upload", "取消上傳")
-                    .small()
-                    .on_click(cx.listener(|import, _, _, cx| import.stop(cx))),
-            )
+            // Once all of it is out, the backend takes it in whatever happens here.
+            div().when(percent < 100., |bar| {
+                bar.child(
+                    ui::outline("cancel-upload", "取消上傳")
+                        .small()
+                        .on_click(cx.listener(|import, _, _, cx| import.stop(cx))),
+                )
+            })
         } else {
             let scan = if self.scanning.is_some() { "掃描中…" } else { "重新掃描資料夾" };
             div()

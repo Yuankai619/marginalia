@@ -1,3 +1,4 @@
+import errno
 import os
 import re
 
@@ -97,6 +98,8 @@ def test_process_retranscribes_replaced_sources_with_real_scan(monkeypatch, cour
 
 @pytest.mark.parametrize("problem, shown", [
     (JobError(PROBLEMS["space"]), "「錄音」沒有轉成文字。磁碟空間不足，無法下載語音模型。請清出空間後重試"),
+    (OSError(errno.ENOSPC, "full"), "「錄音」沒有轉成文字。磁碟空間不足，請清出空間後重試"),
+    (OSError(errno.EDQUOT, "quota"), "「錄音」沒有轉成文字。磁碟空間不足，請清出空間後重試"),
     (ValueError("bad frame"), "「錄音」沒辦法轉成文字，檔案可能壞了，或第一次使用時沒有網路可以下載語音模型"),
 ])
 def test_process_keeps_the_reason_a_recording_was_not_transcribed(monkeypatch, course, problem, shown):

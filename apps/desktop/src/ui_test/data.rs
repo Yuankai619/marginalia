@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::Focusable as _;
 use marginalia_update::install::Instead;
 
 use super::*;
@@ -619,19 +620,67 @@ fn an_exam_keeps_the_decks_it_does_not_list(cx: &mut TestAppContext) {
         exam["scope"]["decks"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect::<Vec<_>>()
     };
     fs::write(&file, r#"{"title": "期中考", "uid": "bbbb", "scope": {"decks": ["ch1", "gone"]}}"#).unwrap();
-    let (mut driver, _) = open(dir.path(), cx);
+    let (mut driver, shell) = open(dir.path(), cx);
+    let unsaved = |cx: &App| shell.read(cx).exam().unwrap().read(cx).unsaved(cx);
     driver.act(|window, cx| go(exam(Tab::Setup), window, cx));
-    // Nothing picked is not the whole course: it is not saved.
+    // Nothing picked is not the whole course: it is not saved, and neither is it given up unasked.
     driver.click("scope-ch1");
     driver.act(|_, _| ());
     driver.click(("type", 0usize));
-    std::thread::sleep(Duration::from_millis(600));
+    let start = std::time::Instant::now();
+    driver.until("time to save", |_, _| (start.elapsed() > Duration::from_millis(800)).then_some(()));
     assert_eq!(scope(), ["ch1", "gone"]);
+    assert!(!fs::read_to_string(&file).unwrap().contains("types"));
+    assert!(driver.act(|_, cx| unsaved(cx)));
     driver.click("scope-ch1");
     driver.until("the types", |_, _| fs::read_to_string(&file).unwrap().contains("types").then_some(()));
     assert_eq!(scope(), ["ch1", "gone"]);
     driver.click(("remove-away", 0usize));
     driver.until("the whole course", |_, _| scope().is_empty().then_some(()));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn only_what_was_changed_in_an_exam_is_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let courses = dir.path().join("courses");
+    // About every deck that is listed now, which is not the same as the whole course.
+    make_folder(&courses, "筆記", 16);
+    let file = courses.join("demo/exams/midterm/exam.json");
+    let saved = || serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let setup = |cx: &App| shell.read(cx).exam().unwrap().read(cx).setup.clone();
+    driver.act(|window, cx| go(exam(Tab::Setup), window, cx));
+    driver.until("the setup", |window, _| window.try_find("scope-ch1"));
+    assert!(!driver.act(|_, cx| setup(cx).unwrap().read(cx).unsaved()), "looking changes nothing");
+
+    // Another window picks other decks and another time.
+    let other = r#"{"title": "期中考", "uid": "bbbb", "scope": {"decks": ["gone"]}, "options": {"minutes": 35}}"#;
+    fs::write(&file, other).unwrap();
+    driver.click(("type", 0usize));
+    driver.until("the types", |_, _| saved()["options"].get("types").map(|_| ()));
+    driver.until("no change left", |_, cx| (!setup(cx)?.read(cx).unsaved()).then_some(()));
+    assert_eq!(saved()["scope"]["decks"], serde_json::json!(["gone"]));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn a_past_paper_that_was_added_is_no_draft_any_more(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    make_folder(&dir.path().join("courses"), "筆記", 16);
+    let (mut driver, shell) = open(dir.path(), cx);
+    driver.act(|window, cx| go(exam(Tab::Setup), window, cx));
+    driver.until("the setup", |window, _| window.try_find("choose-papers"));
+    driver.act(|window, cx| {
+        let setup = shell.read(cx).exam().unwrap().read(cx).setup.clone().unwrap();
+        let text = setup.read(cx).text.clone();
+        text.read(cx).focus_handle(cx).focus(window, cx);
+        window.input("第一題", cx);
+    });
+    assert_eq!(driver.act(|_, cx| settings(cx).pasted.len()), 1, "kept until it is added");
+    driver.click("add-text");
+    driver.until("the paper", |window, _| window.try_find(("paper", 0usize)));
+    assert!(driver.act(|_, cx| settings(cx).pasted.is_empty()));
     driver.close();
 }
 
