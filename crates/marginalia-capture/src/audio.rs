@@ -17,13 +17,14 @@ use cpal::{
 use crate::{
     Bus, RATE,
     inputs::MIC,
-    timing::{Fault, fault},
+    timing::{Fault, fault, retry_open},
 };
 
 pub struct Device {
     bus: Arc<Bus>,
     source: usize,
     stream: Option<cpal::Stream>,
+    opened: bool,
     reopen: Arc<AtomicBool>,
     next: Instant,
 }
@@ -34,6 +35,7 @@ impl Device {
             bus: bus.clone(),
             source,
             stream: None,
+            opened: false,
             reopen: Arc::new(AtomicBool::new(true)),
             next: Instant::now(),
         };
@@ -50,10 +52,13 @@ impl Device {
         self.stream = None;
         self.next = Instant::now() + Duration::from_secs(1);
         match stream(&self.bus, self.source, &self.reopen) {
-            Ok(stream) => self.stream = Some(stream),
+            Ok(stream) => {
+                self.opened = true;
+                self.stream = Some(stream);
+            }
             Err(error) => {
                 self.bus.lost(self.source);
-                if fault(error.kind()) == Fault::Reopen {
+                if retry_open(self.opened, error.kind()) {
                     self.reopen.store(true, Ordering::Release);
                 }
             }

@@ -17,6 +17,7 @@ pub fn is_private(path: &Path) -> io::Result<bool> {
 #[cfg(unix)]
 mod imp {
     use std::{
+        collections::HashSet,
         fs, io,
         os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
         path::Path,
@@ -29,23 +30,38 @@ mod imp {
     pub fn is_private(path: &Path) -> io::Result<bool> {
         let own = fs::symlink_metadata(path)?;
         let (user, group) = (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
-        if !own.is_dir() || own.uid() != user || own.mode() & 0o077 != 0 {
+        if !own.is_dir() || own.uid() != user || own.mode() & 0o077 != 0 || super::acl::lets_others_write(path, user)? {
             return Ok(false);
         }
-        for folder in path.canonicalize()?.ancestors().skip(1) {
-            let above = fs::symlink_metadata(folder)?;
-            if ![0, user].contains(&above.uid()) {
-                return Ok(false);
-            }
-            // In a sticky folder, such as `/tmp`, nobody can replace what belongs to someone else.
-            if above.mode() & 0o1000 != 0 {
-                continue;
-            }
-            // Where many Linux systems give each user a group of their own, `umask 0002` is the usual setting.
-            let own_group = above.uid() == user && above.gid() == group && group == user;
-            let group_writes = above.mode() & 0o020 != 0 && !(own_group && super::acl::only_member(user, group));
-            if above.mode() & 0o002 != 0 || group_writes || super::acl::lets_others_write(folder, user)? {
-                return Ok(false);
+        // A link can be replaced in its own parent, which canonicalize would skip.
+        // Follow each target as well, including a link pointing to another link.
+        let mut parent = std::path::absolute(path)?;
+        parent.pop();
+        let mut paths = vec![parent];
+        let mut seen = HashSet::new();
+        while let Some(path) = paths.pop() {
+            for folder in path.ancestors() {
+                if !seen.insert(folder.to_owned()) {
+                    break;
+                }
+                let above = fs::symlink_metadata(folder)?;
+                if ![0, user].contains(&above.uid()) {
+                    return Ok(false);
+                }
+                if above.is_symlink() {
+                    paths.push(folder.parent().unwrap().join(fs::read_link(folder)?));
+                    continue;
+                }
+                // In a sticky folder, such as `/tmp`, nobody can replace what belongs to someone else.
+                if above.mode() & 0o1000 != 0 {
+                    continue;
+                }
+                // Where many Linux systems give each user a group of their own, `umask 0002` is the usual setting.
+                let own_group = above.uid() == user && above.gid() == group && group == user;
+                let group_writes = above.mode() & 0o020 != 0 && !(own_group && super::acl::only_member(user, group));
+                if above.mode() & 0o002 != 0 || group_writes || super::acl::lets_others_write(folder, user)? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -436,6 +452,29 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_containing_a_link_must_protect_it() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt as _, symlink},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        create(&shared).unwrap();
+        let target = dir.path().join("target");
+        create(&target).unwrap();
+        create(&target.join("versions")).unwrap();
+        symlink("../target", shared.join("link")).unwrap();
+        symlink("shared/link", dir.path().join("alias")).unwrap();
+        let versions = |through: &str| dir.path().join(through).join("versions");
+        assert!(is_private(&versions("shared/link")).unwrap());
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(is_private(&versions("target")).unwrap());
+        assert!(!is_private(&versions("shared/link")).unwrap());
+        assert!(!is_private(&versions("alias")).unwrap());
+    }
+
     /// Another account that may write to a folder above, by a rule the permission bits do not show.
     #[cfg(target_os = "linux")]
     #[test]
@@ -479,6 +518,24 @@ mod tests {
         assert!(!acl::alone(users, "", 1000, 1000), "nobody can say who is in it");
         let shared = users.replace(":1001:1001:", ":1001:1000:");
         assert!(!acl::alone(&shared, "me:x:1000:\n", 1000, 1000));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_version_folder_itself_can_have_an_access_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("own");
+        create(&own).unwrap();
+        assert!(is_private(&own).unwrap());
+        assert!(
+            std::process::Command::new("chmod")
+                .args(["+a", "everyone allow add_subdirectory,delete_child"])
+                .arg(&own)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!is_private(&own).unwrap());
     }
 
     #[cfg(target_os = "macos")]

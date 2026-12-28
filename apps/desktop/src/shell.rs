@@ -676,12 +676,14 @@ impl Shell {
             )
             .children(trail)
             .child(div().flex_1())
-            .when(
-                self.recorder.as_ref().is_some_and(|page| page.read(cx).recording())
-                    && !matches!(self.route, Route::Recording(_)),
-                |header| {
+            .when_some(
+                self.recorder
+                    .as_ref()
+                    .and_then(|page| page.read(cx).recording_label())
+                    .filter(|_| !matches!(self.route, Route::Recording(_))),
+                |header, label| {
                     header.child(
-                        ui::outline("return-recording", "錄製中")
+                        ui::outline("return-recording", label)
                             .small()
                             .on_click(|_, window, cx| go(Route::Recording(None), window, cx)),
                     )
