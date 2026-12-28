@@ -28,7 +28,7 @@ async function capture(file, recover, video) {
   try {
     await page.goto(url);
     await page.getByText("錄製", { exact: true }).first().click();
-    await page.getByPlaceholder("留空會用錄製日期與時間").fill(testName);
+    await page.getByLabel(/錄製名稱$/).fill(testName);
     if (video) await button(page, "畫面與聲音").click();
     await button(page, video ? "分享畫面並測試音訊" : "測試麥克風").click();
     await page
@@ -154,7 +154,7 @@ async function capture(file, recover, video) {
         assert.equal(target.id, "s1");
         await button(page, "編輯" + target.name).click();
         await page.getByLabel("姓名", { exact: true }).fill("測試講師");
-        await page.getByPlaceholder("老師、學生或主持人").fill("主持人");
+        await page.getByLabel(/^角色/).fill("主持人");
         await page.getByRole("checkbox").check();
         await button(page, "儲存").click();
         await page.getByText("已儲存聲紋").waitFor();

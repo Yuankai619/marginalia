@@ -100,7 +100,7 @@ function Entry({
               value={target}
               onChange={(e) => setTarget(e.target.value)}
             >
-              <option value="">選擇要合併到的姓名</option>
+              <option value="">選擇同一個人的另一筆</option>
               {items
                 .filter((v) => v.id !== item.id)
                 .map((v, i) => (
@@ -144,18 +144,11 @@ export default function Library() {
   }, []);
   useEffect(load, [load]);
   return (
-    <AppShell
-      crumbs={[{ label: "錄製", to: "/record" }, { label: "聲紋庫" }]}
-      actions={
-        <ButtonLink variant="outline" to="/record">
-          回到錄製
-        </ButtonLink>
-      }
-    >
+    <AppShell crumbs={[{ label: "錄製", to: "/record" }, { label: "聲紋庫" }]}>
       <div className="mx-auto w-full max-w-3xl px-4 py-10 sm:px-6">
-        <h1 className="text-2xl font-semibold">本機聲紋庫</h1>
+        <h1 className="text-2xl font-semibold">聲紋庫</h1>
         <p className="mt-2 mb-5 text-sm leading-6">
-          聲紋用來辨識後續錄製。改名、合併或刪除不會改寫過去的逐字稿。
+          之後的錄製會用聲紋認出說話者。改名、合併或刪除都不會動到已有的逐字稿。
         </p>
         {error ? (
           <EmptyState
@@ -182,7 +175,8 @@ export default function Library() {
           <EmptyState
             icon={Fingerprint}
             title="還沒有聲紋"
-            description="在錄製結果編輯說話者姓名時，可一併儲存聲紋。"
+            description="在錄製結果幫說話者填上姓名時，可以一起儲存聲紋。"
+            action={<ButtonLink to="/record">前往錄製</ButtonLink>}
           />
         )}
       </div>

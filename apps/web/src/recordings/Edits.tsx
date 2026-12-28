@@ -76,7 +76,7 @@ export function EditRecording({
         改名或移動
       </Button>
       <DialogContent>
-        <DialogTitle>編輯錄製</DialogTitle>
+        <DialogTitle>改名或移動</DialogTitle>
         <form onSubmit={save} className="grid gap-4 text-sm">
           <label className="grid gap-1.5">
             錄製名稱
@@ -111,7 +111,7 @@ export function EditRecording({
           </label>
           {!moving && (
             <label className="grid gap-1.5">
-              課程名稱
+              課程名稱（整門課一起改名）
               <input
                 maxLength={120}
                 className={field}
@@ -120,12 +120,23 @@ export function EditRecording({
               />
             </label>
           )}
-          <Button
-            disabled={busy || !title.trim() || (!moving && !courseName.trim())}
-            type="submit"
-          >
-            {moving ? "移動並儲存" : "儲存"}
-          </Button>
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              disabled={
+                busy || !title.trim() || (!moving && !courseName.trim())
+              }
+              type="submit"
+            >
+              {busy ? "儲存中…" : moving ? "移動並儲存" : "儲存"}
+            </Button>
+          </div>
         </form>
       </DialogContent>
     </Dialog>
@@ -207,10 +218,11 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
   const [busy, setBusy] = useState(false);
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    const store = enroll && speaker.canEnroll;
     setBusy(true);
     try {
       let addTo: string | undefined;
-      if (enroll) {
+      if (store) {
         const library = await request<Voiceprint[]>("/voiceprints");
         const known = library.find((p) => p.name === name.trim());
         if (known) {
@@ -231,9 +243,9 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
           "PATCH",
           {
             name:
-              enroll || name.trim() !== speaker.name ? name.trim() : undefined,
+              store || name.trim() !== speaker.name ? name.trim() : undefined,
             role: role.trim() !== speaker.role ? role.trim() : undefined,
-            enroll,
+            enroll: store,
             addTo,
           },
         ),
@@ -246,12 +258,17 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
     }
   }
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      // Not while saving: closing then would look like the voice was not stored.
+      onOpenChange={(next) => !busy && setOpen(next)}
+    >
       <Button
         size="icon-sm"
         variant="ghost"
         aria-label={`編輯${speaker.name}`}
         onClick={() => {
+          // Always from what is saved: consent given in an earlier, cancelled edit does not count.
           setName(speaker.name);
           setRole(speaker.role);
           setEnroll(false);
@@ -276,7 +293,7 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
           <label className="grid gap-1.5">
             角色{speaker.roleInferred ? "（推測）" : ""}
             <input
-              placeholder="老師、學生或主持人"
+              placeholder="例如：老師"
               value={role}
               maxLength={40}
               onChange={(e) => setRole(e.target.value)}
@@ -309,16 +326,26 @@ export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
                 : "單人語音太短或聲音不一致，無法儲存聲紋。"}
             </p>
           )}
-          <Button
-            type="submit"
-            disabled={
-              busy ||
-              !name.trim() ||
-              (enroll && /^說話者 \d+$/.test(name.trim()))
-            }
-          >
-            {busy ? "儲存中…" : "儲存"}
-          </Button>
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => setOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              type="submit"
+              disabled={
+                busy ||
+                !name.trim() ||
+                (enroll && /^說話者 \d+$/.test(name.trim()))
+              }
+            >
+              {busy ? "儲存中…" : "儲存"}
+            </Button>
+          </div>
         </form>
         {dialog}
       </DialogContent>
