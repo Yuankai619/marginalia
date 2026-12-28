@@ -63,3 +63,13 @@ export const timestampLabel = (time: number) => {
 };
 export const timestampLink = ({ video, time }: VideoTime) =>
   `[${timestampLabel(time)}](video:${encodeURIComponent(video)}?t=${Math.floor(time)})`;
+
+export function floatingPlayer(
+  viewport: number,
+  inset: number,
+  small: boolean,
+) {
+  const width = small ? 260 : 440;
+  const available = viewport - inset - 32; // 16px on either side
+  return { width: Math.min(width, available), canMove: width < available };
+}

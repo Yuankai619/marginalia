@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm";
 import { data } from "@/lib/data";
 import type { CourseDetail, UploadResult } from "@/lib/types";
+import { uploadProgress } from "@/lib/upload";
 import { cn, errorMessage } from "@/lib/utils";
 
 const ACCEPT =
@@ -40,16 +41,16 @@ export function ImportZone({
   } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const abort = useRef<AbortController | null>(null);
-  const uploading = sent !== null;
-  const busy = uploading || scanning;
-  // Leaving would cut the upload off halfway.
-  const blocker = useBlocker(uploading);
+  const progress = uploadProgress(sent);
+  const busy = progress !== null || scanning;
+  const canCancel = progress?.canCancel ?? false;
+  const blocker = useBlocker(canCancel);
   useEffect(() => {
-    if (!uploading) return;
+    if (!canCancel) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [uploading]);
+  }, [canCancel]);
   useEffect(() => () => abort.current?.abort(), []);
 
   const upload = async (files: File[]) => {
@@ -129,7 +130,6 @@ export function ImportZone({
       setScanning(false);
     }
   };
-  const percent = Math.floor((sent ?? 0) * 100);
   return (
     <section
       aria-label="加入教材"
@@ -155,24 +155,16 @@ export function ImportZone({
         <FileUp className="size-5 shrink-0 text-muted-foreground" aria-hidden />
         <div className="min-w-0 flex-1 basis-52">
           <p role="status" className="text-[0.8125rem] font-medium">
-            {uploading
-              ? percent < 100
-                ? "正在上傳"
-                : "正在整理檔案"
-              : "加入投影片或錄影"}
+            {progress?.title ?? "加入投影片或錄影"}
           </p>
           <p className="text-[0.75rem] text-muted-foreground">
-            {uploading
-              ? percent < 100
-                ? `已傳 ${percent}%，請先不要關閉這一頁`
-                : "檔案都傳完了，馬上就好"
-              : "可以拖放到這裡：PowerPoint、PDF、影片、錄音或 ZIP"}
+            {progress?.hint ??
+              "可以拖放到這裡：PowerPoint、PDF、影片、錄音或 ZIP"}
           </p>
         </div>
         <div className="flex gap-1.5">
-          {uploading ? (
-            // Once all of it is out, the server takes it in whatever happens here.
-            percent < 100 && (
+          {progress ? (
+            canCancel && (
               <Button
                 variant="outline"
                 size="sm"
@@ -217,18 +209,18 @@ export function ImportZone({
           />
         </div>
       </div>
-      {uploading && (
+      {progress && (
         <div
           role="progressbar"
           aria-label="上傳進度"
-          aria-valuenow={percent}
+          aria-valuenow={progress.percent}
           aria-valuemin={0}
           aria-valuemax={100}
           className="h-1 overflow-hidden rounded-full bg-muted"
         >
           <div
             className="h-full rounded-full bg-brand transition-[width]"
-            style={{ width: `${Math.max(2, percent)}%` }}
+            style={{ width: `${Math.max(2, progress.percent)}%` }}
           />
         </div>
       )}
@@ -291,12 +283,17 @@ export function ImportZone({
         open={blocker.state === "blocked"}
         onClose={() => blocker.state === "blocked" && blocker.reset()}
         onDone={() => undefined}
-        title="檔案還在上傳"
-        description="現在離開，這次上傳的檔案都不會匯入。"
-        confirm="停止上傳並離開"
+        title={canCancel ? "檔案還在上傳" : "離開這一頁？"}
+        description={
+          canCancel ? "現在離開會中斷上傳，檔案可能無法匯入。" : progress?.hint
+        }
+        confirm={canCancel ? "停止上傳並離開" : "離開"}
         cancel="留在這一頁"
-        danger
-        onConfirm={() => blocker.proceed?.()}
+        danger={canCancel}
+        onConfirm={() => {
+          if (canCancel) abort.current?.abort();
+          blocker.proceed?.();
+        }}
       />
     </section>
   );

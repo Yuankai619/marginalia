@@ -23,10 +23,12 @@ pub(super) struct Question {
     pub context: ChatContext,
     pub label: String,
     pub mode: Mode,
+    /// Absent in questions saved before we tracked their position in the conversation.
+    pub message_count: Option<usize>,
 }
 
 impl Question {
-    pub(super) fn new(text: String, context: ChatContext, page: &str, mode: Mode) -> Self {
+    pub(super) fn new(text: String, context: ChatContext, page: &str, mode: Mode, message_count: usize) -> Self {
         let mut label = page.to_owned();
         if let Some(selection) = &context.selection {
             label.push_str(match selection.source {
@@ -37,7 +39,7 @@ impl Question {
         if context.region.is_some() {
             label.push_str("，投影片框選範圍");
         }
-        Self { text, context, label, mode }
+        Self { text, context, label, mode, message_count: Some(message_count) }
     }
 
     pub(super) fn item(&self) -> Item {
@@ -45,7 +47,9 @@ impl Question {
     }
 
     fn already_saved(&self, messages: &[ChatMessage]) -> bool {
-        messages.iter().rev().find(|m| m.role == "user").is_some_and(|m| m.content == self.text)
+        let Some(before) = self.message_count else { return false };
+        matches!(messages.get(before..), Some([user, answer, ..])
+            if user.role == "user" && user.content == self.text && answer.role == "assistant")
     }
 }
 
@@ -87,6 +91,7 @@ impl AgentPanel {
             match chat {
                 Ok(chat) => {
                     panel.saved.id = Some(chat.id);
+                    panel.saved_messages = chat.messages.len();
                     // The backend may have finished before the connection dropped.
                     if !restore || panel.saved.pending.as_ref().is_some_and(|q| q.already_saved(&chat.messages)) {
                         panel.saved.pending = None;
@@ -109,6 +114,7 @@ impl AgentPanel {
                 Err(error) if restore => {
                     if error.status() == Some(404) {
                         panel.saved.id = None;
+                        panel.saved_messages = 0;
                     }
                 }
                 Err(error) => return ui::notify_error("無法開啟對話", error, window, cx),
@@ -133,16 +139,23 @@ mod tests {
             selection: Some(Selection { source: SelectionSource::Transcript, text: "冷卻".into() }),
             region: Some(Region { x: 0.2, y: 0.1, w: 0.3, h: 0.4 }),
         };
-        let question = Question::new("水蒸氣會怎麼變化？".into(), context, "第 2 頁", Mode::Interview);
+        let question = Question::new("水蒸氣會怎麼變化？".into(), context, "第 2 頁", Mode::Interview, 2);
         assert_eq!(question.label, "第 2 頁，選取的逐字稿，投影片框選範圍");
         let saved =
             SavedChat { id: Some("chat".into()), pending: Some(question.clone()), draft: "下一個問題".into() };
         let json = serde_json::to_string(&saved).unwrap();
         assert_eq!(serde_json::from_str::<SavedChat>(&json).unwrap(), saved);
-        let mut history = vec![ChatMessage { role: "user".into(), content: "前一個問題".into() }];
+        let mut history = vec![
+            ChatMessage { role: "user".into(), content: question.text.clone() },
+            ChatMessage { role: "assistant".into(), content: "上一個回答".into() },
+        ];
+        // A second question can repeat the first one verbatim.
         assert!(!question.already_saved(&history));
         history.push(ChatMessage { role: "user".into(), content: question.text.clone() });
         history.push(ChatMessage { role: "assistant".into(), content: "變成水滴".into() });
         assert!(question.already_saved(&history));
+        let mut old = serde_json::to_value(&question).unwrap();
+        old.as_object_mut().unwrap().remove("message_count");
+        assert!(!serde_json::from_value::<Question>(old).unwrap().already_saved(&history));
     }
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type DataAdapter, HttpError } from "@/lib/adapter";
+import { hasSavedAnswer } from "@/lib/chat";
 import type { Account, Chat, ChatContext, ChatSummary } from "@/lib/types";
 import { useStored } from "@/lib/use-stored";
 import { errorMessage } from "@/lib/utils";
@@ -49,6 +50,7 @@ type Pending = {
   label?: string;
   mode: ChatMode;
   chatId: string | null;
+  messageCount?: number;
 };
 const isPending = (value: unknown) =>
   !!value &&
@@ -177,6 +179,7 @@ export function useChat(data: DataAdapter, courseId: string) {
     null,
     isPending,
   );
+  const savedMessages = useRef(pending?.messageCount ?? 0);
   /** Puts the unanswered question back at the end of the conversation, ready to be asked again. */
   const showPending = () => {
     if (!pending) return;
@@ -189,8 +192,7 @@ export function useChat(data: DataAdapter, courseId: string) {
     ];
     setItems((all) => {
       // React runs effects twice in development.
-      if (all.findLast((item) => item.kind === "user")?.text === pending.text)
-        return all;
+      if (all.at(-1)?.kind === "error") return all;
       return [
         ...all,
         {
@@ -222,9 +224,7 @@ export function useChat(data: DataAdapter, courseId: string) {
             if (!current) return;
             showChat(chat);
             if (pending?.chatId !== chatId) return;
-            const asked = chat.messages.findLast((m) => m.role === "user");
-            // The answer was saved, only the last word of it got lost on the way.
-            if (asked?.content === pending.text) setPending(null);
+            if (hasSavedAnswer(chat.messages, pending)) setPending(null);
             else showPending();
           },
           (error) => {
@@ -258,6 +258,7 @@ export function useChat(data: DataAdapter, courseId: string) {
   };
   const showChat = (chat: Chat) => {
     lastAsk.current = null;
+    savedMessages.current = chat.messages.length;
     setChatId(chat.id);
     setMode((chat.mode as ChatMode) in MODES ? (chat.mode as ChatMode) : "qa");
     setItems(
@@ -291,6 +292,7 @@ export function useChat(data: DataAdapter, courseId: string) {
       setMode(asMode);
       setChatId(null);
     }
+    if (!id) savedMessages.current = 0;
     lastAsk.current = [text, context, contextLabel, useMode];
     setPending({
       text: message,
@@ -298,6 +300,7 @@ export function useChat(data: DataAdapter, courseId: string) {
       label: contextLabel,
       mode: useMode,
       chatId: id,
+      messageCount: savedMessages.current,
     });
     const abort = new AbortController();
     controller.current = abort;
@@ -333,7 +336,11 @@ export function useChat(data: DataAdapter, courseId: string) {
             setChatId(chatId);
             setPending((old) => old && { ...old, chatId });
           }
-          if (event.type === "done") setPending(null);
+          if (event.type === "done") {
+            // Only completed turns add a question and answer to the history.
+            savedMessages.current += 2;
+            setPending(null);
+          }
           if (event.type === "text" && event.delta) {
             const delta = event.delta;
             update((all) => {

@@ -152,7 +152,10 @@ enum View {
     Connect,
 }
 
-pub struct Close;
+pub enum Event {
+    Close,
+    RegionCleared,
+}
 
 pub struct AgentPanel {
     course: String,
@@ -163,6 +166,7 @@ pub struct AgentPanel {
     mode: Mode,
     key: Option<String>,
     saved: SavedChat,
+    saved_messages: usize,
     items: Vec<Item>,
     turn: Option<Turn>,
     history: Option<Result<Vec<ChatSummary>, String>>,
@@ -175,7 +179,7 @@ pub struct AgentPanel {
     _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<Close> for AgentPanel {}
+impl EventEmitter<Event> for AgentPanel {}
 
 impl AgentPanel {
     pub fn new(
@@ -231,6 +235,7 @@ impl AgentPanel {
             context: ChatContext::default(),
             mode: Mode::Questions,
             key,
+            saved_messages: saved.pending.as_ref().and_then(|q| q.message_count).unwrap_or_default(),
             saved,
             items: Vec::new(),
             turn: None,
@@ -295,6 +300,7 @@ impl AgentPanel {
         if self.turn.is_none() {
             self.opening = None;
             self.saved.id = None;
+            self.saved_messages = 0;
             self.saved.pending = None;
             self.remember(cx);
             self.copied = None;
@@ -323,10 +329,16 @@ impl AgentPanel {
         self.new_chat(cx);
     }
 
-    fn question(&mut self, text: String) -> Question {
-        let question = Question::new(text, self.context.clone(), &self.page, self.mode);
+    fn clear_region(&mut self, cx: &mut Context<Self>) {
+        if self.context.region.take().is_some() {
+            cx.emit(Event::RegionCleared);
+        }
+    }
+
+    fn question(&mut self, text: String, cx: &mut Context<Self>) -> Question {
+        let question = Question::new(text, self.context.clone(), &self.page, self.mode, self.saved_messages);
         self.context.selection = None;
-        self.context.region = None;
+        self.clear_region(cx);
         question
     }
 
@@ -337,11 +349,12 @@ impl AgentPanel {
         }
         let question = match ask {
             Ask::Retry => {
-                let Some(question) = self.saved.pending.clone() else { return };
+                let Some(mut question) = self.saved.pending.clone() else { return };
                 if !matches!(self.items.last(), Some(Item::Error(_))) {
                     return;
                 }
                 replace_failed_turn(&mut self.items);
+                question.message_count = Some(self.saved_messages);
                 question
             }
             Ask::Draft => {
@@ -352,14 +365,14 @@ impl AgentPanel {
                 // set_value does not emit InputEvent::Change.
                 self.saved.draft.clear();
                 self.input.update(cx, |input, cx| input.set_value("", window, cx));
-                self.question(text)
+                self.question(text, cx)
             }
             Ask::Quick(mode, prompt) => {
                 if mode != self.mode {
                     self.set_mode_now(mode, window, cx);
                     self.new_chat(cx);
                 }
-                self.question(prompt.to_owned())
+                self.question(prompt.to_owned(), cx)
             }
         };
         let request = ChatRequest {
@@ -418,6 +431,8 @@ impl AgentPanel {
                 self.remember(cx);
             }
             ChatEvent::Done { chat_id } => {
+                // The backend commits the question and answer together.
+                self.saved_messages += 2;
                 self.saved.id = chat_id.or(self.saved.id.take());
                 self.saved.pending = None;
                 self.remember(cx);
@@ -567,7 +582,8 @@ impl AgentPanel {
                             )
                     })
                     .child(
-                        ui::tool("close", IconName::X, "收起助教").on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
+                        ui::tool("close", IconName::X, "收起助教")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Close))),
                     ),
             )
     }
@@ -857,7 +873,10 @@ impl AgentPanel {
 
     fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = *tokens(cx);
-        let chip = |id: &'static str, text: String, remove: Option<fn(&mut ChatContext)>, cx: &mut Context<Self>| {
+        let chip = |id: &'static str,
+                    text: String,
+                    remove: Option<fn(&mut Self, &mut Context<Self>)>,
+                    cx: &mut Context<Self>| {
             let full = if remove.is_none() {
                 SharedString::from("助教會以這一頁的投影片、筆記和老師的講解為主回答")
             } else {
@@ -883,7 +902,7 @@ impl AgentPanel {
                 .children(remove.map(|remove| {
                     ui::tool((id, 1usize), IconName::X, "移除這段內容").xsmall().on_click(cx.listener(
                         move |panel, _, _, cx| {
-                            remove(&mut panel.context);
+                            remove(panel, cx);
                             cx.notify();
                         },
                     ))
@@ -893,10 +912,10 @@ impl AgentPanel {
         if let Some(selection) = &self.context.selection {
             let source = if selection.source == SelectionSource::Note { "筆記" } else { "逐字稿" };
             let text = format!("{source}：「{}」", selection.text.split_whitespace().collect::<Vec<_>>().join(" "));
-            chips.push(chip("chip-selection", text, Some(|context| context.selection = None), cx));
+            chips.push(chip("chip-selection", text, Some(|panel, _| panel.context.selection = None), cx));
         }
         if self.context.region.is_some() {
-            chips.push(chip("chip-region", "投影片框選範圍".into(), Some(|context| context.region = None), cx));
+            chips.push(chip("chip-region", "投影片框選範圍".into(), Some(Self::clear_region), cx));
         }
         let running = self.turn.is_some();
         let modes = Mode::ALL.map(|mode| {

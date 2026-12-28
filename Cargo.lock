@@ -4475,7 +4475,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "marginalia-backend"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "getrandom 0.4.4",
  "log",
@@ -4491,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "marginalia-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ashpd 0.14.3",
@@ -4509,7 +4509,7 @@ dependencies = [
 
 [[package]]
 name = "marginalia-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "futures-util",
@@ -4524,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "marginalia-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "marginalia-client",
  "markdown",
@@ -4535,7 +4535,7 @@ dependencies = [
 
 [[package]]
 name = "marginalia-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "marginalia-media"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cpal",
  "log",
@@ -4576,7 +4576,7 @@ dependencies = [
 
 [[package]]
 name = "marginalia-update"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "getrandom 0.4.4",

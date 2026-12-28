@@ -361,7 +361,7 @@ impl PlayerView {
         }
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn header(&self, can_move: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = *tokens(cx);
         let small = self.shape == Shape::Small;
         let button = |id, icon, label, shape| {
@@ -381,7 +381,7 @@ impl PlayerView {
             .pr_1p5()
             .child(ui::icon(IconName::Film).text_color(t.muted_foreground))
             .child(div().flex_1().min_w_0().ml_1().truncate().font_px(12.5).medium().child(self.title.clone()))
-            .when(self.shape != Shape::Large, |row| {
+            .when(can_move, |row| {
                 let (icon, label) = if settings(cx).player_left {
                     (IconName::ArrowRight, "播放器移到右邊")
                 } else {
@@ -437,8 +437,7 @@ impl PlayerView {
             .map(|screen| match self.shape {
                 _ if self.projection.is_some() => screen.flex_1().min_h_0(),
                 Shape::Large => screen.flex_1().min_h_0(),
-                Shape::Usual => screen.h(px(247.)),
-                Shape::Small => screen.h(px(146.)),
+                Shape::Usual | Shape::Small => screen.aspect_ratio(16. / 9.),
             })
             .on_click(cx.listener(|view, _, window, cx| view.toggle(window, cx)));
         screen
@@ -582,7 +581,7 @@ impl Render for PlayerView {
         if self.projection.is_some() {
             return div()
                 .absolute()
-                .right_4()
+                .right(px(16. + self.right_inset))
                 .bottom_4()
                 .child(
                     ui::outline("bring-back", "收回播放器")
@@ -590,6 +589,8 @@ impl Render for PlayerView {
                 )
                 .into_any_element();
         }
+        let width: f32 = if self.shape == Shape::Small { 260. } else { 440. };
+        let available = f32::from(window.viewport_size().width) - self.right_inset - 32.;
         let ring = t.ring;
         div()
             .id("player")
@@ -610,19 +611,14 @@ impl Render for PlayerView {
             .bg(t.card)
             .focus_visible(move |style| style.border_color(ring))
             .map(|panel| match self.shape {
-                Shape::Large => panel.inset_0(),
+                Shape::Large => panel.inset_0().right(px(self.right_inset)),
                 Shape::Usual | Shape::Small => {
-                    let width = if self.shape == Shape::Usual { 440. } else { 260. };
-                    let room = (f32::from(window.viewport_size().width) - width - 32.).max(0.);
-                    let side = if settings(cx).player_left {
-                        panel.left_4()
-                    } else {
-                        panel.right(px(16. + self.right_inset.min(room)))
-                    };
-                    side.bottom_4().w(px(width)).rounded(px(10.)).shadow_lg()
+                    let side =
+                        if settings(cx).player_left { panel.left_4() } else { panel.right(px(16. + self.right_inset)) };
+                    side.bottom_4().w(px(width.min(available))).rounded(px(10.)).shadow_lg()
                 }
             })
-            .child(self.header(cx))
+            .child(self.header(self.shape != Shape::Large && width < available, cx))
             .child(self.screen(cx))
             .child(self.controls(cx))
             .into_any_element()

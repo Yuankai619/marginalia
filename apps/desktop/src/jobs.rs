@@ -1,4 +1,4 @@
-//! What a background job looks like to the reader: the wording, and the card the course and exam pages share
+//! What a background job looks like to the reader: the wording, and the card the course, reader and exam pages share
 //! (apps/web/src/lib/job-view.ts, components/course/JobCard.tsx).
 
 use std::rc::Rc;
@@ -326,6 +326,25 @@ mod tests {
         let reviewed = json!({ "message": "檢查筆記：第 1/3 頁", "params": { "options": { "review": true } } });
         assert_eq!(now(reviewed), Some(("檢查筆記", Phase::Running)));
         assert_eq!(phases(&job(json!({ "kind": "export" }))).len(), 0);
+    }
+
+    #[test]
+    fn pipeline_progress_accounts_for_the_optional_review() {
+        let mut job = Job {
+            kind: "pipeline".into(),
+            state: JobState::Running,
+            progress: 0.81,
+            message: "完成".into(),
+            params: json!({"options":{"review":true}}),
+            ..Default::default()
+        };
+        assert_eq!(detail(&job), "準備下一步");
+        assert_eq!(phases(&job).last().copied(), Some(("檢查筆記", Phase::Running)));
+        job.message = "產生筆記：第 3 頁".into();
+        assert_eq!(detail(&job), "第 3 頁");
+        assert_eq!(phases(&job).get(4).copied(), Some(("寫筆記", Phase::Running)));
+        job.params = json!({});
+        assert_eq!(phases(&job).len(), 5);
     }
 
     #[test]
