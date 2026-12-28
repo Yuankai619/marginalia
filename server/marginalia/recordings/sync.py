@@ -43,7 +43,7 @@ def held(ids: list[str]) -> Iterator[None]:
                 raise Busy("錄製正在更新，請稍後再試")
             stack.callback(lock.release)
         stack.enter_context(store.lock)
-        if any(r["state"] == "recording" and store.active(r["id"]) for r in map(store.load, ids)):
+        if any(r["state"] == "recording" and store.active(r) for r in map(store.load, ids)):
             raise Busy("這門課正在錄製，請先停止錄製")
         yield
 

@@ -15,8 +15,9 @@ from .models import ENCODER, unit
 
 lock = RLock()
 MIN_MATCH = 0.80
-CHANNEL_PENALTY = 0.02
-SUGGEST = 0.70
+CAUTIOUS_MATCH = 0.82
+CHANNEL_STABILITY = 0.90
+SUGGEST = 0.72
 MARGIN = 0.12
 
 
@@ -75,6 +76,7 @@ def enroll(
     *,
     add_to: str | None = None,
     channel: np.ndarray | None = None,
+    confirmation: str | None = None,
 ) -> str:
     with lock:
         entries = read()
@@ -92,6 +94,14 @@ def enroll(
                 "createdAt": store.now(),
                 "vectors": [],
             }
+        if confirmation:
+            if add_to is None or channel is None:
+                raise ValueError("A confirmation requires an entry and both vectors")
+            # Legacy samples may lack a channel, so the two offsets can differ.
+            entry.setdefault("confirmations", {})[confirmation] = [
+                len(entry["vectors"]),
+                len(entry.get("channels", [])),
+            ]
         entry["vectors"].append(unit(vector).tolist())
         if channel is not None:
             entry.setdefault("channels", []).append(unit(channel).tolist())
@@ -110,11 +120,38 @@ def update(pid: str, *, name: str | None = None, source: str | None = None) -> d
             if source == pid:
                 raise HTTPException(422, "不能合併同一筆聲紋")
             other = find(entries, source)
+            for token, (v, c) in other.get("confirmations", {}).items():
+                entry.setdefault("confirmations", {})[token] = [
+                    v + len(entry["vectors"]),
+                    c + len(entry.get("channels", [])),
+                ]
             entry["vectors"].extend(other["vectors"])
             entry.setdefault("channels", []).extend(other.get("channels", []))
             del entries[source]
         write(entries)
         return public(entry)
+
+
+def remove_confirmation(token: str) -> None:
+    with lock:
+        entries = read()
+        for entry in entries.values():
+            marks = entry.get("confirmations", {})
+            if token not in marks:
+                continue
+            indices = marks.pop(token)
+            for i, key in enumerate(("vectors", "channels")):
+                del entry[key][indices[i]]
+                if not entry[key]:
+                    del entry[key]
+                for pair in marks.values():
+                    if pair[i] > indices[i]:
+                        pair[i] -= 1
+            if not marks:
+                del entry["confirmations"]
+            write(entries)
+            return
+        # The user may have already deleted the entire voiceprint.
 
 
 def delete(pid: str) -> None:
@@ -125,17 +162,47 @@ def delete(pid: str) -> None:
         write(entries)
 
 
-def similarity(entry: dict, vector: np.ndarray, channel: np.ndarray | None) -> float:
+def similarity(
+    entry: dict,
+    vector: np.ndarray,
+    channel: np.ndarray | None,
+    *,
+    channel_penalty: float = 0.0,
+) -> float:
     # Permit one simulated channel, never compare two artificially noisy voices.
     center = unit(np.mean(entry["vectors"], axis=0))
     scores = [vector @ center]
     if entry.get("channels"):
         scores.append(
-            vector @ unit(np.mean(entry["channels"], axis=0)) - CHANNEL_PENALTY
+            vector @ unit(np.mean(entry["channels"], axis=0)) - channel_penalty
         )
     if channel is not None:
-        scores.append(channel @ center - CHANNEL_PENALTY)
+        scores.append(channel @ center - channel_penalty)
     return float(max(scores))
+
+
+def required_score(
+    entry: dict, vector: np.ndarray, channel: np.ndarray | None
+) -> float:
+    # On two similarly noisy microphones, even unrelated speakers can score
+    # highly. Use a stricter cutoff if neither simulated view changes much.
+    if channel is None or len(entry.get("channels", [])) != len(entry["vectors"]):
+        return CAUTIOUS_MATCH
+    if vector @ channel < CHANNEL_STABILITY:
+        return MIN_MATCH
+    center = unit(np.mean(entry["vectors"], axis=0))
+    variant = unit(np.mean(entry["channels"], axis=0))
+    return CAUTIOUS_MATCH if center @ variant >= CHANNEL_STABILITY else MIN_MATCH
+
+
+def candidate(
+    scores: list[tuple[float, str]], suggest: float = SUGGEST
+) -> tuple[float, str | None]:
+    """Best score and eligible identity from ascending nonempty scores."""
+    best, pid = scores[-1]
+    if best < suggest or (len(scores) > 1 and best - scores[-2][0] < MARGIN):
+        return best, None
+    return best, pid
 
 
 def recognize(
@@ -156,16 +223,19 @@ def recognize(
         scores = sorted(
             (similarity(entry, vector, channel), pid) for pid, entry in entries.items()
         )
-        best, pid = scores[-1]
+        best, pid = candidate(scores)
         if best < 0.40:
             speaker["match"] = "unknown"
-        elif best >= SUGGEST and (len(scores) == 1 or best - scores[-2][0] >= MARGIN):
+        elif pid is not None:
             candidates.setdefault(pid, []).append((speaker, best))
     for pid, matches in candidates.items():
         if len(matches) != 1:
             continue
         speaker, score = matches[0]
-        if score >= MIN_MATCH:
+        sid = speaker["id"]
+        if score >= required_score(
+            entries[pid], vectors[sid], (channels or {}).get(sid)
+        ):
             speaker.update(match="automatic", name=entries[pid]["name"], voiceprint=pid)
         else:
             speaker["suggestion"] = pid
