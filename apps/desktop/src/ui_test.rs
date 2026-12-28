@@ -22,6 +22,7 @@ use crate::{
 
 mod data;
 mod editing;
+mod keys;
 mod reader;
 mod recording;
 
