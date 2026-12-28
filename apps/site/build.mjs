@@ -203,7 +203,7 @@ ${head(page, other)}
         <dl>${platforms
           .map((platform) => {
             const [requirements, instructions] = platform[page.lang];
-            return `<dt><a class="start" href="${repo}/releases/download/desktop-v0.1.0-preview.1/${platform.file}">${platform.name} ${external}</a> ${requirements}</dt>
+            return `<dt><a class="start" href="${repo}/releases/download/desktop-v0.1.1/${platform.file}">${platform.name} ${external}</a> ${requirements}</dt>
           <dd>${instructions}</dd>`;
           })
           .join("\n        ")}</dl>
