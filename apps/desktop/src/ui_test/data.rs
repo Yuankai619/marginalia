@@ -188,7 +188,10 @@ fn the_time_set_a_moment_ago_counts(cx: &mut TestAppContext) {
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file).ok()?).ok()?;
         (saved["options"]["minutes"] == 7).then_some(())
     });
-    let quiz = open_quiz(&mut driver, &shell);
+    // With the tab, as leaving the page would ask until the answer is there.
+    driver.click(("tab", 2usize));
+    driver.until("the questions", |window, _| window.try_find("option-q1-0"));
+    let quiz = driver.act(|_, cx| shell.read(cx).exam().unwrap().read(cx).quiz.clone()).unwrap();
     driver.until("the new limit", |_, cx| (quiz.read(cx).paper().1 == 7 * 60).then_some(()));
     driver.close();
 }
