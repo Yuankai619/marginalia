@@ -8,10 +8,10 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, ElementInputHandler, Entity, TestAppContext, Window, WindowHandle,
+    App, AppContext as _, ElementId, ElementInputHandler, Entity, TestAppContext, Window, WindowHandle,
     component::{Root, WindowExt as _},
     px, size,
-    test::{TestInput, TestWindowExt as _},
+    test::{TestInput, TestQueryExt as _, TestWindowExt as _},
 };
 
 use crate::{
@@ -19,6 +19,9 @@ use crate::{
     settings::Settings,
     shell::{Route, Shell, go},
 };
+
+mod data;
+mod editing;
 
 const NOTE: &str = "---\nstatus: generated\nupdatedAt: 2026-11-04T00:00:00Z\n---\n先到先做。\n";
 
@@ -58,6 +61,29 @@ impl Driver<'_> {
         self.act(|_, cx| crate::session::session(cx).update(cx, |session, _| session.shut_down()));
     }
 
+    /// Clicks `id` once it is there.
+    fn click(&mut self, id: impl Into<ElementId>) {
+        let id = id.into();
+        self.until(&format!("{id:?}"), |window, _| window.try_find(id.clone()));
+        self.act(|window, cx| window.click(id, cx));
+    }
+
+    /// The same in a notification, which slides in from above.
+    fn click_news(&mut self, id: &'static str) {
+        self.until(id, |window, _| window.try_find(id).filter(|button| button.bounds().top() > px(16.)));
+        self.act(|window, cx| window.click(id, cx));
+    }
+
+    /// Says yes to the question that is about to be asked.
+    fn confirm(&mut self) {
+        self.until("the question", |window, _| window.try_find_by_label("取消"));
+        // 「取消」has the focus first.
+        self.act(|window, cx| {
+            window.press("tab", cx);
+            window.press("enter", cx);
+        });
+    }
+
     /// The backend is another process, so this waits in real time.
     fn until<R>(&mut self, what: &str, mut found: impl FnMut(&mut Window, &mut App) -> Option<R>) -> R {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -87,9 +113,15 @@ fn open<'a>(dir: &Path, cx: &'a mut TestAppContext) -> (Driver<'a>, Entity<Shell
     if !courses.exists() {
         make_course(&courses);
     }
+    open_with(dir, None, cx)
+}
+
+/// The same over other `courses`.
+fn open_with<'a>(dir: &Path, courses: Option<PathBuf>, cx: &'a mut TestAppContext) -> (Driver<'a>, Entity<Shell>) {
     cx.executor().allow_parking();
-    let settings = Settings { welcomed: true, check_updates: false, courses: Some(courses), ..Settings::default() };
     let paths = Paths { data: dir.join("data"), install: None, versions: Some(dir.join("versions")) };
+    let courses = courses.or_else(|| Some(dir.join("courses")));
+    let settings = Settings { welcomed: true, check_updates: false, courses, ..Settings::load(&paths.settings()) };
     let log = paths.log("backend.log");
     cx.update(|cx| crate::start(paths, settings, None, cx));
     let mut made = None;
@@ -394,16 +426,9 @@ fn deleted_slides_come_back(cx: &mut TestAppContext) {
         window.press("up", cx);
         window.press("enter", cx);
     });
-    driver.until("the question", |window, cx| window.has_active_dialog(cx).then_some(()));
-    // 「取消」has the focus first.
-    driver.act(|window, cx| {
-        window.press("tab", cx);
-        window.press("enter", cx);
-    });
+    driver.confirm();
     driver.until("the slides to go", |window, _| window.try_find("deck-ch1").is_none().then_some(()));
-    // It slides in from above.
-    driver.until("the offer to undo", |window, _| window.try_find("undo").filter(|undo| undo.bounds().top() > px(16.)));
-    driver.act(|window, cx| window.click("undo", cx));
+    driver.click_news("undo");
     driver.until("the slides", |window, _| window.try_find("deck-ch1"));
     assert!(dir.path().join("courses/demo/notes/ch1/001.md").is_file());
     driver.close();
@@ -435,7 +460,19 @@ fn an_update_waits_for_what_the_backend_is_doing(cx: &mut TestAppContext) {
     });
     fs::write(recording.join("session.json"), session.to_string()).unwrap();
     driver.act(|window, cx| shell.update(cx, |shell, cx| shell.restart_to_update(window, cx)));
-    driver.until("the reason", |window, cx| (!window.notifications(cx).is_empty()).then_some(()));
+    driver.until("the reason", |window, _| window.try_find("update-later"));
+    assert!(driver.act(|window, _| window.try_find(("discard-recording", 0usize))).is_none(), "it still goes on");
+    driver.click("update-later");
+    // Nothing arrives any more, so the user may decide.
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+    fs::File::options().write(true).open(recording.join("session.json")).unwrap().set_modified(long_ago).unwrap();
+    driver.act(|window, cx| shell.update(cx, |shell, cx| shell.restart_to_update(window, cx)));
+    driver.until("the recording", |window, _| window.try_find(("discard-recording", 0usize)));
     assert!(!paused(&client));
+    driver.act(|window, cx| window.click(("discard-recording", 0usize), cx));
+    driver.confirm();
+    driver.until("nothing to be left", |window, _| window.try_find("update-now"));
+    assert!(!recording.exists());
+    assert!(driver.act(|window, cx| window.notifications(cx).is_empty()));
     driver.close();
 }

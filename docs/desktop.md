@@ -19,7 +19,16 @@
 | --- | --- | --- | --- |
 | 課程（預設）、設定、紀錄檔 | `~/.local/share/marginalia` | `~/Library/Application Support/Marginalia` | `%LOCALAPPDATA%\Marginalia` |
 
-還沒存檔的筆記草稿存在同一個資料夾的 `drafts/`，存檔或捨棄後就刪掉。課程資料夾可以在設定裡換。程式本身不寫入安裝資料夾，更新或移除程式都不會動到這些資料。
+課程資料夾可以在設定裡換。程式本身不寫入安裝資料夾，更新或移除程式都不會動到這些資料。
+
+### 還沒存檔的內容
+
+- 筆記和講義的草稿存在同一個資料夾的 `drafts/`，每份一個檔案，存檔或捨棄後就刪掉。規則和網頁版相同，見
+  [`architecture.md`](architecture.md) 的 Unsaved text：`src/drafts.rs` 是規則和儲存，`src/drafting.rs` 接上編輯器、存檔和詢問，
+  頁面只實作它的 `Page`。測試沿用網頁版 `drafts.test.mjs` 的名稱。
+- 作答草稿和計時存在 `desktop.json`，交卷成功後清掉，失敗時保留。
+- 草稿、作答、上次讀到的頁和圖片快取都以「課程資料夾＋課程或考試的 `uid`」命名，複製出來的資料夾有同一門課也不會混在一起。
+  以前沒有資料夾名稱的作答草稿分不出屬於誰，會先問使用者要不要接著用。換資料夾時，舊資料夾的請求和頁面都作廢。
 
 ## 組成
 
@@ -30,6 +39,7 @@ apps/desktop/                GPUI 介面
   src/player.rs              錄影播放器
   src/export.rs              匯出唯讀網站
   src/updates.rs             更新的時機與說明
+  src/drafts.rs              還沒存檔的文字：規則與儲存
   release/                   打包、圖示以外的安裝檔案、更新清單
 crates/marginalia-backend/   尋找工具、啟動與關閉 Python 後端
 crates/marginalia-client/    HTTP API 與 SSE 的型別與呼叫
@@ -124,6 +134,18 @@ Homebrew、`~/.local/bin`、LibreOffice 的安裝位置等常見路徑。
 
 沒有設定 `MARGINALIA_UPDATE_KEY` 就編譯的版本（包括開發版）不檢查更新。
 
+### Linux 的安裝與移除
+
+`install.sh` 只負責呼叫 `marginalia-updater`，做事的是 `crates/marginalia-update/src/setup.rs`。安裝、更新和移除守同一條規則：
+**只動清單上、而且內容沒有改過的檔案**。
+
+- 打包時把每個檔案的雜湊寫進 `files.json`。安裝只複製清單上的檔案，核對完整之後才換掉舊的；選單項目和圖示另外記在
+  `outside.json`。
+- 安裝的資料夾裡有不認得或改過的檔案時，不安裝新的，並說明是哪一個。沒有清單的舊資料夾也一樣，請先自己移開。
+- `install.sh --remove` 刪掉安裝的檔案，以及 `state.json` 記錄的下載版本。版本資料夾裡有別的檔案就整個留著，安裝的資料夾則只
+  留下不認得的檔案，兩種都會列出來。課程、設定和草稿不會動。
+- 應用還開著時，安裝和移除都會停下來。
+
 ### 用本機來源測試更新
 
 `apps/desktop/scripts/release-server.py` 把一個打包好的檔案當成 release 提供，用臨時金鑰簽章，並可以模擬檔案損毀、
@@ -163,7 +185,7 @@ cargo test --workspace --locked
 
 `.github/workflows/desktop-release.yml`：
 
-- 手動執行：建置三個系統的檔案並存成 artifact，不發佈。
+- 手動執行：建置三個系統的檔案並存成 artifact。不論選分支或標籤，都不簽更新清單，也不發佈。
 - 推送 `vX.Y.Z` 標籤（要跟 `Cargo.toml` 的版本相同）：另外簽署更新清單，建立**草稿** release。有人把草稿發佈成
   latest 之後，使用者的應用才會看到更新。
 
@@ -188,7 +210,7 @@ repository 層級的 variables 和 secrets，因為建置的工作不在那個 e
 | `APPLE_ID`、`APPLE_APP_PASSWORD`、`APPLE_TEAM_ID` | secret | 公證 | 有憑證時這一步會失敗 |
 | `WINDOWS_CERTIFICATE`、`WINDOWS_CERTIFICATE_PASSWORD` | secret | 程式碼簽章憑證（base64 的 .pfx） | SmartScreen 會警告 |
 
-`release` environment 建議設定需要人工核准。
+`release` environment 建議設定需要人工核准。這個流程用到的 Actions 都固定在完整的 commit SHA，升級時連同後面的版本註解一起改。
 
 ## 之後要加的錄音
 

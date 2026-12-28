@@ -1,14 +1,14 @@
 //! What every page shares: the backend process and its client, running jobs, and the settings.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Weak},
     time::Duration,
 };
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use marginalia_backend::{Backend, Launch, tools};
-use marginalia_client::{Client, Job};
+use marginalia_client::{Client, CourseInfo, Job};
 use marginalia_core::strings::{EN, Strings, ZH};
 
 use crate::{net, paths::Paths, settings::Settings};
@@ -34,10 +34,15 @@ pub struct Session {
     pub paths: Arc<Paths>,
     pub settings: Settings,
     pub state: State,
+    folder: String,
+    /// The `uid`s of the courses seen in this folder, by id: another course may take over the name of a deleted one.
+    uids: HashMap<String, String>,
     /// The newest state of every job seen since the backend started.
     pub jobs: BTreeMap<String, Job>,
     /// Work outside the backend's job list that must not be cut off: agent replies, an export. Named for the user.
     working: Vec<(Weak<()>, &'static str)>,
+    /// The courses are being copied to another folder.
+    pub moving: bool,
     pub ffmpeg: Option<std::path::PathBuf>,
     /// The PATH the backend was started with.
     pub path: std::ffi::OsString,
@@ -56,8 +61,11 @@ pub fn init(paths: Paths, settings: Settings, cx: &mut App) -> Entity<Session> {
         paths: Arc::new(paths),
         settings,
         state: State::Starting,
+        folder: String::new(),
+        uids: HashMap::new(),
         jobs: BTreeMap::new(),
         working: Vec::new(),
+        moving: false,
         ffmpeg: None,
         path: Default::default(),
         backend: None,
@@ -123,11 +131,19 @@ impl Working {
     }
 }
 
+/// A courses folder without links in its path.
+pub fn name_of(folder: &std::path::Path) -> String {
+    folder.canonicalize().unwrap_or_else(|_| folder.to_owned()).to_string_lossy().into_owned()
+}
+
 impl Session {
     /// Starts the backend, or starts it again.
     pub fn connect(&mut self, cx: &mut Context<Self>) {
         self.state = State::Starting;
         self.jobs.clear();
+        // It may be another folder now.
+        self.folder = name_of(&self.courses());
+        self.uids.clear();
         cx.notify();
         self.path = tools::search_path();
         let launch = Launch {
@@ -156,6 +172,8 @@ impl Session {
                     let ready = this.update(cx, |this, cx| {
                         this.ffmpeg = backend.ffmpeg.clone();
                         this.backend = Some(backend);
+                        // The backend makes a new one, which only then has a real path.
+                        this.folder = name_of(&this.courses());
                         this.state = State::Ready(client.clone());
                         cx.emit(Event::Connected);
                         cx.notify();
@@ -251,10 +269,26 @@ impl Session {
             .unwrap_or_else(|| self.paths.default_courses())
     }
 
-    /// Names the courses folder in everything kept for a course outside of it.
-    pub fn folder_id(&self) -> String {
-        let folder = self.courses();
-        folder.canonicalize().unwrap_or(folder).to_string_lossy().into_owned()
+    /// Names the courses folder of the backend in everything kept for a course outside of it.
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    /// Remembers which course has this name now.
+    pub fn met(&mut self, course: &CourseInfo) {
+        if let Some(uid) = &course.uid {
+            self.uids.insert(course.id.clone(), uid.clone());
+        }
+    }
+
+    /// Names a course for what is kept of it outside its folder.
+    pub fn course_key(&self, course: &str) -> String {
+        format!("{}|{}", self.folder, self.uid(course))
+    }
+
+    /// Never used again by another course; the name for one that has none.
+    pub fn uid<'a>(&'a self, course: &'a str) -> &'a str {
+        self.uids.get(course).map_or(course, String::as_str)
     }
 
     /// What quitting now would cut off, in the user's words.

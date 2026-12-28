@@ -1,7 +1,7 @@
 //! One exam: its setup, the cram handout and the mock exam (apps/web/src/pages/Exam.tsx).
 
 mod handout;
-mod quiz;
+pub mod quiz;
 mod setup;
 
 use gpui_kit::{
@@ -45,9 +45,9 @@ pub struct ExamPage {
     tab: Option<Tab>,
     course: Option<CourseDetail>,
     detail: Option<Result<ExamDetail, String>>,
-    setup: Option<Entity<Setup>>,
+    pub setup: Option<Entity<Setup>>,
     handout: Option<Entity<Handout>>,
-    quiz: Option<Entity<QuizView>>,
+    pub quiz: Option<Entity<QuizView>>,
     loading: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -95,6 +95,7 @@ impl ExamPage {
         self.loading = Some(net::load(window, cx, work, |page: &mut Self, (course, detail): Loaded, window, cx| {
             match course.and_then(|course| detail.map(|detail| (course, detail))) {
                 Ok((course, detail)) => {
+                    session(cx).update(cx, |session, _| session.met(&course.info));
                     let first = page.course.is_none();
                     let tab = page.tab.unwrap_or(if detail.handout.is_empty() { Tab::Setup } else { Tab::Handout });
                     if let Some(setup) = &page.setup {
@@ -105,6 +106,7 @@ impl ExamPage {
                     }
                     page.course = Some(course);
                     page.detail = Some(Ok(detail));
+                    page.take_settings(cx);
                     if first {
                         page.open(tab, window, cx);
                     }
@@ -116,6 +118,21 @@ impl ExamPage {
         }));
     }
 
+    /// The time limit changes in the setup, saved or not, and shows in the mock exam.
+    fn take_settings(&mut self, cx: &mut Context<Self>) {
+        let (Some(setup), Some(Ok(detail))) = (&self.setup, &mut self.detail) else {
+            return;
+        };
+        let options = setup.read(cx).options();
+        if detail.exam.options != *options {
+            detail.exam.options = options.clone();
+        }
+        let minutes = options.minutes;
+        if let Some(quiz) = &self.quiz {
+            quiz.update(cx, |quiz, cx| quiz.set_limit(minutes, cx));
+        }
+    }
+
     fn open(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(course), Some(Ok(detail))) = (self.course.clone(), self.detail.clone()) else {
             return;
@@ -124,12 +141,15 @@ impl ExamPage {
         self.tab = Some(tab);
         match tab {
             Tab::Setup if self.setup.is_none() => {
-                self.setup = Some(cx.new(|cx| Setup::new(id, course, detail, window, cx)))
+                let setup = cx.new(|cx| Setup::new(id, course, detail, window, cx));
+                self._subscriptions.push(cx.observe(&setup, |page, _, cx| page.take_settings(cx)));
+                self.setup = Some(setup);
             }
             Tab::Handout if self.handout.is_none() => {
                 self.handout = Some(cx.new(|cx| Handout::new(id, course, detail, window, cx)));
             }
             // The answers so far are kept in the settings, so this only picks up regenerated questions.
+            Tab::Quiz if self.quiz.as_ref().is_some_and(|quiz| quiz.read(cx).submitting()) => {}
             Tab::Quiz => self.quiz = Some(cx.new(|cx| QuizView::new(id, detail, window, cx))),
             _ => {}
         }
@@ -156,6 +176,11 @@ impl ExamPage {
 
     pub fn route(&self) -> Route {
         Route::Exam { course: self.course_id.clone(), exam: self.exam_id.clone(), tab: self.tab }
+    }
+
+    #[cfg(test)]
+    pub fn section_editor(&self, cx: &App) -> Option<Entity<crate::editor::NoteEditor>> {
+        self.handout.as_ref()?.read(cx).open_editor()
     }
 
     pub fn unsaved(&self, cx: &App) -> bool {

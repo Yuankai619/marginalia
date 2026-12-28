@@ -6,5 +6,6 @@ mod exams;
 mod import;
 mod prompt;
 pub mod reader;
+pub mod recordings;
 pub mod settings;
 mod trash;

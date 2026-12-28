@@ -3,12 +3,20 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use gpui_kit::{App, AppContext as _, Entity, EntityId, Global, RenderImage, SharedString, Size, Task, Window, size};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, EntityId, Global, RenderImage, SharedString, Size, Task, Window, size,
+};
 use image::Frame;
+use marginalia_client::Client;
+use marginalia_core::images::course_of;
 
 use crate::{net, session};
 
 const BUDGET: usize = 320 * 1024 * 1024;
+/// Requests at a time.
+const AT_ONCE: usize = 6;
+/// Waiting for their turn. More than a window shows were scrolled past: they are asked for again when they come back.
+const WAITING: usize = 64;
 
 #[derive(Clone)]
 pub enum Loaded {
@@ -22,12 +30,26 @@ struct Entry {
     bytes: usize,
     used: u64,
     waiting: Vec<EntityId>,
-    _task: Option<Task<()>>,
+    /// `None` until it is its turn.
+    task: Option<Task<()>>,
+}
+
+/// The same address means another picture in another courses folder, and in a course that took over a name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Key {
+    /// `<folder>|<course uid>`
+    course: SharedString,
+    url: SharedString,
+}
+
+fn key(url: &SharedString, cx: &App) -> Key {
+    let course = course_of(url).unwrap_or_default();
+    Key { course: session::session(cx).read(cx).course_key(&course).into(), url: url.clone() }
 }
 
 #[derive(Default)]
 pub struct Images {
-    entries: HashMap<SharedString, Entry>,
+    entries: HashMap<Key, Entry>,
     clock: u64,
 }
 
@@ -39,28 +61,89 @@ pub fn init(cx: &mut App) {
     cx.set_global(Store(store));
 }
 
+/// For another backend: requests to the old one are dropped, and what they were for is asked for again. Pictures of
+/// another folder go.
+pub fn reconnect(cx: &mut App) {
+    let store = cx.global::<Store>().0.clone();
+    let folder = format!("{}|", session::session(cx).read(cx).folder());
+    store.update(cx, |images, cx| {
+        images.drop_where(|key, entry| !key.course.starts_with(&folder) || !matches!(entry.state, Loaded::Ready(_)), cx)
+    });
+}
+
 /// The image at `url` (`/files/…`), starting to load it the first time. The current view is drawn again when it
 /// arrives.
 pub fn get(url: &SharedString, window: &Window, cx: &mut App) -> Loaded {
     let view = window.current_view();
     let store = cx.global::<Store>().0.clone();
+    let key = key(url, cx);
     store.update(cx, |images, cx| {
         images.clock += 1;
         let now = images.clock;
-        if let Some(entry) = images.entries.get_mut(url) {
+        if let Some(entry) = images.entries.get_mut(&key) {
             entry.used = now;
             if matches!(entry.state, Loaded::Pending) && !entry.waiting.contains(&view) {
                 entry.waiting.push(view);
             }
             return entry.state.clone();
         }
-        let Some(client) = session::client(cx) else {
-            return Loaded::Pending;
-        };
+        let entry = Entry { state: Loaded::Pending, bytes: 0, used: now, waiting: vec![view], task: None };
+        images.entries.insert(key, entry);
+        images.load_next(cx);
+        Loaded::Pending
+    })
+}
+
+/// Forgets everything under `prefix`, after its files changed.
+pub fn forget(prefix: &str, cx: &mut App) {
+    let store = cx.global::<Store>().0.clone();
+    store.update(cx, |images, cx| images.drop_where(|key, _| key.url.starts_with(prefix), cx));
+}
+
+/// How many addresses with `part` in them have been asked for and not forgotten.
+#[cfg(test)]
+pub fn count(part: &str, cx: &App) -> usize {
+    cx.global::<Store>().0.read(cx).entries.keys().filter(|key| key.url.contains(part)).count()
+}
+
+/// How wide the picture at `url` is, once it is there.
+#[cfg(test)]
+pub fn width(url: &'static str, cx: &App) -> Option<u32> {
+    match &cx.global::<Store>().0.read(cx).entries.get(&key(&url.into(), cx))?.state {
+        Loaded::Ready(image) => Some(dimensions(image).width as u32),
+        _ => None,
+    }
+}
+
+impl Images {
+    /// Starts what was drawn last first, as many as may run at once.
+    fn load_next(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = session::client(cx) else { return };
+        let pending = |entry: &Entry| matches!(entry.state, Loaded::Pending);
+        let mut running = self.entries.values().filter(|entry| pending(entry) && entry.task.is_some()).count();
+        let queued = self.entries.iter().filter(|(_, entry)| pending(entry) && entry.task.is_none());
+        let mut queued: Vec<_> = queued.map(|(key, entry)| (entry.used, key.clone())).collect();
+        queued.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+        for (n, (_, key)) in queued.into_iter().enumerate() {
+            if running < AT_ONCE {
+                running += 1;
+                let task = Self::load(client.clone(), key.clone(), cx);
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.task = Some(task);
+                }
+            } else if n >= WAITING
+                && let Some(entry) = self.entries.remove(&key)
+            {
+                // Whoever still shows it asks again.
+                entry.waiting.into_iter().for_each(|view| App::notify(cx, view));
+            }
+        }
+    }
+
+    fn load(client: Client, key: Key, cx: &mut Context<Self>) -> Task<()> {
         let svg = cx.svg_renderer();
-        let key = url.clone();
         let request = net::send({
-            let url = url.to_string();
+            let url = key.url.to_string();
             async move {
                 let bytes = client.file(&url).await.map_err(|error| error.to_string())?;
                 tokio::task::spawn_blocking(move || {
@@ -74,27 +157,22 @@ pub fn get(url: &SharedString, window: &Window, cx: &mut App) -> Loaded {
                 .map_err(|error| error.to_string())?
             }
         });
-        let task = cx.spawn(async move |images, cx| {
+        cx.spawn(async move |images, cx| {
             let result = request.await;
-            let _ = images.update(cx, |images, cx| images.arrived(&key, result, cx));
-        });
-        let entry = Entry { state: Loaded::Pending, bytes: 0, used: now, waiting: vec![view], _task: Some(task) };
-        images.entries.insert(url.clone(), entry);
-        Loaded::Pending
-    })
-}
+            let _ = images.update(cx, |images, cx| {
+                images.arrived(&key, result, cx);
+                images.load_next(cx);
+            });
+        })
+    }
 
-/// Forgets everything under `prefix`, after its files changed.
-pub fn forget(prefix: &str, cx: &mut App) {
-    let store = cx.global::<Store>().0.clone();
-    store.update(cx, |images, cx| {
-        let stale: Vec<_> = images.entries.keys().filter(|key| key.starts_with(prefix)).cloned().collect();
-        stale.iter().for_each(|key| images.remove(key, cx));
-    });
-}
+    fn drop_where(&mut self, stale: impl Fn(&Key, &Entry) -> bool, cx: &mut App) {
+        let stale: Vec<_> =
+            self.entries.iter().filter(|(key, entry)| stale(key, entry)).map(|(key, _)| key.clone()).collect();
+        stale.iter().for_each(|key| self.remove(key, cx));
+    }
 
-impl Images {
-    fn arrived(&mut self, key: &SharedString, result: Result<Arc<RenderImage>, String>, cx: &mut App) {
+    fn arrived(&mut self, key: &Key, result: Result<Arc<RenderImage>, String>, cx: &mut App) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
@@ -104,7 +182,7 @@ impl Images {
                 Loaded::Ready(image)
             }
             Err(error) => {
-                log::warn!("image {key}: {error}");
+                log::warn!("image {}: {error}", key.url);
                 Loaded::Failed
             }
         };
@@ -125,7 +203,7 @@ impl Images {
         }
     }
 
-    fn remove(&mut self, key: &SharedString, cx: &mut App) {
+    fn remove(&mut self, key: &Key, cx: &mut App) {
         if let Some(Entry { state: Loaded::Ready(image), .. }) = self.entries.remove(key) {
             cx.drop_image(image, None);
         }

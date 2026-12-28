@@ -7,20 +7,22 @@ mod transcript;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
 };
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity, FocusHandle, Hsla, IntoElement,
-    ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString, Styled as _, StyledImage as _,
+    ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollStrategy, SharedString, Styled as _, StyledImage as _,
     Subscription, Task, TestSupportExt as _, Window, anchored,
     assets::IconName,
     component::{
-        Disableable as _, ElementExt as _, Icon, Selectable as _, Sizable as _, spinner::Spinner, tooltip::Tooltip,
+        Disableable as _, ElementExt as _, Icon, Selectable as _, Sizable as _, VirtualListScrollHandle,
+        h_virtual_list, spinner::Spinner, tooltip::Tooltip,
     },
     deferred, div, point,
     prelude::*,
-    px,
+    px, size,
 };
 use marginalia_client::{
     Client, CourseDetail, DeckDetail, Line, Note, NoteMeta, NoteStatus, Outcome, Range, Region, SavedText, Selection,
@@ -58,6 +60,10 @@ gpui_kit::actions!(reader, [PreviousSlide, NextSlide]);
 pub const CONTEXT: &str = "Reader";
 
 const SLIDE_MIN: f32 = 360.;
+/// A page in the film strip, with the gap behind it.
+const FILM: (f32, f32) = (112., 88.);
+/// Pages beside the visible ones whose pictures are loaded too.
+const NEAR: usize = 4;
 const NOTE: (f32, f32, f32) = (340., 860., 480.);
 const EDIT_WIDTH: f32 = 760.;
 const AGENT: (f32, f32, f32) = (320., 560., 380.);
@@ -96,7 +102,7 @@ pub struct ReaderPage {
     course_id: String,
     deck_id: String,
     slide: u32,
-    course: Option<CourseDetail>,
+    pub course: Option<CourseDetail>,
     deck: Option<Result<DeckDetail, String>>,
     note: Option<Result<Note, String>>,
     note_view: Entity<Markdown>,
@@ -117,7 +123,7 @@ pub struct ReaderPage {
     player: Option<Entity<PlayerView>>,
     watching: Option<Subscription>,
     stage_space: Bounds<Pixels>,
-    film: ScrollHandle,
+    film: VirtualListScrollHandle,
     focus: FocusHandle,
     loading_deck: Option<Task<()>>,
     loading_note: Option<Task<()>>,
@@ -181,7 +187,7 @@ impl ReaderPage {
             player: None,
             watching: None,
             stage_space: Bounds::default(),
-            film: ScrollHandle::new(),
+            film: VirtualListScrollHandle::new(),
             focus,
             loading_deck: None,
             loading_note: None,
@@ -202,8 +208,15 @@ impl ReaderPage {
         let (course, deck) = (self.course_id.clone(), self.deck_id.clone());
         let work = async move { tokio::join!(client.course(&course), client.deck(&course, &deck)) };
         self.loading_deck = Some(net::load(window, cx, work, |page: &mut Self, (course, deck): Loaded, window, cx| {
-            page.course = course.ok();
-            page.deck = Some(deck.map_err(|error| error.to_string()));
+            // Without the course nobody can say whose drafts and pictures these are.
+            let deck = course.and_then(|course| deck.map(|deck| (course, deck)));
+            match deck {
+                Ok((course, deck)) => {
+                    session(cx).update(cx, |session, _| session.met(&course.info));
+                    (page.course, page.deck) = (Some(course), Some(Ok(deck)));
+                }
+                Err(error) => page.deck = Some(Err(error.to_string())),
+            }
             page.playable = Arc::new(
                 page.course
                     .iter()
@@ -252,7 +265,7 @@ impl ReaderPage {
             return;
         };
         self.slide = slide.index;
-        let place = format!("{}/{}", self.course_id, self.deck_id);
+        let place = format!("{}/{}", session(cx).read(cx).course_key(&self.course_id), self.deck_id);
         if session::settings(cx).places.get(&place) != Some(&slide.index) {
             configure(cx, |settings| {
                 settings.places.insert(place, slide.index);
@@ -262,7 +275,7 @@ impl ReaderPage {
         let label = format!("第 {} 頁：{}", slide.index, slide.title);
         self.stage.update(cx, |stage, cx| stage.show(slide.image.clone(), label, cx));
         if let Some(position) = self.slides().iter().position(|other| other.index == slide.index) {
-            self.film.scroll_to_item(position);
+            self.film.scroll_to_item(position, ScrollStrategy::Nearest);
         }
         if let Some(agent) = &self.agent {
             agent.update(cx, |agent, cx| agent.set_page(&self.deck_id, slide.index, &slide.title, cx));
@@ -744,9 +757,31 @@ impl ReaderPage {
 
     fn filmstrip(&self, current: u32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = *tokens(cx);
-        let thumbs = self.slides().iter().map(|slide| {
-            let index = slide.index;
-            let active = index == current;
+        let sizes = Rc::new(vec![size(px(FILM.0), px(FILM.1)); self.slides().len()]);
+        let thumbs = h_virtual_list(cx.entity(), "film", sizes, move |page, shown, window, cx| {
+            // A few on either side are there already when they are scrolled to; what is on screen is drawn after them,
+            // and so comes first.
+            let near = shown.start.saturating_sub(NEAR)..(shown.end + NEAR).min(page.slides().len());
+            let near: Vec<_> = page.slides()[near].iter().filter_map(|slide| slide.thumb.clone()).collect();
+            near.into_iter().for_each(|url| drop(images::get(&url.into(), window, cx)));
+            page.slides()[shown].iter().map(|slide| Self::thumb(slide, slide.index == current, cx)).collect()
+        });
+        let mut thumbs = thumbs.track_scroll(&self.film).overflow_y_hidden().px_3();
+        // A plain mouse wheel scrolls it too.
+        thumbs.style().restrict_scroll_to_axis = Some(false);
+        div()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(t.hairline)
+            .bg(t.background)
+            .py_2()
+            .child(div().h(px(FILM.1)).child(thumbs))
+    }
+
+    fn thumb(slide: &Slide, active: bool, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let t = *tokens(cx);
+        let index = slide.index;
+        let thumb = {
             let name = SharedString::from(format!("{index}. {}", slide.title));
             ui::pressable(
                 ("thumb", u64::from(index)),
@@ -758,8 +793,8 @@ impl ReaderPage {
             )
             .aria_selected(active)
             .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-            .flex_shrink_0()
-            .w(px(104.))
+            .w_full()
+            .h_full()
             .rounded(px(6.))
             .border_1()
             .border_color(gpui_kit::transparent_black())
@@ -795,10 +830,8 @@ impl ReaderPage {
                     )
                     .child(div().min_w_0().truncate().quiet(cx).child(slide.title.clone())),
             )
-        });
-        div().flex_shrink_0().border_t_1().border_color(t.hairline).bg(t.background).child(
-            div().id("film").track_scroll(&self.film).flex().gap_2().overflow_x_scroll().px_3().py_2().children(thumbs),
-        )
+        };
+        div().w(px(FILM.0)).h(px(FILM.1)).pr_2().child(thumb)
     }
 
     fn ranges(&self, ranges: &[Range], cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -1133,9 +1166,8 @@ impl drafting::Page for ReaderPage {
         &ZH
     }
 
-    fn draft_name(&self, slide: &u32) -> String {
-        let course = self.course.as_ref().and_then(|course| course.info.uid.as_deref()).unwrap_or(&self.course_id);
-        format!("note/{course}/{}/{slide}", self.deck_id)
+    fn draft_name(&self, slide: &u32, cx: &App) -> String {
+        format!("note/{}/{}/{slide}", session(cx).read(cx).uid(&self.course_id), self.deck_id)
     }
 
     fn make_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<NoteEditor> {
@@ -1160,13 +1192,7 @@ impl drafting::Page for ReaderPage {
         async move { (client.save_note(&course, &deck, slide, &markdown, version.as_deref()).await, ()) }
     }
 
-    fn show_saved(
-        &mut self,
-        slide: &u32,
-        saved: Option<SavedText<NoteMeta>>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn show_saved(&mut self, slide: &u32, saved: Option<SavedText<NoteMeta>>, _: &mut Window, cx: &mut Context<Self>) {
         // Another page may be on screen by now.
         if *slide != self.slide {
             return;

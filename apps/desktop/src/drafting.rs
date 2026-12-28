@@ -30,7 +30,7 @@ pub trait Page: Sized + 'static {
     fn editing_mut(&mut self) -> &mut Editing<Self>;
     fn strings(cx: &App) -> &'static Strings;
     /// Names the text of `place` among the drafts of its courses folder.
-    fn draft_name(&self, place: &Self::Place) -> String;
+    fn draft_name(&self, place: &Self::Place, cx: &App) -> String;
     fn make_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<NoteEditor>;
     /// Saves on top of `version`.
     fn write(
@@ -120,7 +120,7 @@ impl<P: Page> Editing<P> {
 
 /// Where the drafts of one course are: names are unique within a courses folder only, as folders can be copied.
 pub fn key(name: &str, cx: &App) -> String {
-    format!("{}|{name}", session(cx).read(cx).folder_id())
+    format!("{}|{name}", session(cx).read(cx).folder())
 }
 
 /// Every draft of a page whose name starts with `prefix`: the rest of the name.
@@ -146,21 +146,15 @@ pub fn start<P: Page>(
     window: &mut Window,
     cx: &mut Context<P>,
 ) {
-    let key = key(&page.draft_name(&place), cx);
+    let key = key(&page.draft_name(&place, cx), cx);
     let restored = page.editing_mut().drafts.start(key, saved, text);
     open(page, place, window, cx);
     tell::<P>(restored, window, cx);
 }
 
 /// Reopens text of `place` that was never saved. `false`: there is none, or something else is being edited.
-pub fn restore<P: Page>(
-    page: &mut P,
-    place: P::Place,
-    saved: &Text,
-    window: &mut Window,
-    cx: &mut Context<P>,
-) -> bool {
-    let name = page.draft_name(&place);
+pub fn restore<P: Page>(page: &mut P, place: P::Place, saved: &Text, window: &mut Window, cx: &mut Context<P>) -> bool {
+    let name = page.draft_name(&place, cx);
     let folder = session(cx).read(cx).paths.drafts();
     let key = key(&name, cx);
     // From before drafts knew their folder.
@@ -222,7 +216,7 @@ fn changed<P: Page>(page: &mut P, editor: &Entity<NoteEditor>, window: &mut Wind
 
 /// The open text goes on at `place`, because its own no longer exists. See [`Drafts::move_to`].
 pub fn move_to<P: Page>(page: &mut P, place: P::Place, cx: &mut Context<P>) -> bool {
-    let key = key(&page.draft_name(&place), cx);
+    let key = key(&page.draft_name(&place, cx), cx);
     let editing = page.editing_mut();
     let moved = editing.drafts.move_to(key);
     if moved && let Some(open) = &mut editing.open {
@@ -346,12 +340,7 @@ fn finished<P: Page>(page: &mut P, window: &mut Window, cx: &mut Context<P>) -> 
 }
 
 /// Someone else saved another text since this edit began.
-fn ask_which<P: Page>(
-    page: &mut P,
-    theirs: Option<SavedText<P::Meta>>,
-    window: &mut Window,
-    cx: &mut Context<P>,
-) {
+fn ask_which<P: Page>(page: &mut P, theirs: Option<SavedText<P::Meta>>, window: &mut Window, cx: &mut Context<P>) {
     let editing = page.editing_mut();
     let (id, mine) = (editing.drafts.id(), editing.drafts.markdown().unwrap_or_default().to_owned());
     let shown = theirs.as_ref().map(|theirs| theirs.markdown.clone());

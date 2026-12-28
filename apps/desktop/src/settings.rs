@@ -25,7 +25,7 @@ pub struct AgentChoice {
     pub effort: String,
 }
 
-/// Unfinished answers to a mock exam, by `<course>/<exam>`; they belong to the quiz with this hash only.
+/// Unfinished answers to a mock exam; they belong to the quiz with this hash only.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Draft {
@@ -52,10 +52,11 @@ pub struct Settings {
     pub agent: AgentChoice,
     /// Have new notes checked once they are written.
     pub review_after: bool,
-    /// The page each deck was last open on, by `<course>/<deck>`.
+    /// The page each deck was last open on, by `<folder>|<course uid>/<deck>`.
     pub places: BTreeMap<String, u32>,
     /// The lecture player's sound is off.
     pub muted: bool,
+    /// By `<folder>|exam/<uid>`. Those named `<course>/<exam>` are from before, and may belong to any folder's exam.
     pub drafts: BTreeMap<String, Draft>,
     /// The first-start check was read and closed.
     pub welcomed: bool,

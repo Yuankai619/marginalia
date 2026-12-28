@@ -420,8 +420,11 @@ mod tests {
         }
 
         fn store(&self, key: &str, markdown: &str, version: Option<&str>) {
-            write(&self.folder, &Draft { key: key.into(), markdown: markdown.into(), version: version.map(Into::into) })
-                .unwrap();
+            write(
+                &self.folder,
+                &Draft { key: key.into(), markdown: markdown.into(), version: version.map(Into::into) },
+            )
+            .unwrap();
         }
     }
 

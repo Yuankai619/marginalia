@@ -36,7 +36,7 @@ pub struct Setup {
     scope: Vec<String>,
     options: ExamOptions,
     count: Entity<InputState>,
-    minutes: Entity<InputState>,
+    pub minutes: Entity<InputState>,
     text: Entity<TextareaState>,
     /// The generation started here, or one still running from before.
     job: Option<String>,
@@ -168,6 +168,11 @@ impl Setup {
                 cx.notify();
             });
         }));
+    }
+
+    /// As they are on screen.
+    pub fn options(&self) -> &ExamOptions {
+        &self.options
     }
 
     /// Whether leaving now would drop a change.

@@ -52,6 +52,10 @@ pub struct QuizView {
     exam_id: String,
     /// Seconds.
     limit: i64,
+    /// Names the exam for its answers; never used again by another one.
+    uid: String,
+    /// Answers from before they were kept by folder and exam. The user says whether they belong here.
+    unclaimed: Option<Draft>,
     /// The inner `None` is an exam without questions.
     quiz: Option<Result<Option<Quiz>, String>>,
     draft: Draft,
@@ -63,7 +67,7 @@ pub struct QuizView {
     /// The questions were regenerated after this page loaded them: the backend refused the answers.
     outdated: bool,
     grading: HashMap<String, Task<()>>,
-    submitting: Option<Task<()>>,
+    submitting: bool,
     loading: Option<Task<()>>,
     ticking: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -75,8 +79,10 @@ impl QuizView {
     pub fn new(course_id: String, detail: ExamDetail, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
             course_id,
+            uid: detail.exam.uid.unwrap_or_else(|| detail.exam.id.clone()),
             exam_id: detail.exam.id,
-            limit: i64::from(detail.exam.options.minutes.unwrap_or(60)) * 60,
+            limit: seconds(detail.exam.options.minutes),
+            unclaimed: None,
             quiz: None,
             draft: Draft::default(),
             attempt: None,
@@ -86,7 +92,7 @@ impl QuizView {
             only_wrong: false,
             outdated: false,
             grading: HashMap::new(),
-            submitting: None,
+            submitting: false,
             loading: None,
             ticking: None,
             _subscriptions: vec![
@@ -98,8 +104,48 @@ impl QuizView {
         view
     }
 
-    fn key(&self) -> String {
+    fn key(&self, cx: &App) -> String {
+        format!("{}|exam/{}", session(cx).read(cx).folder(), self.uid)
+    }
+
+    /// What answers were kept under when the same names in another folder shared them.
+    fn old_key(&self) -> String {
         format!("{}/{}", self.course_id, self.exam_id)
+    }
+
+    pub fn submitting(&self) -> bool {
+        self.submitting
+    }
+
+    pub fn set_limit(&mut self, minutes: Option<u32>, cx: &mut Context<Self>) {
+        if self.limit != seconds(minutes) {
+            self.limit = seconds(minutes);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn paper(&self) -> (&Draft, i64) {
+        (&self.draft, self.limit)
+    }
+
+    /// An empty paper.
+    fn fresh(quiz: &str) -> Draft {
+        Draft { quiz: quiz.to_owned(), started_at: clock::now_iso(), ..Draft::default() }
+    }
+
+    /// Goes on with answers from before, or drops them.
+    fn claim(&mut self, mine: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.unclaimed.take() else { return };
+        let old = self.old_key();
+        configure(cx, |settings| drop(settings.drafts.remove(&old)));
+        if mine {
+            self.draft = draft;
+            self.keep_draft(cx);
+            self.deal(window, cx);
+            self.tick(cx);
+        }
+        cx.notify();
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,12 +158,10 @@ impl QuizView {
         self.loading = Some(net::load(window, cx, work, |view: &mut Self, (quiz, history): Loaded, window, cx| {
             view.history = history.unwrap_or_default();
             if let Ok(Some(quiz)) = &quiz {
-                let kept = settings(cx).drafts.get(&view.key()).filter(|draft| draft.quiz == quiz.hash).cloned();
-                view.draft = kept.unwrap_or_else(|| Draft {
-                    quiz: quiz.hash.clone(),
-                    started_at: clock::now_iso(),
-                    ..Draft::default()
-                });
+                let kept = |key: &str| settings(cx).drafts.get(key).filter(|draft| draft.quiz == quiz.hash).cloned();
+                let own = kept(&view.key(cx));
+                view.unclaimed = kept(&view.old_key()).filter(|_| own.is_none());
+                view.draft = own.unwrap_or_else(|| Self::fresh(&quiz.hash));
             }
             view.quiz = Some(quiz.map_err(|error| error.to_string()));
             view.deal(window, cx);
@@ -248,7 +292,7 @@ impl QuizView {
     }
 
     fn keep_draft(&self, cx: &mut Context<Self>) {
-        let (key, draft) = (self.key(), self.draft.clone());
+        let (key, draft) = (self.key(cx), self.draft.clone());
         configure(cx, |settings| drop(settings.drafts.insert(key, draft)));
         cx.notify();
     }
@@ -278,7 +322,7 @@ impl QuizView {
     }
 
     fn submit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = client(cx).filter(|_| self.submitting.is_none()) else {
+        let Some(client) = client(cx).filter(|_| !self.submitting) else {
             return;
         };
         let (course, exam) = (self.course_id.clone(), self.exam_id.clone());
@@ -288,11 +332,20 @@ impl QuizView {
             started_at: self.draft.started_at.clone(),
             duration_sec: clock::seconds_since(&self.draft.started_at),
         };
-        let request = async move { client.submit_attempt(&course, &exam, &submission).await };
-        self.submitting = Some(net::load(window, cx, request, |view: &mut Self, result, window, cx| {
-            view.submitting = None;
+        // Leaving the page keeps the request going: the backend may have taken the answers already.
+        let request = net::send(async move { client.submit_attempt(&course, &exam, &submission).await });
+        self.submitting = true;
+        let key = self.key(cx);
+        let answer = move |view: &mut Self,
+                           result: marginalia_client::Result<Attempt>,
+                           window: &mut Window,
+                           cx: &mut Context<Self>| {
+            view.submitting = false;
             match result {
                 Ok(attempt) => {
+                    // Handed in: the next try starts from an empty paper, without a clock.
+                    view.draft = Self::fresh(&view.draft.quiz);
+                    view.tick(cx);
                     view.history.retain(|item| item.id != attempt.id);
                     view.history.insert(0, AttemptSummary::from(&attempt));
                     view.review(attempt, window, cx);
@@ -303,7 +356,16 @@ impl QuizView {
                 }
                 Err(error) => ui::notify_error(strings(cx).save_failed, error, window, cx),
             }
-        }));
+            cx.notify();
+        };
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            if result.is_ok() {
+                let _ = cx.update(|_, cx| configure(cx, |settings| drop(settings.drafts.remove(&key))));
+            }
+            let _ = view.update_in(cx, |view, window, cx| answer(view, result, window, cx));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -326,9 +388,7 @@ impl QuizView {
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.attempt = None;
         self.only_wrong = false;
-        self.draft.answers.clear();
-        self.draft.started_at = clock::now_iso();
-        self.keep_draft(cx);
+        self.draft = Self::fresh(&self.draft.quiz);
         self.deal(window, cx);
     }
 
@@ -407,24 +467,12 @@ impl QuizView {
     fn heading(&self, cx: &mut Context<Self>) -> AnyElement {
         let (t, s) = (*tokens(cx), strings(cx));
         let outdated = self.outdated.then(|| {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .mb_4()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(t.warning.opacity(0.5))
-                .bg(crate::theme::mix(t.warning, t.background, 0.1))
-                .p_4()
-                .font_px(13.5)
-                .child(div().flex_1().min_w_0().child(s.quiz_outdated))
-                .child(
-                    ui::primary("reload-quiz", s.reload_quiz)
-                        .small()
-                        .icon(Icon::new(IconName::RotateCcw))
-                        .on_click(cx.listener(|view, _, window, cx| view.load(window, cx))),
-                )
+            ui::notice(cx).child(div().flex_1().min_w_0().child(s.quiz_outdated)).child(
+                ui::primary("reload-quiz", s.reload_quiz)
+                    .small()
+                    .icon(Icon::new(IconName::RotateCcw))
+                    .on_click(cx.listener(|view, _, window, cx| view.load(window, cx))),
+            )
         });
         let questions = self.questions();
         let Some(attempt) = &self.attempt else {
@@ -438,7 +486,22 @@ impl QuizView {
                 .child(s.questions(questions.len()))
                 .child(s.points(points));
             let row = row.child(div().flex_1()).when(!self.history.is_empty(), |row| row.child(self.past(cx)));
-            return div().children(outdated).child(row).into_any_element();
+            let unclaimed = self.unclaimed.as_ref().map(|draft| {
+                let count = draft.answers.values().filter(|answer| !answer.is_blank()).count();
+                ui::notice(cx)
+                    .child(div().flex_1().min_w_0().child(s.old_answers(count)))
+                    .child(
+                        ui::outline("drop-answers", s.drop_answers)
+                            .small()
+                            .on_click(cx.listener(|view, _, window, cx| view.claim(false, window, cx))),
+                    )
+                    .child(
+                        ui::primary("use-answers", s.use_answers)
+                            .small()
+                            .on_click(cx.listener(|view, _, window, cx| view.claim(true, window, cx))),
+                    )
+            });
+            return div().children(outdated).children(unclaimed).child(row).into_any_element();
         };
         let count = |status| {
             questions
@@ -795,8 +858,8 @@ impl QuizView {
                 .child(div().flex_1())
                 .child(
                     ui::primary("submit-quiz", s.submit)
-                        .loading(self.submitting.is_some())
-                        .disabled(self.submitting.is_some() || self.outdated)
+                        .loading(self.submitting)
+                        .disabled(self.submitting || self.outdated)
                         .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx))),
                 ),
         )
@@ -963,6 +1026,11 @@ impl Render for QuizView {
         page.child(list(self.list.clone(), rows).flex_1().w_full().min_h_0())
             .when(self.attempt.is_none(), |page| page.child(self.footer(cx)))
     }
+}
+
+/// A time limit; an hour unless it is set.
+fn seconds(minutes: Option<u32>) -> i64 {
+    i64::from(minutes.unwrap_or(60)) * 60
 }
 
 #[cfg(test)]

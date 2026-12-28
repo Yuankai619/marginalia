@@ -4,20 +4,21 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Decorations, Entity, FocusHandle, Global, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, WeakEntity, Window,
     assets::IconName,
-    component::{Sizable as _, TitleBar, WindowExt as _},
+    component::{Sizable as _, TitleBar, WindowExt as _, notification::Notification},
     div,
     prelude::*,
     px,
 };
 
 use crate::{
-    GoBack, Quit, ToggleTheme, net,
+    GoBack, Quit, ToggleTheme, images, net,
     pages::{
         course::CoursePage,
         courses::CoursesPage,
         exam::{ExamPage, Tab},
         reader::ReaderPage,
-        settings::SettingsPage,
+        recordings,
+        settings::{self as settings_page, SettingsPage},
     },
     session::{self, State, session},
     settings::Appearance,
@@ -219,6 +220,8 @@ pub struct Shell {
     route: Route,
     page: Option<Page>,
     history: Vec<Route>,
+    /// The courses folder the pages are about.
+    folder: Option<String>,
     leaving: bool,
     /// Asking the backend whether an update may end it.
     updating: Option<Task<()>>,
@@ -237,8 +240,17 @@ impl Shell {
             cx.observe_in(&shared, window, |_, _, _, cx| cx.notify()),
             cx.subscribe_in(&shared, window, |shell: &mut Self, _, event, window, cx| {
                 if let session::Event::Connected = event {
-                    // Requests of the old page went to a backend that is gone. Keep a page with unsaved text.
-                    if !shell.unsaved(cx) {
+                    images::reconnect(cx);
+                    let folder = session(cx).read(cx).folder().to_owned();
+                    let other = shell.folder.replace(folder.clone()).is_some_and(|before| before != folder);
+                    if other {
+                        // Pages, offers to undo and requests of the other folder mean nothing in this one.
+                        shell.history.clear();
+                        window.clear_notifications(cx);
+                    }
+                    // Requests of the old page went to a backend that is gone. Keep a page with unsaved text, unless it
+                    // would be saved in the other folder: there it is offered again.
+                    if other || !shell.unsaved(cx) {
                         shell.page = None;
                     }
                     if shell.page.is_none() {
@@ -286,12 +298,38 @@ impl Shell {
                 );
             });
         }
+        if let Some(broken) = updates(cx).read(cx).gave_up.clone() {
+            window.defer(cx, move |window, cx| {
+                let text = format!(
+                    "{broken} 版無法啟動，已經改開 {} 版，之後不會再開啟 {broken} 版。課程資料沒有受影響。",
+                    updates::version()
+                );
+                ui::notify_error("換回前一個版本", text, window, cx);
+            });
+        }
+        if settings_page::courses_in_the_way(cx).is_some() {
+            window.defer(cx, |window, cx| {
+                let note = Notification::warning("更新或移除程式時，課程可能跟著消失。")
+                    .title("課程資料夾放在程式的資料夾裡")
+                    .autohide(false)
+                    .action(|_, _, cx| {
+                        ui::outline("move-courses-out", "到設定搬出來").small().on_click(cx.listener(
+                            |note, _, window, cx| {
+                                note.dismiss(window, cx);
+                                go(Route::Settings, window, cx);
+                            },
+                        ))
+                    });
+                window.push_notification(note, cx);
+            });
+        }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
             route,
             page: None,
             history: Vec::new(),
+            folder: None,
             leaving: false,
             updating: None,
             focus,
@@ -303,6 +341,14 @@ impl Shell {
     pub fn reader(&self) -> Option<Entity<ReaderPage>> {
         match &self.page {
             Some(Page::Reader(page)) => Some(page.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn exam(&self) -> Option<Entity<ExamPage>> {
+        match &self.page {
+            Some(Page::Exam(page)) => Some(page.clone()),
             _ => None,
         }
     }
@@ -417,7 +463,11 @@ impl Shell {
             {
                 let _ = shell.update_in(window, |shell, window, cx| {
                     shell.updating = None;
-                    ui::notify_error("還不能更新", error.to_string(), window, cx);
+                    if error.status() == Some(409) {
+                        recordings::ask(error.to_string(), window, cx);
+                    } else {
+                        ui::notify_error("還不能更新", error.to_string(), window, cx);
+                    }
                 });
                 return;
             }
@@ -569,6 +619,10 @@ impl Shell {
 
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         let shared = session(cx);
+        // Nothing may be written to a folder that is being copied.
+        if shared.read(cx).moving {
+            return ui::loading("正在複製課程資料並核對內容，完成前請不要關閉", cx);
+        }
         match (&shared.read(cx).state, &self.page) {
             (State::Ready(_), Some(page)) => page.view(),
             (State::Ready(_) | State::Starting, _) => ui::loading("正在啟動本機後端", cx),

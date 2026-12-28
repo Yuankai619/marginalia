@@ -103,6 +103,9 @@ impl CoursePage {
         let (decks, videos) =
             course.as_ref().map(|course| (course.decks.clone(), course.videos.clone())).unwrap_or_default();
         self.alignment.update(cx, |view, cx| view.show(alignment, decks, videos, cx));
+        if let Ok(course) = &course {
+            session(cx).update(cx, |session, _| session.met(&course.info));
+        }
         self.course = Some(course.map_err(|error| error.to_string()));
         self.exams = exams;
         self.deleted = trash;
@@ -182,7 +185,10 @@ impl CoursePage {
                 .with_fallback(empty)
                 .into_any_element()
         };
-        let place = session::settings(cx).places.get(&format!("{}/{}", self.id, deck.id)).copied();
+        let place = {
+            let course = session(cx).read(cx).course_key(&self.id);
+            session::settings(cx).places.get(&format!("{course}/{}", deck.id)).copied()
+        };
         let last = place.filter(|slide| (2..=deck.slide_count.unwrap_or(0)).contains(slide));
         let route = Route::Reader { course: self.id.clone(), deck: deck.id.clone(), slide: last.unwrap_or(1) };
         let menu = ui::more(

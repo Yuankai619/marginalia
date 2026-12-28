@@ -122,6 +122,11 @@ impl Handout {
         }
     }
 
+    #[cfg(test)]
+    pub fn open_editor(&self) -> Option<Entity<NoteEditor>> {
+        self.editing.editor().cloned()
+    }
+
     pub fn unsaved(&self, cx: &App) -> bool {
         self.editing.unsaved(cx)
     }
@@ -464,7 +469,7 @@ impl drafting::Page for Handout {
         strings(cx)
     }
 
-    fn draft_name(&self, section: &u32) -> String {
+    fn draft_name(&self, section: &u32, _: &App) -> String {
         format!("{}{section}", self.draft_names())
     }
 

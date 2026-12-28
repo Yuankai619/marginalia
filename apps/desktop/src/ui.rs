@@ -76,7 +76,7 @@ pub struct Action {
     icon: IconName,
     danger: bool,
     disabled: bool,
-    run: Then,
+    run: std::rc::Rc<Act>,
 }
 
 impl Action {
@@ -195,6 +195,22 @@ pub fn pressable(
         .cursor_pointer()
         .focus_visible(move |style| style.border_color(ring))
         .on_click(on_click)
+}
+
+/// A row that needs the user's attention, on a tinted ground.
+pub fn notice(cx: &App) -> gpui_kit::Div {
+    let t = tokens(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .mb_4()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(t.warning.opacity(0.5))
+        .bg(crate::theme::mix(t.warning, t.background, 0.1))
+        .p_4()
+        .font_px(13.5)
 }
 
 /// A small label on a tinted ground.
@@ -377,14 +393,14 @@ pub fn asking(dialog: Dialog) -> Dialog {
     dialog.on_ok(|_, _, _| false)
 }
 
-type Then = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+type Act<T = ()> = dyn Fn(&mut Window, &mut App) -> T;
 
 /// What a page does about its unsaved text.
 pub struct Unsaved {
     /// Resolves to whether everything is saved.
-    pub save: Box<dyn Fn(&mut Window, &mut App) -> gpui_kit::Task<bool>>,
+    pub save: Box<Act<gpui_kit::Task<bool>>>,
     /// Gives it up.
-    pub drop: Box<dyn Fn(&mut Window, &mut App)>,
+    pub drop: Box<Act>,
     /// Whether there is some (left).
     pub left: Box<dyn Fn(&App) -> bool>,
 }
@@ -398,7 +414,7 @@ pub fn ask_unsaved(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (text, then): (_, Then) = (std::rc::Rc::new(text), std::rc::Rc::new(then));
+    let (text, then): (_, std::rc::Rc<Act>) = (std::rc::Rc::new(text), std::rc::Rc::new(then));
     window.open_dialog(cx, move |dialog, _, _| {
         let (save, then, drop, dropped) = (text.clone(), then.clone(), text.clone(), then.clone());
         asking(dialog).title("還沒儲存").w(px(440.)).child(div().font_px(13.).child(description)).footer(
