@@ -102,7 +102,8 @@ def notices() -> str:
     parts = [(HERE / "notices.txt").read_text("utf-8")]
     texts: dict[str, list[str]] = {}
     for package in sorted(metadata["packages"], key=lambda package: package["name"]):
-        if not package["source"]:
+        # Ours have no source, and neither do the repaired copies in vendor/.
+        if not package["source"] and ROOT / "vendor" not in Path(package["manifest_path"]).parents:
             continue
         name = f"{package['name']} {package['version']} ({package['license'] or 'see its licence file'})"
         folder = Path(package["manifest_path"]).parent
