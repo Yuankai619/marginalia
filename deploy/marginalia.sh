@@ -122,7 +122,7 @@ need_room() { # need_room PATH MEGABYTES
   keep="$(option MARGINALIA_UPDATE_FREE_GB 15)"
   [[ "$free" -lt $((keep * 1000 + $2)) ]] || return 0
   echo "$1 has $((free / 1000)) GB free. This needs $2 MB and must leave $keep GB (MARGINALIA_UPDATE_FREE_GB)." >&2
-  leftovers >&2
+  leftovers >&2 || true
   die "Nothing was changed. Clear something by hand first; see the README."
 }
 
@@ -214,42 +214,66 @@ create() { # sets $new to the ID of a container that has not been started
   new="$(docker create "${args[@]}" "$image")"
 }
 
-leftovers() { # "keep" marks what the containers named in .state use, "old" the rest, "unknown" all if one is not found
-  local ids id info role name size path images='' used=' ' old=old
-  ids="$(docker ps --all --quiet --no-trunc --filter "label=io.marginalia.directory=$PWD")" || die "Docker cannot list the containers."
-  for name in CURRENT PREVIOUS NEXT; do
-    id="$(get .state "$name")"
-    if [[ -z "$id" ]]; then
-      [[ "$name" != CURRENT ]] || old=unknown
-    elif ! grep -qxF "$id" <<<"$ids" || ! (ours "$id"); then
-      old=unknown
-    fi
-  done
-  [[ "$old" == old ]] || echo "What is in use is unknown: .state names no current container, or Docker does not show one it names. Clear nothing. Check that you use the same Docker daemon as before; see the README."
-  echo "Containers of this directory, with their image and GPU library:"
+leftovers() { # "old" is said only of what the containers in .state provably do not use; any doubt makes everything "unknown"
+  local state name id answer found courses status image gpu sizes size path label doubt='' seen='' ids='' containers=() images=()
+  local -A role=() used=() size_of=()
+  # Collect and check everything first, reading .state only once. A failed step must never look like "not in use".
+  state="$(cat .state)" || doubt='.state cannot be read'
+  while IFS='=' read -r name id; do
+    [[ "$name" =~ ^(CURRENT|PREVIOUS|NEXT)$ ]] || continue
+    seen+="$name${id:++} " # CURRENT+ has a value
+    [[ -z "$id" ]] || role[$id]+="${role[$id]:+,}${name,,}"
+  done <<<"$state"
+  [[ "$seen" == *CURRENT+* && "$seen" == *PREVIOUS* && "$seen" == *NEXT* ]] || doubt="${doubt:-.state names no current container}"
+  ids="$(docker ps --all --quiet --no-trunc --filter "label=io.marginalia.directory=$PWD")" || doubt='Docker cannot list the containers'
   for id in $ids; do
-    info="$(docker container inspect --format \
-      '{{.State.Status}} {{.Image}} {{range .Mounts}}{{if eq .Destination "/opt/nvidia/lib"}}{{.Source}}{{end}}{{end}}' "$id")" ||
-      die "Docker cannot show container $id."
-    role="$(sed -n "s/=$id\$//p" .state 2>/dev/null | tr '[:upper:]' '[:lower:]' | paste --serial --delimiters=,)" || role=''
-    [[ -z "$role" ]] || used+="$info "
-    echo "${role:-$old} $id $info"
-    images+="$(cut -d ' ' -f 2 <<<"$info")"$'\n'
+    answer="$(docker container inspect --format '{{.Id}}|{{range .Mounts}}{{if eq .Destination "/data/courses"}}{{.Source}}{{end}}{{end}}|{{.State.Status}}|{{.Image}}|{{range .Mounts}}{{if eq .Destination "/opt/nvidia/lib"}}{{.Source}}{{end}}{{end}}' "$id")" ||
+      doubt="Docker cannot show container $id"
+    IFS='|' read -r found courses status image gpu <<<"$answer" || doubt="Docker cannot show container $id"
+    [[ "$found" == "$id" && "$image" == sha256:* ]] || doubt="Docker cannot show container $id"
+    containers+=("$id|$status $image $gpu")
+    if [[ -n "${role[$id]:-}" ]]; then
+      [[ "$courses" == "$PWD/courses" ]] || doubt="container $id does not use $PWD/courses"
+      [[ -z "$gpu" || "$gpu" == "$PWD"/gpu/* ]] || doubt="container $id uses a GPU library outside $PWD/gpu"
+      used[$id]=1 used[${image:-none}]=1 used[${gpu:-none}]=1
+    fi
+    [[ -n "$image" && -z "${size_of[$image]:-}" ]] || continue
+    images+=("$image")
+    size_of[$image]="$(docker image inspect --format '{{.Size}} bytes, commit {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" ||
+      doubt="Docker cannot show image $image"
   done
-  mark() { if [[ "$old" == old && "$used" == *" $1 "* ]]; then echo keep; else echo "$old"; fi; }
-  echo "Images of these containers:"
-  while read -r id; do
-    info="$(docker image inspect --format '{{.Size}} bytes, commit {{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")" ||
-      die "Docker cannot show image $id."
-    echo "$(mark "$id") $id $info"
-  done < <(printf '%s' "$images" | sort --unique)
-  echo "Courses, then what each backup and GPU library takes on top:"
+  for id in "${!role[@]}"; do
+    [[ -n "${used[$id]:-}" ]] || doubt="Docker does not show container $id from .state"
+  done
   shopt -s nullglob
-  du --human-readable --summarize courses backups/* gpu/* | # courses first: a file with two names counts only once
-    while read -r size path; do
-      [[ "$path" != gpu/* ]] || size="$(mark "$PWD/$path") $size"
-      echo "$size $path"
-    done
+  sizes="$(du --human-readable --summarize courses backups/* gpu/*)" || doubt='the directories cannot be read' # a file with two names counts only once
+
+  mark() { # sets $label
+    label=unknown
+    [[ -z "$doubt" ]] || return 0
+    if [[ -n "${used[$1]:-}" ]]; then label=keep; else label=old; fi
+  }
+  [[ "$seen" != *NEXT+* ]] || echo "An update was interrupted. The next command returns to the version before it."
+  [[ -z "$doubt" ]] || echo "What is in use is unknown: $doubt. Clear nothing. Check that you use the same Docker daemon as before; see the README."
+  echo "Containers of this directory, with their image and GPU library:"
+  for answer in "${containers[@]}"; do
+    id="${answer%%|*}"
+    mark "$id"
+    [[ "$label" != keep ]] || label="${role[$id]}"
+    echo "$label $id ${answer#*|}"
+  done
+  echo "Images of these containers:"
+  for image in "${images[@]}"; do
+    mark "$image"
+    echo "$label $image ${size_of[$image]}"
+  done
+  echo "Courses, then what each backup and GPU library takes on top:"
+  while IFS=$'\t' read -r size path; do
+    mark "$PWD/$path"
+    [[ "$path" != gpu/* ]] || size="$label $size"
+    echo "$size $path"
+  done <<<"$sizes"
+  [[ -z "$doubt" ]]
 }
 
 backup() { # <time>/data.tar.gz holds small files; <time>/media holds recordings as hard links, which take no extra space
@@ -319,20 +343,23 @@ for path in .env .state .lock courses home models auth tmp gpu backups; do # a l
   [[ ! -L "$path" ]] || die "$PWD/$path is a symbolic link. Nothing was changed."
 done
 
+lock() {
+  exec 9<>.lock # opens without emptying it
+  flock --nonblock 9 || die "Another marginalia.sh command is changing this installation."
+}
+if [[ "$command" == status ]]; then
+  lock
+  leftovers
+  exit
+fi
 current="$(get .state CURRENT)"
-[[ "$command" == setup || "$command" == status || -n "$current" ]] || die "Nothing is installed here. Run ./marginalia.sh setup <image> first."
+[[ "$command" == setup || -n "$current" ]] || die "Nothing is installed here. Run ./marginalia.sh setup <image> first."
 if [[ "$command" == claude-login ]]; then
   ours "$current"
   exec docker exec --interactive --tty "$current" claude auth login
 fi
 
-exec 9<>.lock # opens without emptying it
-flock --nonblock 9 || die "Another marginalia.sh command is changing this installation."
-if [[ "$command" == status ]]; then
-  [[ -z "$(get .state NEXT)" ]] || echo "An update was interrupted. The next command returns to the version before it."
-  leftovers
-  exit
-fi
+lock
 check_state
 [[ "$command" == setup || -n "$current" ]] || die "Its container is gone. Run ./marginalia.sh setup <image> to make a new one; all files here are kept."
 recover "$command"

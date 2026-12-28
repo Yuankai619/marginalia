@@ -89,7 +89,7 @@ Build and copy the new image as in Install, and copy the two files from `deploy/
 
 Every update leaves a stopped container, an image and a backup behind. `./marginalia.sh status` lists them with their sizes. Look before you delete:
 
-1. Save the output of `status` and work from it. An image is listed only while a container of this directory uses it. Touch nothing marked `current`, `previous`, `next` or `keep`: the running version or `rollback` needs it. That is not always the newest. If anything is marked `unknown`, clear nothing: Docker does not show the containers recorded in `.state`, usually because `docker` talks to another daemon (check `docker context show` and `DOCKER_HOST`). If you removed the previous container yourself, `./marginalia.sh start` updates the record.
+1. Save the output of `status` and work from it. An image is listed only while a container of this directory uses it. Touch nothing marked `current`, `previous`, `next` or `keep`: the running version or `rollback` needs it. That is not always the newest. If anything is marked `unknown`, clear nothing: the first lines say what could not be checked, and `status` ends with an error. Usually Docker does not show the containers recorded in `.state` because `docker` talks to another daemon (check `docker context show` and `DOCKER_HOST`). If you removed the previous container yourself, `./marginalia.sh start` updates the record.
 2. Delete the containers marked `old` by their ID with `docker rm ID`. Without `-f`, Docker refuses if one is running.
 3. Delete the images marked `old` with `docker image rm ID`. Without `-f`, Docker refuses if a container still needs one.
 4. Delete the `gpu/` directories marked `old`, but only after every `old` container that mounts one is gone.

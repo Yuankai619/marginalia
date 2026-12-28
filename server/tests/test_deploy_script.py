@@ -454,8 +454,9 @@ def test_status_calls_nothing_old_unless_the_recorded_containers_are_there(insta
     def unsure(**changes):
         install.save({**before, **changes})
         files = install.files()
-        output = install.ok("status")
-        assert install.files() == files
+        result = install.run("status")
+        output = result.stdout
+        assert result.returncode != 0 and install.files() == files
         assert "Clear nothing" in output
         assert not re.search(r"^(old|keep) ", output, re.MULTILINE)
         assert len(re.findall(r"^unknown .* gpu/", output, re.MULTILINE)) == 2
@@ -469,6 +470,40 @@ def test_status_calls_nothing_old_unless_the_recorded_containers_are_there(insta
     unsure()
     (install.dir / ".state").unlink()
     unsure()
+
+
+@pytest.mark.parametrize("answer", ["none", "complete"])
+def test_status_calls_nothing_old_when_any_single_step_fails(install, tmp_path, answer):
+    """Every program that status runs fails once, before or after printing its answer."""
+    install.set(".env", MARGINALIA_GPU=1, MARGINALIA_DRIVER_DIR="/driver")
+    for number, image in enumerate((B, C, A)):
+        (install.dir / "gpu-requirements.txt").write_text(f"cublas=={number}\n")
+        install.ok("update", image)
+    install.ok("rollback")
+    install.ok("stop")
+    calls, fail_at, shims = tmp_path / "calls", tmp_path / "fail_at", install.docker / "bin"
+    (shims / "docker").rename(tmp_path / "docker-real")
+    tools = ["docker", "cat", "sed", "grep", "du", "tail", "head", "tr", "cut", "sort", "paste", "awk", "flock"]
+    for tool in tools:
+        real = tmp_path / "docker-real" if tool == "docker" else shutil.which(tool)
+        (shims / tool).write_text(
+            f"#!/bin/bash\necho {tool} >>{calls}\nmapfile -t made <{calls}\nfail_at=$(<{fail_at})\n"
+            f"[[ ${{#made[@]}} == $fail_at ]] || exec {real} \"$@\"\n"
+            + (f'{real} "$@"\n' if answer == "complete" else "")
+            + "exit 1\n"
+        )
+        (shims / tool).chmod(0o755)
+    fail_at.write_text("0")
+    calls.write_text("")
+    healthy = install.ok("status")
+    steps = calls.read_text().split()
+    assert {"docker", "du"} <= set(steps) and "\nold " in healthy and "\nkeep " in healthy
+    for number, tool in enumerate(steps, 1):
+        fail_at.write_text(str(number))
+        calls.write_text("")
+        result = install.run("status")
+        assert result.returncode != 0, (number, tool)
+        assert not re.search(r"^(old|keep) ", result.stdout, re.MULTILINE), (number, tool)
 
 
 def test_an_interrupted_rollback_shows_both_roles_in_one_line(install):
