@@ -154,12 +154,12 @@ def test_upload_uses_multipart_folder_and_preserves_existing_file(
         response = client.post(
             "/api/courses/demo/upload",
             data={"folder": "week-1"},
-            files={"files": ("fixture.txt", body)},
+            files={"files": ("fixture.pdf", body)},
         )
         assert response.status_code == 200
         assert response.json()["saved"][0].startswith("materials/week-1/")
-    assert (course.materials / "week-1/fixture.txt").read_bytes() == b"one"
-    assert (course.materials / "week-1/fixture-2.txt").read_bytes() == b"two"
+    assert (course.materials / "week-1/fixture.pdf").read_bytes() == b"one"
+    assert (course.materials / "week-1/fixture-2.pdf").read_bytes() == b"two"
 
 
 def test_side_effect_origins_are_checked_before_handlers(tmp_path, monkeypatch):
@@ -289,13 +289,13 @@ def test_asgi_send_disconnect_closes_chat_before_return(tmp_path, monkeypatch):
 
 def test_upload_does_not_follow_internal_dangling_destination(tmp_path, monkeypatch):
     course = make_course(tmp_path, monkeypatch)
-    target = course.materials / "untouched.txt"
-    (course.materials / "fixture.txt").symlink_to(target)
+    target = course.materials / "untouched.pdf"
+    (course.materials / "fixture.pdf").symlink_to(target)
     response = TestClient(create_app(JobRunner())).post(
-        "/api/courses/demo/upload", files={"files": ("fixture.txt", b"fixture")}
+        "/api/courses/demo/upload", files={"files": ("fixture.pdf", b"fixture")}
     )
     assert response.status_code == 200
-    assert response.json()["saved"] == ["materials/fixture-2.txt"]
+    assert response.json()["saved"] == ["materials/fixture-2.pdf"]
     assert not target.exists()
 
 
@@ -494,7 +494,7 @@ def test_upload_parent_swap_never_writes_through_symlink(
     target = materials / folder
     parent = materials if ancestor == "materials" else materials / "drop"
     moved = parent.with_name(parent.name + "-old")
-    relative_file = target.relative_to(parent) / "fixture.txt"
+    relative_file = target.relative_to(parent) / "fixture.pdf"
     original = store._directory_fd
     swapped = []
 
@@ -513,11 +513,11 @@ def test_upload_parent_swap_never_writes_through_symlink(
             yield directory
 
     monkeypatch.setattr(store, "_directory_fd", controlled_walk)
-    monkeypatch.setattr(api.ingest, "scan", lambda _: {"decks": [], "videos": []})
+    monkeypatch.setattr(api.ingest, "scan", lambda *_: {"decks": [], "videos": []})
     response = TestClient(create_app(JobRunner())).post(
         "/api/courses/demo/upload",
         data={"folder": folder},
-        files={"files": ("fixture.txt", b"safe fixture")},
+        files={"files": ("fixture.pdf", b"safe fixture")},
     )
     assert swapped == [True]
     assert list(outside.iterdir()) == []

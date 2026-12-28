@@ -15,6 +15,7 @@ from typing import Any
 
 from PIL import Image
 
+from .. import activity
 from ..course_access import check_course
 from ..llm import claude
 from ..store import Course, read_json, write_json
@@ -90,19 +91,21 @@ async def stream(request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
         raise ValueError("對話 ID 格式不正確")
     key = (str(course.dir.resolve()), chat_id)
     lock = _locks.setdefault(key, asyncio.Lock())
-    async with lock:
-        events = _stream({**request, "chatId": chat_id})
-        try:
-            async for event in events:
-                yield event
-        finally:
-            await events.aclose()
+    with activity.hold(course.id, activity.CHAT):
+        async with lock:
+            events = _stream({**request, "chatId": chat_id})
+            try:
+                async for event in events:
+                    yield event
+            finally:
+                await events.aclose()
 
 
 async def _stream(request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
     course = Course(request["course"])
     check_course(course)
     chat_id = request["chatId"]
+    uid = course.info().get("uid")
     path = course.chats_dir / f"{chat_id}.json"
     saved = read_json(
         path,
@@ -162,6 +165,8 @@ async def _stream(request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
             {"role": "assistant", "content": response, "createdAt": _now()}
         )
         saved["updatedAt"] = _now()
+        if not course.exists() or uid not in {None, course.info().get("uid")}:
+            raise RuntimeError("the course was removed while answering")  # writing would bring its folder back
         check_course(course)
         write_json(path, saved)
         yield done or {"type": "done", "chatId": chat_id}

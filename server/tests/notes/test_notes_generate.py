@@ -95,7 +95,7 @@ def test_failure_raises_after_other_slides_are_written(course, monkeypatch):
         return "內容"
 
     monkeypatch.setattr(claude, "complete", fake)
-    with pytest.raises(RuntimeError, match="第 1 頁產生筆記失敗：boom"):
+    with pytest.raises(RuntimeError, match="第 1 頁產生筆記失敗，其他頁都完成了"):
         generate.generate_deck(course, "d1")
     assert notefile.read(course.note_path("d1", 2))[1] == "內容"
     assert notefile.read(course.note_path("d1", 1)) is None

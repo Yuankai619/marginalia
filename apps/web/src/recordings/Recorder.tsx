@@ -2,13 +2,14 @@ import { AudioLines, Mic, Monitor, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useBlocker } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm";
 import type { Course } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 import { formatTime } from "@/lib/video";
 import { prepare, record, type Source } from "./capture";
 
 export const field =
-  "w-full min-w-0 rounded-[6px] border border-border bg-background px-3 h-9 text-sm text-foreground focus-visible:ring-2 focus-visible:ring-ring/40";
+  "w-full min-w-0 rounded-[6px] border border-border bg-background px-3 h-9 pointer-coarse:h-11 text-[0.875rem] font-normal text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
 
 function Meter({ node, label }: { node?: AnalyserNode; label: string }) {
   const [level, setLevel] = useState(0);
@@ -29,7 +30,7 @@ function Meter({ node, label }: { node?: AnalyserNode; label: string }) {
     return () => clearInterval(timer);
   }, [node]);
   return (
-    <div className="grid grid-cols-[5rem_1fr_6rem] items-center gap-3 text-[13px]">
+    <div className="grid grid-cols-[5rem_1fr_6rem] items-center gap-3 text-[0.8125rem]">
       <span>{label}</span>
       <meter
         aria-label={label}
@@ -100,11 +101,7 @@ export function Recorder({
   }, [started, warning]);
   const active = useRef(false);
   const mounted = useRef(false);
-  useBlocker(
-    () =>
-      active.current &&
-      !window.confirm("離開會中斷錄製。已儲存的分段可稍後復原。仍要離開嗎？"),
-  );
+  const blocker = useBlocker(() => active.current);
   useEffect(() => {
     mounted.current = true;
     const warn = (e: BeforeUnloadEvent) => {
@@ -189,6 +186,17 @@ export function Recorder({
   }
   return (
     <section className="grid min-w-0 content-start gap-5">
+      <ConfirmDialog
+        open={blocker.state === "blocked"}
+        onClose={() => blocker.reset?.()}
+        onDone={() => {}}
+        title="離開會中斷錄製"
+        description="已儲存的分段可以稍後復原。"
+        confirm="中斷並離開"
+        cancel="繼續錄製"
+        danger
+        onConfirm={() => blocker.proceed?.()}
+      />
       <h1 className="text-2xl font-semibold">
         {started ? "錄製中" : "新增錄製"}
       </h1>
@@ -228,7 +236,7 @@ export function Recorder({
                 </Button>
               ))}
             </div>
-            <label className="grid gap-1.5 text-[13px] font-medium">
+            <label className="grid gap-1.5 text-[0.8125rem] font-medium">
               存入課程
               <select
                 className={field}
@@ -244,7 +252,7 @@ export function Recorder({
                 ))}
               </select>
             </label>
-            <label className="grid gap-1.5 text-[13px] font-medium">
+            <label className="grid gap-1.5 text-[0.8125rem] font-medium">
               {course ? "錄製名稱" : "課程與錄製名稱"}
               <input
                 value={title}
@@ -259,7 +267,7 @@ export function Recorder({
         )}
         {source && <Preview source={source} />}
         {!started && screen && (
-          <p className="text-[13px] leading-6">
+          <p className="text-[0.8125rem] leading-6">
             請選會議分頁並勾選「分享分頁音訊」。若 macOS 或 Firefox
             收不到聲音，改用 Chrome 或 Edge
             分享會議分頁，播放聲音確認音量表有反應。
@@ -292,7 +300,7 @@ export function Recorder({
               <p className="nums text-2xl font-semibold">
                 {formatTime(elapsed)}
               </p>
-              <p className="text-[13px]" role="status">
+              <p className="text-[0.8125rem]" role="status">
                 {status}
               </p>
             </div>
@@ -310,7 +318,7 @@ export function Recorder({
           </div>
         ) : (
           <div className="grid gap-3">
-            <p className="text-[13px]">
+            <p className="text-[0.8125rem]">
               錄製前請先取得所有參與者同意。
               {source ? "請試說一句，確認收到聲音。" : ""}
             </p>

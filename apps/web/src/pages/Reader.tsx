@@ -8,10 +8,13 @@ import {
   FileText,
   Film,
   LoaderCircle,
+  MessageCircle,
   PanelLeft,
   Pencil,
   Play,
-  Sparkles,
+  RotateCw,
+  Scan,
+  ZoomIn,
 } from "lucide-react";
 import {
   lazy,
@@ -22,31 +25,43 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, useBlocker, useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { AppShell } from "@/components/AppShell";
 import { AgentPanel } from "@/components/agent/AgentPanel";
+import { JobCard } from "@/components/course/JobCard";
 import { Markdown } from "@/components/Markdown";
+import { ConflictDialog } from "@/components/notes/ConflictDialog";
+import { Lightbox } from "@/components/notes/Lightbox";
 import { AskSelection } from "@/components/reader/AskSelection";
 import { Filmstrip } from "@/components/reader/Filmstrip";
 import { NoteChecks } from "@/components/reader/NoteChecks";
+import { PagePicker } from "@/components/reader/PagePicker";
 import { SlideStage } from "@/components/reader/SlideStage";
 import { TranscriptList } from "@/components/reader/TranscriptList";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, ButtonLink } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { MoreMenu } from "@/components/ui/menu";
 import { ResizeHandle } from "@/components/ui/resize-handle";
-import { EmptyState, LoadingState } from "@/components/ui/states";
+import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { Hint } from "@/components/ui/tooltip";
-import { VideoPlayer } from "@/components/VideoPlayer";
-import { UPLOAD_PLACEHOLDER } from "@/lib/assets";
+import { type PlayerState, VideoPlayer } from "@/components/VideoPlayer";
+import { emptyNote, type Saved } from "@/lib/adapter";
 import { data } from "@/lib/data";
+import type { Target } from "@/lib/drafts";
+import { STRINGS } from "@/lib/i18n";
+import { jobFinished } from "@/lib/job-view";
+import { rememberPlace } from "@/lib/keep";
 import { checkSummary, noteDigest, reviewView } from "@/lib/review";
+import { slideName, slideTitle } from "@/lib/slide-title";
+import { tabKeys } from "@/lib/tab-keys";
 import type {
   ChatContext,
   CourseDetail,
@@ -56,8 +71,11 @@ import type {
   Transcript,
   VideoTime,
 } from "@/lib/types";
+import { answered, useDrafts } from "@/lib/use-drafts";
+import { useJobs } from "@/lib/use-jobs";
 import { useMediaQuery, useStored, useViewportWidth } from "@/lib/use-stored";
-import { cn, errorMessage } from "@/lib/utils";
+import { useTitle } from "@/lib/use-title";
+import { clamp, cn, errorMessage } from "@/lib/utils";
 import { formatTime, videoSource } from "@/lib/video";
 
 const STATUS: Record<
@@ -70,20 +88,24 @@ const STATUS: Record<
 > = {
   generated: {
     label: "AI 初稿",
-    hint: "AI 寫好、還沒通過筆記檢查",
+    hint: "AI 寫好了，還沒檢查過",
     tone: "warning",
   },
   reviewed: {
     label: "已檢查",
-    hint: "通過三位 AI 檢查員的筆記檢查",
+    hint: "AI 對照投影片和逐字稿檢查過",
     tone: "success",
   },
   edited: {
     label: "你改過",
-    hint: "你手動編輯過，之後重新產生也不會被覆蓋",
+    hint: "之後產生筆記不會蓋掉你改的內容",
     tone: "brand",
   },
-  skipped: { label: "略過", hint: "老師沒有講這一頁", tone: "neutral" },
+  skipped: {
+    label: "略過",
+    hint: "老師沒有講這一頁，筆記只依投影片寫",
+    tone: "neutral",
+  },
 };
 
 // CodeMirror is only needed once someone edits; keep it out of the reading bundle.
@@ -133,7 +155,7 @@ type Tab = "note" | "transcript" | "checks";
 export function Reader() {
   const { courseId = "", deckId = "", slide: slideParam = "1" } = useParams();
   const navigate = useNavigate();
-  const slideIndex = Number(slideParam) || 1;
+  const slideIndex = Math.trunc(Number(slideParam)) || 1;
   const desktop = useMediaQuery("(min-width: 1100px)");
   const mobile = !useMediaQuery("(min-width: 768px)");
   // Portrait phones pin the slide above the notes; a phone on its side has room for them side by side.
@@ -146,19 +168,38 @@ export function Reader() {
   const [note, setNote] = useState<Note | null>(null);
   const [noteError, setNoteError] = useState<string | null>(null);
   const [transcript, setTranscript] = useState<Part[] | null>(null); // null while loading
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraftState] = useState("");
-  // save() may wait for uploads; it reads the draft as it is then, not as it was when save started.
-  const draftRef = useRef("");
-  const setDraft = useCallback((value: string) => {
-    draftRef.current = value;
-    setDraftState(value);
-  }, []);
-  const [saving, setSaving] = useState(false);
+  const [transcriptFailed, setTranscriptFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0); // bumped to read the note and transcript again
+  const [picking, setPicking] = useState(false);
+  // Unsaved text; reading the page again opens what was brought back.
+  const {
+    session,
+    open,
+    dirty,
+    saving,
+    uploading,
+    unkept,
+    conflict,
+    blocker,
+    start: edit,
+    reopen,
+    save,
+    resolve,
+  } = useDrafts<Saved>(STRINGS["zh-TW"], () => {
+    go(slideIndex);
+    setAttempt((old) => old + 1);
+  });
+  const editing = open !== null;
+  const [zoomed, setZoomed] = useState(false);
+  const [slideOpen, setSlideOpen] = useState(false); // portrait phones, while editing
+  const [regenerating, setRegenerating] = useState(false);
+  const editButton = useRef<HTMLButtonElement>(null);
+  const agentToggle = useRef<HTMLButtonElement>(null);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [discarding, setDiscarding] = useState(false);
   const [tab, setTab] = useState<Tab>("note");
   const [player, setPlayer] = useState<VideoTime | null>(null);
+  const playerState = useRef<PlayerState | null>(null);
   const [playback, setPlayback] = useState<VideoTime | null>(null);
   const [selection, setSelection] = useState<ChatContext["selection"]>();
   const [region, setRegion] = useState<ChatContext["region"]>();
@@ -215,44 +256,103 @@ export function Reader() {
   );
   const setNoteShown = editing && desktop ? setEditWidth : setNoteWidth;
 
-  const dirty = editing && !!note && draft !== note.markdown;
-  const blocker = useBlocker(dirty || saving);
-
-  useEffect(() => {
-    if (!dirty && !saving) return;
-    const unload = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", unload);
-    return () => window.removeEventListener("beforeunload", unload);
-  }, [dirty, saving]);
-
-  useEffect(() => {
+  // Drafts are filed under the course's own id, so the note waits for it.
+  const courseInfo = useRef<Promise<CourseDetail> | null>(null);
+  const loadDeck = useCallback(() => {
     setError(null);
-    data.course(courseId).then(setCourse, () => setCourse(null));
+    courseInfo.current = data.course(courseId);
+    courseInfo.current.then(setCourse, () => {
+      courseInfo.current = null;
+      setCourse(null);
+    });
     data
       .deck(courseId, deckId)
       .then(setDeck, (reason) => setError(errorMessage(reason)));
   }, [courseId, deckId]);
+  useEffect(loadDeck, [loadDeck]);
 
+  // A finished job may have written this page's note, its check or the slides themselves.
+  const { jobs, start, cancel } = useJobs(courseId, (done) => {
+    loadDeck();
+    transcripts.clear();
+    if (!session.state.open) setAttempt((old) => old + 1);
+    if (done.state === "failed" && done.params?.slides)
+      toast.error("沒有完成", { description: done.error || done.message });
+  });
+  const job =
+    jobs.find(
+      (item) =>
+        !jobFinished(item) &&
+        ["pipeline", "render", "generate", "review"].includes(item.kind) &&
+        (!item.params?.decks || item.params.decks.includes(deckId)) &&
+        (!item.params?.slides || item.params.slides.includes(slideIndex)),
+    ) ?? null;
+  // The newest try at converting this deck, when it failed: why, and a way to try again.
+  const converting = jobs.find(
+    (item) =>
+      ["pipeline", "render"].includes(item.kind) &&
+      (!item.params?.decks || item.params.decks.includes(deckId)),
+  );
+  const conversionFailed =
+    converting?.state === "failed" ? converting : undefined;
+  const runOnPage = async (kind: "generate" | "review") => {
+    try {
+      await start({
+        kind,
+        decks: [deckId],
+        slides: [slideIndex],
+      });
+    } catch (reason) {
+      toast.error("無法開始", { description: errorMessage(reason) });
+    }
+  };
+
+  /** The page may have been open for a while: look again before replacing what is there now. */
+  const regenerate = async () => {
+    const now = await data.note(courseId, deckId, slideIndex);
+    if (now.meta.status === "edited") {
+      setNote(now);
+      throw new Error("你在別的地方改過這頁筆記，所以沒有重新產生。");
+    }
+    await runOnPage("generate");
+  };
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another page starts clean
   useEffect(() => {
-    let active = true;
     setNote(null);
-    setNoteError(null);
-    setEditing(false);
+    session.leave();
     setSavedAt(null);
     setSelection(undefined);
     setRegion(undefined);
-    data.note(courseId, deckId, slideIndex).then(
-      (value) => {
-        if (!active) return;
-        setNote(value);
-        setDraft(value.markdown);
-      },
-      (reason) => active && setNoteError(errorMessage(reason)),
-    );
+    setPicking(false);
+    setTranscript(null);
+  }, [courseId, deckId, slideIndex]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: per page; `attempt` asks for the note again
+  useEffect(() => {
+    let active = true;
+    setNoteError(null);
+    const load = async () => {
+      const [value, key] = await Promise.all([
+        data.note(courseId, deckId, slideIndex),
+        data.editable
+          ? (courseInfo.current ?? data.course(courseId)).then(
+              ({ info }) => info.uid ?? info.id,
+            )
+          : "",
+      ]);
+      // Someone who is already typing keeps their text.
+      if (!active || session.state.open) return;
+      courseKey.current = key;
+      setNote(value);
+      if (!data.editable) return;
+      const free = () => active;
+      await reopen(page(key), value, free, () => setTab("note"));
+    };
+    load().catch((reason) => active && setNoteError(errorMessage(reason)));
     return () => {
       active = false;
     };
-  }, [courseId, deckId, slideIndex, setDraft]);
+  }, [courseId, deckId, slideIndex, attempt]);
 
   const digest = useMemo(() => note && noteDigest(note.markdown), [note]);
 
@@ -263,10 +363,10 @@ export function Reader() {
     .map((range) => `${range.video}@${range.start}-${range.end}`)
     .join(",");
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: rangeKey captures the ranges
+  // biome-ignore lint/correctness/useExhaustiveDependencies: rangeKey captures the ranges, `attempt` asks again
   useEffect(() => {
     let active = true;
-    setTranscript(null);
+    setTranscriptFailed(false);
     const videos = [...new Set(ranges.map((range) => range.video))];
     Promise.all(
       videos.map(async (video) => {
@@ -284,11 +384,31 @@ export function Reader() {
       }),
     )
       .then((parts) => active && setTranscript(parts.flat()))
-      .catch(() => active && setTranscript([]));
+      .catch(() => {
+        if (!active) return;
+        setTranscript([]);
+        setTranscriptFailed(true);
+      });
     return () => {
       active = false;
     };
-  }, [courseId, rangeKey]);
+  }, [courseId, rangeKey, slideIndex, attempt]);
+
+  const slideCount = deck?.slides.length ?? 0;
+  useEffect(() => {
+    if (slideIndex >= 1 && slideIndex <= slideCount)
+      rememberPlace(courseId, deckId, slideIndex);
+  }, [courseId, deckId, slideIndex, slideCount]);
+  // The next page is what the reader opens most; have its picture ready.
+  const nextImage = deck?.slides[slideIndex]?.image;
+  useEffect(() => {
+    if (nextImage) new Image().src = nextImage;
+  }, [nextImage]);
+  useTitle(
+    current && `第 ${current.index} 頁`,
+    deck?.deck.title,
+    course?.info.title,
+  );
 
   const playerVideo = player?.video;
   const captions = useMemo(
@@ -300,10 +420,8 @@ export function Reader() {
     [course, courseId],
   );
   const canPlay = useCallback((video: string) => !!playable(video), [playable]);
-  const go = (index: number) =>
-    navigate(
-      `/c/${encodeURIComponent(courseId)}/d/${encodeURIComponent(deckId)}/${index}`,
-    );
+  const deckPath = `/c/${encodeURIComponent(courseId)}/d/${encodeURIComponent(deckId)}`;
+  const go = (index: number) => navigate(`${deckPath}/${index}`);
   const setAgent = (open: boolean) =>
     mobile
       ? setMobilePane(open ? "agent" : "read")
@@ -311,68 +429,82 @@ export function Reader() {
   const openAgent = () => setAgent(true);
   const source = useMemo(() => ({ courseId, deckId }), [courseId, deckId]);
 
-  const save = async () => {
-    if (!editing || saving || !data.editable) return false;
-    setSaving(true);
-    try {
-      // A pasted image is a placeholder until its upload finishes; saving it would lose the image.
-      while (uploads.current.size)
-        await Promise.allSettled([...uploads.current]);
-      const markdown = draftRef.current;
-      if (UPLOAD_PLACEHOLDER.test(markdown)) {
-        toast.error("筆記裡還有沒上傳完成的圖片", {
-          description: "刪掉「上傳中」那一行，或重新貼上圖片後再儲存。",
-        });
-        return false;
-      }
-      // Saving marks the note `edited` (generation never overwrites it again), so only save real changes.
-      if (markdown === note?.markdown) return true;
-      const meta = await data.saveNote(courseId, deckId, slideIndex, markdown);
-      setNote((old) => (old ? { ...old, markdown, meta } : old));
-      setSavedAt(new Date());
-      setDeck(
-        (old) =>
-          old && {
-            ...old,
-            slides: old.slides.map((item) =>
-              item.index === slideIndex
-                ? {
-                    ...item,
-                    note: {
-                      status: meta.status,
-                      updatedAt: meta.updatedAt ?? "",
-                    },
-                  }
-                : item,
-            ),
-          },
-      );
-      return true;
-    } catch (reason) {
-      toast.error("儲存失敗", { description: errorMessage(reason) });
-      return false;
-    } finally {
-      setSaving(false);
-    }
+  /** Takes over what is saved now, here and in the page list. */
+  const showSaved = (saved: Saved | null) => {
+    setNote((old) => ({ ...(old ?? emptyNote()), ...(saved ?? emptyNote()) }));
+    setDeck(
+      (old) =>
+        old && {
+          ...old,
+          slides: old.slides.map((item) =>
+            item.index === slideIndex
+              ? {
+                  ...item,
+                  note: saved && {
+                    status: saved.meta.status,
+                    updatedAt: saved.meta.updatedAt ?? "",
+                  },
+                }
+              : item,
+          ),
+        },
+    );
+  };
+  const pageNow = useRef("");
+  pageNow.current = `${courseId}/${deckId}/${slideIndex}`;
+  const courseKey = useRef("");
+  /** This page's note, for the editor. */
+  const page = (key: string): Target<Saved> => {
+    const shown = pageNow.current;
+    return {
+      parts: ["note", key, deckId, slideIndex],
+      write: (markdown, version) =>
+        answered(
+          data
+            .saveNote(courseId, deckId, slideIndex, markdown, version)
+            .then((saved) => {
+              if (pageNow.current === shown) setSavedAt(new Date());
+              return { ...saved, markdown };
+            }),
+        ),
+      show: (saved) => pageNow.current === shown && showSaved(saved),
+    };
   };
   const saveRef = useRef(save);
-
-  const uploads = useRef(new Set<Promise<unknown>>());
-  const [uploading, setUploading] = useState(0);
-  const uploadImage = (file: File, signal: AbortSignal) => {
-    const request = data.uploadAsset(courseId, deckId, file, signal);
-    uploads.current.add(request);
-    setUploading(uploads.current.size);
-    const settle = () => {
-      uploads.current.delete(request);
-      setUploading(uploads.current.size);
-    };
-    request.then(settle, settle);
-    return request;
+  const startEditing = (now: Note) => {
+    setSlideOpen(false);
+    edit(page(courseKey.current), {
+      markdown: now.markdown,
+      version: now.version ?? null,
+    });
   };
+  // The button that opened the editor comes back once the header has rendered.
+  const focusEdit = () =>
+    requestAnimationFrame(() => editButton.current?.focus());
+  const closeEditor = () => {
+    session.discard();
+    focusEdit();
+  };
+
+  const uploadImage = (file: File, signal: AbortSignal) =>
+    session.track(data.uploadAsset(courseId, deckId, file, signal));
   saveRef.current = save;
 
+  const closeAgent = () => {
+    setAgent(false);
+    agentToggle.current?.focus();
+  };
   const keyboard = (event: KeyboardEvent) => {
+    // The assistant lies over the page on medium screens; Escape puts it away like any other overlay.
+    if (
+      event.key === "Escape" &&
+      agentOpen &&
+      !desktop &&
+      !mobile &&
+      !event.defaultPrevented &&
+      !(event.target as HTMLElement | null)?.closest("[role='dialog']")
+    )
+      return closeAgent();
     if (blocker.state === "blocked" || editing) return;
     const target = event.target as HTMLElement | null;
     if (
@@ -420,12 +552,15 @@ export function Reader() {
           title="無法開啟這份投影片"
           description={error}
           action={
-            <Button
-              variant="outline"
-              render={<Link to={`/c/${encodeURIComponent(courseId)}`} />}
-            >
-              回到課程
-            </Button>
+            <>
+              <RetryButton onClick={loadDeck} />
+              <ButtonLink
+                variant="ghost"
+                to={`/c/${encodeURIComponent(courseId)}`}
+              >
+                回到課程
+              </ButtonLink>
+            </>
           }
         />
       </AppShell>
@@ -434,15 +569,61 @@ export function Reader() {
     return (
       <AppShell crumbs={crumbs} readOnly={!data.editable} fill>
         {deck && !deck.slides.length ? (
-          <EmptyState
-            icon={FileText}
-            title="這份投影片還沒轉出來"
-            description="回到課程頁按「產生筆記」，會先把投影片轉成圖片。"
-          />
+          job ? (
+            <div className="mx-auto w-full max-w-xl px-4 py-10">
+              <JobCard job={job} onCancel={() => cancel(job.id)} />
+            </div>
+          ) : conversionFailed ? (
+            <div className="mx-auto w-full max-w-xl px-4 py-10">
+              <JobCard
+                job={conversionFailed}
+                onCancel={() => cancel(conversionFailed.id)}
+                onRetry={async () => {
+                  await start({ kind: "render", decks: [deckId] });
+                }}
+              />
+            </div>
+          ) : (
+            <EmptyState
+              icon={FileText}
+              title="這份投影片還沒處理"
+              description={
+                data.editable
+                  ? "先轉成圖片就能開始看，之後再產生筆記也可以。"
+                  : undefined
+              }
+              action={
+                data.editable && (
+                  <Button
+                    onClick={() =>
+                      start({ kind: "render", decks: [deckId] }).catch(
+                        (reason) =>
+                          toast.error("無法開始", {
+                            description: errorMessage(reason),
+                          }),
+                      )
+                    }
+                  >
+                    轉換投影片
+                  </Button>
+                )
+              }
+            />
+          )
         ) : (
           <LoadingState label="讀取投影片" />
         )}
       </AppShell>
+    );
+  const title = slideTitle(current);
+  const pageName = slideName(current);
+
+  if (slideIndex !== current.index)
+    return (
+      <Navigate
+        replace
+        to={`${deckPath}/${clamp(slideIndex, 1, deck.slides.length)}`}
+      />
     );
 
   const view =
@@ -457,6 +638,22 @@ export function Reader() {
   const videoTitle = (id: string) =>
     course?.videos.find((video) => video.id === id)?.title ?? id;
 
+  const videoPlayer = player && playable(player.video) && (
+    <VideoPlayer
+      target={player}
+      src={playable(player.video) ?? ""}
+      title={videoTitle(player.video)}
+      captions={captions}
+      docked={pinned}
+      compact={editing}
+      memory={playerState}
+      inset={!agentOpen || mobile ? 0 : desktop ? agentShown : 400}
+      onClose={() => setPlayer(null)}
+      onProgress={editing ? setPlayback : undefined}
+    />
+  );
+  // A portrait phone has no room for the slide, the toolbar and the text at once: editing puts the slide away.
+  const slideAway = pinned && (!!videoPlayer || (editing && !slideOpen));
   const slidesPane = (
     <section
       aria-label="投影片"
@@ -466,18 +663,52 @@ export function Reader() {
       )}
     >
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-hairline px-3">
-        <p className="min-w-0 flex-1 truncate text-[13px]">
-          <span className="nums mr-1.5 text-muted-foreground">
+        <p
+          className={cn(
+            "min-w-0 flex-1 truncate text-[0.8125rem]",
+            // The note header right below says the same; the buttons need the room.
+            pinned && (editing ? "max-[374px]:invisible" : "invisible"),
+          )}
+        >
+          <span className={cn("nums mr-1.5", title && "text-muted-foreground")}>
             第 {slideIndex} 頁
           </span>
-          <span className="font-medium">{current.title}</span>
+          <span className="font-medium">{title}</span>
         </p>
-        {data.editable && (
-          <span className="shrink-0 text-[11.5px] text-muted-foreground/80 max-xl:hidden">
-            拖曳框選投影片可以問助教
-          </span>
-        )}
         <div className="flex shrink-0 items-center gap-0.5">
+          {pinned && editing && !videoPlayer && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-expanded={slideOpen}
+              onClick={() => setSlideOpen(!slideOpen)}
+            >
+              {slideOpen ? "收起投影片" : "看投影片"}
+            </Button>
+          )}
+          {data.editable && !(pinned && editing) && (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-pressed={picking}
+              onClick={() => setPicking(!picking)}
+              className="hidden aria-pressed:bg-brand-soft aria-pressed:text-brand pointer-coarse:inline-flex"
+            >
+              <Scan /> {picking ? "取消框選" : "框選提問"}
+            </Button>
+          )}
+          {current.image && (
+            <Hint label="放大投影片">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="放大投影片"
+                onClick={() => setZoomed(true)}
+              >
+                <ZoomIn />
+              </Button>
+            </Hint>
+          )}
           <Hint label="上一頁（←）">
             <Button
               variant="ghost"
@@ -489,9 +720,7 @@ export function Reader() {
               <ChevronLeft />
             </Button>
           </Hint>
-          <span className="nums min-w-12 text-center text-[12.5px] text-muted-foreground">
-            {slideIndex} / {deck.slides.length}
-          </span>
+          <PagePicker slides={deck.slides} current={slideIndex} onSelect={go} />
           <Hint label="下一頁（→）">
             <Button
               variant="ghost"
@@ -505,23 +734,36 @@ export function Reader() {
           </Hint>
         </div>
       </div>
+      {/* On a portrait phone the recording takes the slide's place: it shows the same slide, and both do not fit. */}
+      {pinned && videoPlayer}
       <div
+        hidden={slideAway}
         className={cn(
-          "flex",
+          slideAway ? "hidden" : "flex",
           pinned
             ? "px-3 py-2"
             : mobile
               ? "min-h-0 flex-1 p-3"
               : "min-h-0 flex-1 p-4 sm:p-6",
         )}
-        style={pinned ? { aspectRatio: aspect, maxHeight: "45dvh" } : undefined}
+        style={
+          pinned
+            ? { aspectRatio: aspect, maxHeight: editing ? "25dvh" : "45dvh" }
+            : undefined
+        }
       >
         <SlideStage
           key={`${deckId}-${slideIndex}`}
           slide={current}
           aspect={aspect}
           selectable={data.editable}
+          picking={picking}
+          onSwipe={(step) => {
+            const next = slideIndex + step;
+            if (next >= 1 && next <= deck.slides.length) go(next);
+          }}
           onRegion={(next) => {
+            setPicking(false);
             setRegion(next);
             openAgent();
           }}
@@ -531,7 +773,7 @@ export function Reader() {
                 aria-label="老師這頁說了什麼"
                 className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[8px] border border-hairline bg-background"
               >
-                <header className="flex h-9 shrink-0 items-center gap-2 border-b border-hairline px-3 text-[12.5px]">
+                <header className="flex h-9 shrink-0 items-center gap-2 border-b border-hairline px-3 text-[0.78125rem]">
                   <Captions
                     className="size-3.5 text-muted-foreground"
                     aria-hidden
@@ -547,6 +789,9 @@ export function Reader() {
                   <TranscriptList
                     parts={transcript ?? []}
                     loading={transcript === null}
+                    failed={transcriptFailed}
+                    onRetry={() => setAttempt((old) => old + 1)}
+                    hasRecording={ranges.length > 0}
                     onTime={setPlayer}
                     canPlay={canPlay}
                     compact
@@ -597,14 +842,27 @@ export function Reader() {
         !mobile && panes.slides ? "shrink-0" : "flex-1",
       )}
     >
-      <header className="shrink-0 border-b border-hairline px-5 pt-4">
-        <div className="flex items-start gap-3">
+      <header
+        className={cn(
+          "shrink-0 border-b border-hairline px-5",
+          !(pinned && editing) && "pt-4",
+        )}
+      >
+        <div
+          className={cn(
+            "flex items-start gap-3",
+            // The bar right above names the page while editing on a phone; the text needs the room.
+            pinned && editing && "sr-only",
+          )}
+        >
           <div className="min-w-0 flex-1">
-            <p className="nums text-[12px] text-muted-foreground">
-              第 {slideIndex} 頁
-            </p>
-            <h1 className="mt-0.5 text-[17px] leading-snug font-semibold text-pretty">
-              {current.title}
+            {title && (
+              <p className="nums text-[0.75rem] text-muted-foreground">
+                第 {slideIndex} 頁
+              </p>
+            )}
+            <h1 className="mt-0.5 text-[1.0625rem] leading-snug font-semibold text-pretty">
+              {title || pageName}
             </h1>
           </div>
           {status && (hasNote || editing) && (
@@ -616,18 +874,35 @@ export function Reader() {
           )}
           {data.editable && note && !editing && (
             <Button
+              ref={editButton}
               variant="outline"
               size="sm"
               className="mt-0.5"
               onClick={() => {
-                setDraft(note.markdown);
-                setEditing(true);
+                startEditing(note);
                 setTab("note");
               }}
             >
               <Pencil /> 編輯
             </Button>
           )}
+          {data.editable &&
+            hasNote &&
+            !editing &&
+            note?.meta.status !== "edited" && (
+              <MoreMenu
+                label="這頁筆記的更多動作"
+                className="mt-0.5 -ml-2"
+                actions={[
+                  {
+                    label: "重新產生這頁筆記",
+                    icon: <RotateCw />,
+                    disabled: job !== null,
+                    onSelect: () => setRegenerating(true),
+                  },
+                ]}
+              />
+            )}
         </div>
         {ranges.length > 0 && !editing && (
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
@@ -646,7 +921,7 @@ export function Reader() {
                   onClick={() =>
                     setPlayer({ video: range.video, time: range.start })
                   }
-                  className="inline-flex h-6 items-center gap-1.5 rounded-[5px] border border-hairline bg-card px-2 text-[12px] text-muted-foreground outline-none hover:border-foreground/20 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-default disabled:hover:border-hairline disabled:hover:text-muted-foreground"
+                  className="inline-flex h-6 pointer-coarse:h-9 items-center gap-1.5 rounded-[5px] border border-hairline bg-card px-2 text-[0.75rem] text-muted-foreground outline-none hover:border-foreground/20 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-default disabled:hover:border-hairline disabled:hover:text-muted-foreground"
                 >
                   {canPlay(range.video) ? (
                     <Play className="size-3 fill-current" aria-hidden />
@@ -665,9 +940,14 @@ export function Reader() {
           </div>
         )}
         {editing ? (
-          <div className="mt-3 flex h-10 items-center gap-2">
+          <div
+            className={cn(
+              "flex h-10 items-center gap-2",
+              pinned ? "my-0.5" : "mt-3",
+            )}
+          >
             <p
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-[12.5px] text-muted-foreground"
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-[0.78125rem] text-muted-foreground"
               aria-live="polite"
             >
               {saving || uploading ? (
@@ -680,13 +960,13 @@ export function Reader() {
                       : "圖片上傳中…"}
                 </>
               ) : dirty ? (
-                <>
-                  <span
-                    aria-hidden
-                    className="size-1.5 rounded-full bg-warning"
-                  />{" "}
-                  有尚未儲存的修改
-                </>
+                unkept ? (
+                  <span className="text-destructive">
+                    {STRINGS["zh-TW"].notBackedUp}
+                  </span>
+                ) : (
+                  "有尚未儲存的修改"
+                )
               ) : savedAt ? (
                 <>
                   <Check className="size-3.5 text-success" aria-hidden /> 已儲存{" "}
@@ -703,7 +983,7 @@ export function Reader() {
               variant="ghost"
               size="sm"
               disabled={saving}
-              onClick={() => (dirty ? setDiscarding(true) : setEditing(false))}
+              onClick={() => (dirty ? setDiscarding(true) : closeEditor())}
             >
               {dirty ? "放棄修改" : "完成"}
             </Button>
@@ -721,6 +1001,7 @@ export function Reader() {
           <div
             role="tablist"
             aria-label="這一頁的內容"
+            onKeyDown={tabKeys}
             className="mt-3 -mb-px flex gap-4"
           >
             {tabs
@@ -730,10 +1011,13 @@ export function Reader() {
                   key={item.id}
                   type="button"
                   role="tab"
+                  id={`tab-${item.id}`}
+                  aria-controls="page-content"
                   aria-selected={tab === item.id}
+                  tabIndex={tab === item.id ? 0 : -1}
                   onClick={() => setTab(item.id)}
                   className={cn(
-                    "flex h-9 items-center gap-1.5 border-b-2 text-[13px] outline-none transition-colors focus-visible:text-foreground",
+                    "flex h-9 pointer-coarse:h-11 items-center gap-1.5 rounded-t-[4px] border-b-2 text-[0.8125rem] outline-none transition-colors focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40",
                     tab === item.id
                       ? "border-foreground font-medium text-foreground"
                       : "border-transparent text-muted-foreground hover:text-foreground",
@@ -746,11 +1030,12 @@ export function Reader() {
           </div>
         )}
       </header>
-      {editing && note ? (
+      {open && note ? (
         <Suspense fallback={<LoadingState label="開啟編輯器" />}>
           <NoteEditor
-            value={draft}
-            onChange={setDraft}
+            value={open.markdown}
+            originals={session.originals}
+            onChange={session.change}
             onSave={() => void saveRef.current()}
             source={source}
             playback={playback}
@@ -760,7 +1045,15 @@ export function Reader() {
           />
         </Suspense>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div
+          key={slideIndex}
+          id="page-content"
+          role="tabpanel"
+          aria-labelledby={`tab-${tab}`}
+          // biome-ignore lint/a11y/noNoninteractiveTabindex: a long note must scroll from the keyboard
+          tabIndex={0}
+          className="min-h-0 flex-1 overflow-y-auto outline-none focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:ring-inset"
+        >
           <div className="mx-auto max-w-[720px] px-5 py-5 pb-16">
             {tab === "note" ? (
               noteError ? (
@@ -769,17 +1062,25 @@ export function Reader() {
                   icon={CircleAlert}
                   title="讀不到這頁筆記"
                   description={noteError}
+                  action={
+                    <RetryButton onClick={() => setAttempt((old) => old + 1)} />
+                  }
                 />
               ) : !note ? (
                 <LoadingState label="讀取筆記" />
               ) : hasNote ? (
                 <>
+                  {job && (
+                    <div className="mb-4">
+                      <JobCard job={job} onCancel={() => cancel(job.id)} />
+                    </div>
+                  )}
                   {summary && (
                     <button
                       type="button"
                       onClick={() => setTab("checks")}
                       className={cn(
-                        "mb-4 flex w-full items-center gap-2 rounded-[7px] border px-3 py-2 text-left text-[12.5px] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/30",
+                        "mb-4 flex w-full items-center gap-2 rounded-[7px] border px-3 py-2 text-left text-[0.78125rem] outline-none transition-colors hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/30",
                         summary.tone === "warning"
                           ? "border-warning/40 text-foreground"
                           : "border-hairline text-muted-foreground",
@@ -809,26 +1110,27 @@ export function Reader() {
                     canPlay={canPlay}
                   />
                 </>
+              ) : job && job.kind !== "review" ? (
+                <JobCard job={job} onCancel={() => cancel(job.id)} />
               ) : (
                 <EmptyState
                   icon={FileText}
                   title="這頁還沒有筆記"
-                  description={
-                    data.editable
-                      ? "可以回課程頁產生筆記，或自己動手寫。"
-                      : undefined
-                  }
                   action={
                     data.editable && (
-                      <Button
-                        variant="outline"
-                        onClick={() => {
-                          setDraft("");
-                          setEditing(true);
-                        }}
-                      >
-                        <Pencil /> 開始寫
-                      </Button>
+                      <>
+                        <Button onClick={() => void runOnPage("generate")}>
+                          產生這頁筆記
+                        </Button>
+                        <Button
+                          variant="outline"
+                          onClick={() => {
+                            startEditing(note);
+                          }}
+                        >
+                          <Pencil /> 自己寫
+                        </Button>
+                      </>
                     )
                   }
                 />
@@ -837,12 +1139,19 @@ export function Reader() {
               <TranscriptList
                 parts={transcript ?? []}
                 loading={transcript === null}
+                failed={transcriptFailed}
+                onRetry={() => setAttempt((old) => old + 1)}
+                hasRecording={ranges.length > 0}
                 onTime={setPlayer}
                 canPlay={canPlay}
               />
             ) : (
               <NoteChecks
                 view={view}
+                hasNote={hasNote}
+                edited={note?.meta.status === "edited"}
+                busy={job !== null}
+                onCheck={() => void runOnPage("review")}
                 source={source}
                 onTime={setPlayer}
                 canPlay={canPlay}
@@ -868,7 +1177,7 @@ export function Reader() {
       data={data}
       courseId={courseId}
       source={source}
-      slideLabel={`第 ${slideIndex} 頁 · ${current.title}`}
+      slideLabel={pageName}
       context={{
         deck: deckId,
         slide: slideIndex,
@@ -877,8 +1186,11 @@ export function Reader() {
       }}
       onClearSelection={() => setSelection(undefined)}
       onClearRegion={() => setRegion(undefined)}
-      onClose={() => setAgent(false)}
-      onTime={setPlayer}
+      onClose={closeAgent}
+      onTime={(target) => {
+        setPlayer(target);
+        if (mobile) setMobilePane("read"); // where the player is
+      }}
       canPlay={canPlay}
     />
   );
@@ -898,7 +1210,7 @@ export function Reader() {
           ["slides", "投影片", <PanelLeft key="s" />],
           ["notes", "筆記", <FileText key="n" />],
           ...(data.editable
-            ? [["agent", "AI 助教", <Sparkles key="a" />]]
+            ? [["agent", "AI 助教", <MessageCircle key="a" />]]
             : []),
         ] as [keyof Panes, string, React.ReactNode][]
       ).map(([key, label, icon]) => (
@@ -906,6 +1218,7 @@ export function Reader() {
           <Button
             variant="ghost"
             size="xs"
+            ref={key === "agent" ? agentToggle : undefined}
             aria-pressed={panes[key]}
             onClick={() => togglePane(key)}
             className="aria-pressed:bg-muted"
@@ -924,6 +1237,7 @@ export function Reader() {
         <div
           role="tablist"
           aria-label="切換畫面"
+          onKeyDown={tabKeys}
           className="flex shrink-0 gap-1 border-b border-hairline px-3 py-1.5"
         >
           {(
@@ -937,9 +1251,10 @@ export function Reader() {
               type="button"
               role="tab"
               aria-selected={mobilePane === key}
+              tabIndex={mobilePane === key ? 0 : -1}
               onClick={() => setMobilePane(key)}
               className={cn(
-                "h-8 flex-1 rounded-[6px] text-[13px] text-muted-foreground",
+                "h-8 flex-1 rounded-[6px] text-[0.8125rem] text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/40 pointer-coarse:h-10",
                 mobilePane === key && "bg-muted font-medium text-foreground",
               )}
             >
@@ -948,19 +1263,23 @@ export function Reader() {
           ))}
         </div>
       )}
+      {mobile && mobilePane === "agent" && (
+        <h1 className="sr-only">{title || pageName}</h1>
+      )}
       <div className="flex min-h-0 flex-1">
         {mobile ? (
-          mobilePane === "read" && (
-            <div
-              className={cn(
-                "flex min-h-0 min-w-0 flex-1",
-                pinned ? "flex-col" : "[&>section]:basis-1/2",
-              )}
-            >
-              {slidesPane}
-              {notesPane}
-            </div>
-          )
+          // Only hidden while the assistant shows: the player keeps its place and an open editor its text.
+          <div
+            hidden={mobilePane !== "read"}
+            className={cn(
+              "min-h-0 min-w-0 flex-1",
+              mobilePane === "read" ? "flex" : "hidden",
+              pinned ? "flex-col" : "[&>section]:basis-1/2",
+            )}
+          >
+            {slidesPane}
+            {notesPane}
+          </div>
         ) : (
           <>
             {panes.slides && slidesPane}
@@ -1009,16 +1328,41 @@ export function Reader() {
           </aside>
         )}
       </div>
-      {player && playable(player.video) && (
-        <VideoPlayer
-          target={player}
-          src={playable(player.video) ?? ""}
-          title={videoTitle(player.video)}
-          captions={captions}
-          onClose={() => setPlayer(null)}
-          onProgress={editing ? setPlayback : undefined}
-        />
+      {!pinned && videoPlayer}
+      {current.image && (
+        <Lightbox
+          open={zoomed}
+          onOpenChange={setZoomed}
+          label={`第 ${slideIndex} 頁`}
+          caption={pageName}
+        >
+          <img
+            src={current.image}
+            alt={pageName}
+            className="mx-auto max-h-full max-w-full object-contain"
+          />
+        </Lightbox>
       )}
+      <ConfirmDialog
+        open={regenerating}
+        onClose={() => setRegenerating(false)}
+        title="重新產生這頁筆記？"
+        description="AI 會再寫一份，現在這份會被換掉。"
+        confirm="重新產生"
+        onConfirm={regenerate}
+      />
+      <ConflictDialog
+        mine={open?.markdown ?? ""}
+        theirs={conflict}
+        busy={saving}
+        onMine={() => resolve("mine")}
+        onTheirs={() => {
+          resolve("theirs");
+          focusEdit();
+        }}
+        onBoth={() => resolve("both")}
+        onClose={() => session.postpone()}
+      />
       <Dialog open={discarding} onOpenChange={setDiscarding}>
         <DialogContent showClose={false}>
           <DialogTitle>放棄這次的修改？</DialogTitle>
@@ -1032,9 +1376,8 @@ export function Reader() {
             <Button
               variant="destructive"
               onClick={() => {
-                setDraft(note?.markdown ?? "");
-                setEditing(false);
                 setDiscarding(false);
+                closeEditor();
               }}
             >
               放棄修改
@@ -1062,7 +1405,10 @@ export function Reader() {
             <Button
               variant="outline"
               disabled={saving}
-              onClick={() => blocker.proceed?.()}
+              onClick={() => {
+                session.discard();
+                blocker.proceed?.();
+              }}
             >
               不儲存
             </Button>
@@ -1070,6 +1416,7 @@ export function Reader() {
               disabled={saving}
               onClick={async () => {
                 if (await save()) blocker.proceed?.();
+                else blocker.reset?.();
               }}
             >
               儲存並離開

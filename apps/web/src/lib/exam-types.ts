@@ -76,6 +76,8 @@ export type ExamOptions = {
 };
 export type ExamInfo = {
   id: string;
+  /** Stays with it when it is renamed; another one made later under the same id has its own. */
+  uid?: string;
   title: string;
   createdAt?: string;
   updatedAt?: string;
@@ -110,7 +112,11 @@ export type ExamDetail = {
   handout: SectionMeta[];
   quiz: { questionCount: number; hash: string; generatedAt?: string } | null;
 };
-export type Section = SectionMeta & { markdown: string };
+export type Section = SectionMeta & {
+  markdown: string;
+  /** As for notes; missing on the static site. */
+  version?: string;
+};
 export type StaticExam = {
   exam: ExamInfo;
   handout: Section[];

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 
+from ..errors import JobError
 from ..store import Course
 from . import notefile
 
 Progress = Callable[[float, str], None]
+log = logging.getLogger(__name__)
 
 
 def select(course: Course, deck_id: str, count: int, slides: list[int] | None, keep: Callable[[int, dict | None], bool]) -> list[int]:
@@ -41,5 +44,8 @@ async def run_slides[T](todo: list[int], work: Callable[[int], Awaitable[T]], la
     await asyncio.gather(*(one(i) for i in todo))
     if failed:
         pages = "、".join(str(i) for i in sorted(failed))
-        raise RuntimeError(f"第 {pages} 頁{label}失敗：{failed[min(failed)]}")
+        log.error("%s failed on slides %s: %s", label, sorted(failed), failed[min(failed)])
+        # Model and CLI errors can carry account details, so the user sees which pages and what to do instead.
+        hint = "可能是 Claude 沒有登入或額度用完了。" if not results else "其他頁都完成了。"
+        raise JobError(f"第 {pages} 頁{label}失敗，{hint}再執行一次只會補上這幾頁")
     return dict(sorted(results.items()))

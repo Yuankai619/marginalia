@@ -31,7 +31,7 @@ export function DialogContent({
         {showClose && (
           <DialogPrimitive.Close
             aria-label="關閉"
-            className="absolute top-3 right-3 inline-flex size-7 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+            className="absolute top-3 right-3 inline-flex size-7 pointer-coarse:size-10 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
           >
             <X className="size-3.5" />
           </DialogPrimitive.Close>
@@ -47,7 +47,7 @@ export function DialogTitle({
 }: React.ComponentProps<typeof DialogPrimitive.Title>) {
   return (
     <DialogPrimitive.Title
-      className={cn("text-[15px] font-semibold leading-snug", className)}
+      className={cn("text-[0.9375rem] font-semibold leading-snug", className)}
       {...props}
     />
   );
@@ -60,7 +60,7 @@ export function DialogDescription({
   return (
     <DialogPrimitive.Description
       className={cn(
-        "text-[13px] leading-relaxed text-muted-foreground",
+        "text-[0.8125rem] leading-relaxed text-muted-foreground",
         className,
       )}
       {...props}

@@ -1,4 +1,4 @@
-import type { ChatEvent, Job } from "./types";
+import type { ChatEvent } from "./types";
 
 export async function readEventStream(
   response: Response,
@@ -39,51 +39,4 @@ export async function readEventStream(
     await reader.cancel();
     reader.releaseLock();
   }
-}
-
-export const jobFinished = (job: Job) =>
-  ["done", "failed", "cancelled"].includes(job.state);
-
-export function subscribeJob(
-  id: string,
-  getJob: (id: string) => Promise<Job>,
-  onJob: (job: Job) => void,
-  live = true,
-) {
-  let active = true;
-  let revision = 0;
-  const events =
-    live && window.EventSource ? new EventSource("/api/events") : null;
-  let poll: ReturnType<typeof setInterval> | undefined;
-  const stop = () => {
-    active = false;
-    events?.close();
-    clearInterval(poll);
-  };
-  const update = (job: Job) => {
-    if (!active || job.id !== id) return;
-    revision++;
-    onJob(job);
-    if (jobFinished(job)) stop();
-  };
-  const sync = async () => {
-    const before = revision;
-    try {
-      const job = await getJob(id);
-      if (before === revision) update(job);
-    } catch {
-      /* Retry on open or the next poll. */
-    }
-  };
-  events?.addEventListener("job", (event) => {
-    try {
-      update(JSON.parse((event as MessageEvent).data));
-    } catch {
-      void sync();
-    }
-  });
-  events?.addEventListener("open", () => void sync());
-  poll = setInterval(() => void sync(), 5000);
-  void sync();
-  return stop;
 }

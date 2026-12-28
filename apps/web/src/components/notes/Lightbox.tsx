@@ -25,12 +25,12 @@ export function Lightbox({
           className="fixed inset-3 z-50 flex flex-col overflow-hidden rounded-[10px] bg-card shadow-overlay outline-none transition-[opacity,scale] duration-200 data-ending-style:scale-[0.98] data-ending-style:opacity-0 data-starting-style:scale-[0.98] data-starting-style:opacity-0 sm:inset-8"
         >
           <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-hairline px-4">
-            <DialogPrimitive.Title className="truncate text-[13px] font-medium">
+            <DialogPrimitive.Title className="truncate text-[0.8125rem] font-medium">
               {caption || label}
             </DialogPrimitive.Title>
             <DialogPrimitive.Close
               aria-label="關閉"
-              className="grid size-7 place-items-center rounded-[5px] text-muted-foreground hover:bg-muted hover:text-foreground"
+              className="grid size-7 pointer-coarse:size-10 place-items-center rounded-[5px] text-muted-foreground hover:bg-muted hover:text-foreground"
             >
               <X className="size-4" />
             </DialogPrimitive.Close>

@@ -7,13 +7,38 @@ materials/_extracted/<zip name>/.
 
 from __future__ import annotations
 
+import errno
+import logging
 import re
+import shutil
 import zipfile
+import zlib
 from datetime import datetime
 from pathlib import Path
 
-from . import config, media
-from .store import Course, confined_path, slugify
+from . import config, media, trash
+from .store import Course, confined_path, move_output, slugify
+
+log = logging.getLogger(__name__)
+DISK_FULL = {errno.ENOSPC, errno.EDQUOT}
+MATERIAL_EXTS = config.DECK_EXTS | config.VIDEO_EXTS | config.AUDIO_EXTS
+
+
+def zip_problem(file) -> str | None:
+    """Why a ZIP can't be imported, in the user's words; None when it can. Reads all of it, so a bad CRC is found."""
+    try:
+        with zipfile.ZipFile(file) as archive:
+            members = archive.infolist()
+            if any(m.flag_bits & 1 for m in members):
+                return "ZIP 檔設了密碼，請解壓縮後再加入"
+            if archive.testzip():
+                return "ZIP 檔有損壞，請重新下載或壓縮一次"
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, OSError, EOFError, NotImplementedError):
+        return "ZIP 檔打不開，可能沒有下載完整"
+    names = [Path(m.filename) for m in members if not m.is_dir()]
+    if not any(p.suffix.lower() in MATERIAL_EXTS and not any(part.startswith(".") for part in p.parts) for p in names):
+        return "ZIP 檔裡沒有投影片或錄影"
+    return None
 
 DATE_PATTERNS = [
     (re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)"), lambda m: (int(m[1]), int(m[2]), int(m[3]))),
@@ -54,8 +79,20 @@ def unpack_zips(course: Course) -> list[str]:
         dest = course.path(config.MATERIALS, "_extracted", z.stem)
         if dest.exists():
             continue
-        with zipfile.ZipFile(z) as zf:
-            _safe_extract(zf, dest)
+        part = dest.with_name(f".part-{z.stem}")  # a scan skips dot folders, and a half-unpacked bundle never counts as done
+        shutil.rmtree(part, ignore_errors=True)
+        try:
+            with zipfile.ZipFile(z) as zf:
+                _safe_extract(zf, part)
+            part.mkdir(parents=True, exist_ok=True)  # an empty archive creates nothing
+            move_output(part, dest)
+        except (zipfile.BadZipFile, zlib.error, RuntimeError, OSError, NotImplementedError) as exc:
+            shutil.rmtree(part, ignore_errors=True)
+            if getattr(exc, "errno", None) in DISK_FULL:
+                raise
+            # One damaged or password-protected bundle must not keep every other file out of the course.
+            log.warning("skipped %s: %s", z.name, exc)
+            continue
         done.append(z.name)
     return done
 
@@ -68,19 +105,39 @@ def _unique(base: str, taken: set[str]) -> str:
     return out
 
 
-def scan(course: Course) -> dict:
+def _duration(path: Path) -> float | None:
+    try:
+        return round(media.duration(path), 2)
+    except Exception as exc:  # noqa: BLE001 - PyAV raises many types; a damaged recording stays listed without a length
+        log.warning("cannot read the length of %s: %s", path.name, exc)
+        return None
+
+
+def in_order(manifest: dict) -> dict:
+    manifest["decks"].sort(key=lambda d: natural_key(d["title"]))
+    manifest["videos"].sort(key=lambda v: (v["date"], natural_key(v["title"])))
+    return manifest
+
+
+def scan(course: Course, titles: dict[str, str] | None = None) -> dict:
+    """Register everything under materials/. `titles` names new files by source path (default: the file name)."""
+    with course.locked():
+        return _scan(course, titles or {})
+
+
+def _scan(course: Course, titles: dict[str, str]) -> dict:
     course.materials.mkdir(parents=True, exist_ok=True)
     unpack_zips(course)
-    with course.manifest_lock:
-        return _scan_files(course)
-
-
-def _scan_files(course: Course) -> dict:
     old = course.manifest()
     old_by_src = {e["source"]: e for e in old["decks"] + old["videos"]}
 
+    # Ids in use, and ids of deleted material: notes, exams and exports refer to those, so a new file never gets one.
+    retired = set().union(*(trash.retired(old, kind) | trash.reserved(course, kind) for kind in ("deck", "video")))
+    kept = {e["id"] for e in old_by_src.values() if (course.dir / e["source"]).is_file()}
+    moved = {e["id"]: e for e in old_by_src.values() if e["id"] not in kept}
+
     decks, videos = [], []
-    taken: set[str] = set()
+    taken = kept | retired
     files = []
     for path in course.materials.rglob("*"):
         course.source_path(str(path.relative_to(course.dir)))
@@ -91,16 +148,19 @@ def _scan_files(course: Course) -> dict:
         rel = str(p.relative_to(course.dir))
         p = course.source_path(rel)
         prev = old_by_src.get(rel, {})
+        fresh = {} if prev else moved.get(slugify(p.stem), {})  # the same file in another folder keeps its settings
+        extra = {"hidden": True} if (prev or fresh).get("hidden") else {}
         if ext in config.DECK_EXTS:
             if p.name.startswith("~$"):
                 continue  # PowerPoint lock file
             entry = {
                 "id": prev.get("id") or _unique(slugify(p.stem), taken),
-                "title": prev.get("title") or p.stem,
+                "title": prev.get("title") or titles.get(rel) or fresh.get("title") or p.stem,
                 "source": rel,
                 "date": guess_date(p.stem, p.stat().st_mtime),
                 "size": p.stat().st_size,
                 "mtimeNs": p.stat().st_mtime_ns,
+                **extra,
             }
             taken.add(entry["id"])
             for k in ("slideCount", "width", "height", "rendered"):
@@ -110,22 +170,23 @@ def _scan_files(course: Course) -> dict:
         elif ext in config.VIDEO_EXTS or ext in config.AUDIO_EXTS:
             entry = {
                 "id": prev.get("id") or _unique(slugify(p.stem), taken),
-                "title": prev.get("title") or p.stem,
+                "title": prev.get("title") or titles.get(rel) or fresh.get("title") or p.stem,
                 "source": rel,
                 "date": guess_date(p.stem, p.stat().st_mtime),
                 "size": p.stat().st_size,
                 "mtimeNs": p.stat().st_mtime_ns,
                 "kind": "audio" if ext in config.AUDIO_EXTS else "video",
+                **extra,
             }
             taken.add(entry["id"])
             if re.fullmatch(r"rec-[0-9a-f]{32}", p.stem):
                 entry["date"] = prev.get("date") or guess_date("", p.stat().st_mtime)
             unchanged = all(prev.get(key) == entry[key] for key in ("size", "mtimeNs"))
-            entry["duration"] = prev.get("duration") if unchanged and prev.get("duration") else round(media.duration(p), 2)
+            entry["duration"] = prev.get("duration") if unchanged and prev.get("duration") else _duration(p)
             videos.append(entry)
 
-    decks.sort(key=lambda d: natural_key(d["title"]))
-    videos.sort(key=lambda v: (v["date"], natural_key(v["title"])))
-    man = {"decks": decks, "videos": videos}
+    man = in_order({"decks": decks, "videos": videos})
+    if old.get("retired"):
+        man["retired"] = old["retired"]
     course.save_manifest(man)
     return man

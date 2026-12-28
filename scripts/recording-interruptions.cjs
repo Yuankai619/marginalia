@@ -146,8 +146,11 @@ async function upload(page, status) {
     const chunks = [];
     for await (const chunk of stream) chunks.push(chunk);
     assert.equal(Buffer.concat(chunks).toString(), "tail");
-    page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "清除本機分段" }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "清除", exact: true })
+      .click();
     await page
       .getByRole("button", { name: "匯出本機分段" })
       .waitFor({ state: "detached" });
