@@ -1,18 +1,16 @@
 //! One course: materials, the note-writing job, exams, recordings and their alignment
 //! (apps/web/src/pages/CourseHome.tsx).
 
-use std::{collections::BTreeSet, rc::Rc};
+use std::{collections::BTreeSet, rc::Rc, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ObjectFit, ParentElement as _, Render,
     SharedString, Styled as _, StyledImage as _, Subscription, Task, Window,
     assets::IconName,
-    component::{
-        Disableable as _, Icon, Sizable as _, WindowExt as _, button::Button, checkbox::Checkbox, spinner::Spinner,
-    },
+    component::{Disableable as _, Icon, Sizable as _, WindowExt as _, button::Button, checkbox::Checkbox},
     div,
     prelude::*,
-    px, relative,
+    px,
 };
 use marginalia_client::{Alignment, CourseDetail, Deck, ExamSummary, Job, JobState, Material, TrashEntry, Video};
 use marginalia_core::{images::file_url, time::VideoTime};
@@ -23,10 +21,11 @@ use super::{
     import::Import,
     prompt::{self, Wording},
     reader::playable,
-    trash::{self, Changed},
+    trash::{self, Changed, Doomed},
 };
 use crate::{
-    clock, export, images, net,
+    accounts::{self, Claude},
+    export, images, jobs, net,
     player::{self, PlayerView},
     session::{self, Owner, client, session},
     shell::{self, Route},
@@ -40,18 +39,24 @@ pub struct CoursePage {
     course: Option<Result<CourseDetail, String>>,
     alignment: Entity<AlignmentView>,
     import: Entity<Import>,
-    exams: Vec<ExamSummary>,
+    exams: Option<Result<Vec<ExamSummary>, String>>,
     deleted: Vec<TrashEntry>,
-    /// The job started from this page; an earlier one is shown only while it runs.
-    job: Option<String>,
+    /// Jobs that ended while this page was open.
+    finished: BTreeSet<String>,
     retrying: Option<Task<()>>,
     show_hidden: bool,
     player: Option<(Entity<PlayerView>, Subscription)>,
     refreshing: Option<Task<()>>,
+    _clock: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
-type Loaded = (marginalia_client::Result<CourseDetail>, Alignment, Vec<ExamSummary>, Vec<TrashEntry>);
+type Loaded = (
+    marginalia_client::Result<CourseDetail>,
+    Option<Alignment>,
+    marginalia_client::Result<Vec<ExamSummary>>,
+    Vec<TrashEntry>,
+);
 
 impl CoursePage {
     pub fn new(id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -60,26 +65,37 @@ impl CoursePage {
                 && job.course == page.id
             {
                 if job.state.finished() {
+                    page.finished.insert(job.id.clone());
                     images::forget(&file_url(&page.id, &["generated"]), cx);
                     page.refresh(window, cx);
                 }
                 cx.notify();
             }
         });
+        let clock = cx.spawn(async move |page, cx| {
+            // Whoever waits for a long job sees that time is passing.
+            loop {
+                cx.background_executor().timer(Duration::from_secs(20)).await;
+                if page.update(cx, |_: &mut Self, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
         let this = cx.entity().downgrade();
         let mut page = Self {
             alignment: cx.new(|_| AlignmentView::new(id.clone())),
-            import: cx.new(|_| Import::new(id.clone(), this)),
+            import: Import::of(&id, this, cx),
             id,
             owner: None,
             course: None,
             deleted: Vec::new(),
-            exams: Vec::new(),
-            job: None,
+            exams: None,
+            finished: BTreeSet::new(),
             retrying: None,
             show_hidden: false,
             player: None,
             refreshing: None,
+            _clock: clock,
             _subscriptions: vec![subscription],
         };
         page.refresh(window, cx);
@@ -98,19 +114,29 @@ impl CoursePage {
             tokio::join!(client.course(&id), client.alignment(&id), client.exams(&id), client.trash());
         let mut trash = trash.unwrap_or_default();
         trash.retain(|entry| !entry.damaged && entry.course == id);
-        (course, alignment.unwrap_or_default(), exams.unwrap_or_default(), trash)
+        (course, alignment.ok(), exams, trash)
     }
 
-    fn show(&mut self, folder: String, (course, alignment, exams, trash): Loaded, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        folder: String,
+        (course, alignment, exams, trash): Loaded,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(Ok(_)), Err(error)) = (&self.course, &course) {
+            // What is on screen is still good.
+            return ui::notify_error("更新畫面失敗", error, window, cx);
+        }
         let (decks, videos) =
             course.as_ref().map(|course| (course.decks.clone(), course.videos.clone())).unwrap_or_default();
-        self.alignment.update(cx, |view, cx| view.show(alignment, decks, videos, cx));
+        self.alignment.update(cx, |view, cx| view.show(alignment.unwrap_or_default(), decks, videos, cx));
         if let Ok(course) = &course {
             images::loaded(&course.info, cx);
             self.owner = Owner::new(folder, course.info.uid.clone());
         }
         self.course = Some(course.map_err(|error| error.to_string()));
-        self.exams = exams;
+        self.exams = Some(exams.map_err(|error| error.to_string()));
         self.deleted = trash;
     }
 
@@ -134,28 +160,40 @@ impl CoursePage {
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = client(cx) else { return };
         let folder = session(cx).read(cx).folder().to_owned();
-        self.refreshing =
-            Some(net::load(window, cx, Self::fetch(client, self.id.clone()), move |page: &mut Self, loaded, _, cx| {
-                page.show(folder, loaded, cx)
-            }));
+        self.refreshing = Some(net::load(
+            window,
+            cx,
+            Self::fetch(client, self.id.clone()),
+            move |page: &mut Self, loaded, window, cx| page.show(folder, loaded, window, cx),
+        ));
     }
 
-    fn current_job(&self, cx: &App) -> Option<Job> {
+    fn read_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.course = None;
+        self.refresh(window, cx);
+        cx.notify();
+    }
+
+    /// What the page shows of the course's jobs, the newest first: those under way, those that ended here, and an earlier
+    /// failure nobody has seen to yet.
+    fn jobs(&self, cx: &App) -> Vec<Job> {
         let session = session(cx);
-        let jobs = &session.read(cx).jobs;
-        let own = self.job.as_ref().and_then(|id| jobs.get(id));
-        own.or_else(|| {
-            jobs.values().find(|job| job.course == self.id && job.kind == "pipeline" && !job.state.finished())
-        })
-        .cloned()
+        let mut jobs: Vec<_> = session.read(cx).jobs.values().filter(|job| job.course == self.id).cloned().collect();
+        jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let quiet = jobs.iter().all(|job| job.state.finished());
+        let last = jobs.iter().find(|job| job.state.finished()).map(|job| job.id.clone());
+        jobs.retain(|job| {
+            let forgotten = quiet && job.state == JobState::Failed && last.as_ref() == Some(&job.id);
+            !job.state.finished() || (!jobs::dismissed(&job.id, cx) && (self.finished.contains(&job.id) || forgotten))
+        });
+        jobs
     }
 
     fn ask_what_to_generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Ok(course)) = &self.course else {
             return;
         };
-        let visible = course.visible_decks();
-        let decks = if visible.is_empty() { course.decks.clone() } else { visible };
+        let decks = course.visible_decks();
         // What is left to do; everything when nothing is.
         let unfinished: BTreeSet<_> =
             decks.iter().filter(|deck| CourseDetail::unfinished(deck)).map(|deck| deck.id.clone()).collect();
@@ -163,7 +201,17 @@ impl CoursePage {
         let selected = if unfinished.is_empty() { all() } else { unfinished };
         let (page, videos) = (cx.entity(), !course.videos.is_empty());
         let review = session::settings(cx).review_after;
-        let form = cx.new(|_| Generate { page, decks, videos, selected, review, sending: None });
+        accounts::accounts(cx).update(cx, |accounts, cx| accounts.reload(cx));
+        let form = cx.new(|cx| Generate {
+            page,
+            decks,
+            videos,
+            selected,
+            review,
+            sending: None,
+            error: None,
+            _accounts: cx.observe(&accounts::accounts(cx), |_, _, cx| cx.notify()),
+        });
         window
             .open_dialog(cx, move |dialog, _, _| ui::asking(dialog).title("產生筆記").w(px(520.)).child(form.clone()));
     }
@@ -246,14 +294,7 @@ impl CoursePage {
         )
     }
 
-    fn material_actions(
-        &self,
-        kind: Material,
-        id: &str,
-        title: &str,
-        goes: &'static str,
-        cx: &mut Context<Self>,
-    ) -> [Action; 2] {
+    fn material_actions(&self, kind: Material, id: &str, title: &str, cx: &mut Context<Self>) -> [Action; 2] {
         let (course, id, title, changed) = (self.id.clone(), id.to_owned(), title.to_owned(), Self::changed(cx));
         let rename = {
             let (course, id, title, changed) = (course.clone(), id.clone(), title.clone(), changed.clone());
@@ -280,14 +321,18 @@ impl CoursePage {
                 let (course, id) = (course.clone(), id.clone());
                 net::send(async move { client.delete_material(&course, kind, &id).await })
             };
-            trash::delete(title.clone(), goes, request, changed.clone(), changed.clone(), window, cx);
+            let goes = match kind {
+                Material::Video => "筆記會留著，但裡面指向這部錄影的時間點就不能播放。30 天內可以復原。",
+                Material::Deck => "它的筆記也不會再出現。30 天內可以復原。",
+            };
+            let about = Doomed { title: title.clone(), description: goes, action: "刪除" };
+            trash::delete(about, request, changed.clone(), changed.clone(), window, cx);
         };
         [Action::new("重新命名", IconName::Pencil, rename), Action::new("刪除", IconName::Trash, delete).danger()]
     }
 
     fn deck_actions(&self, deck: &Deck, cx: &mut Context<Self>) -> Vec<Action> {
-        let [rename, delete] =
-            self.material_actions(Material::Deck, &deck.id, &deck.title, "和它的筆記都不會再出現。", cx);
+        let [rename, delete] = self.material_actions(Material::Deck, &deck.id, &deck.title, cx);
         let Some(Ok(course)) = &self.course else {
             return vec![rename, delete];
         };
@@ -345,8 +390,8 @@ impl CoursePage {
             }
         };
         let publish = {
-            let (id, title) = (id.clone(), title.clone());
-            move |window: &mut Window, cx: &mut App| export::open(id.clone(), title.clone(), window, cx)
+            let id = id.clone();
+            move |window: &mut Window, cx: &mut App| export::open(id.clone(), window, cx)
         };
         let delete = move |window: &mut Window, cx: &mut App| {
             let (course, back) = (id.clone(), Route::Course(id.clone()));
@@ -355,8 +400,11 @@ impl CoursePage {
                 net::send(async move { client.delete_course(&course).await })
             };
             trash::delete(
-                title.clone(),
-                "的投影片、錄影、筆記和考前複習會一起刪除。",
+                Doomed {
+                    title: title.clone(),
+                    description: "投影片、錄影、筆記和考前複習會一起刪除。30 天內可以在課程列表的「最近刪除」復原。",
+                    action: "刪除課程",
+                },
                 request,
                 Rc::new(|window, cx| shell::go(Route::Courses, window, cx)),
                 Rc::new(move |window, cx| shell::go(back.clone(), window, cx)),
@@ -382,15 +430,24 @@ impl CoursePage {
 
     /// Does the same work again; what the first run finished is kept.
     fn retry(&mut self, job: &Job, window: &mut Window, cx: &mut Context<Self>) {
+        if job.kind == "export" {
+            // What it would publish has to be confirmed again.
+            return export::open(self.id.clone(), window, cx);
+        }
         let Some(client) = client(cx).filter(|_| self.retrying.is_none()) else {
             return;
         };
-        let job = job.clone();
-        let work = async move { client.repeat_job(&job).await };
-        self.retrying = Some(net::load(window, cx, work, |page: &mut Self, result, window, cx| {
+        let (job, old) = (job.clone(), job.id.clone());
+        let work = async move {
+            match job.recording() {
+                Some(recording) => client.process_again(recording).await.map(drop),
+                None => client.repeat_job(&job).await.map(drop),
+            }
+        };
+        self.retrying = Some(net::load(window, cx, work, move |page: &mut Self, result, window, cx| {
             page.retrying = None;
             match result {
-                Ok(job) => page.job = Some(job),
+                Ok(()) => jobs::dismiss(&old, cx),
                 Err(error) => ui::notify_error("無法開始", error, window, cx),
             }
         }));
@@ -413,123 +470,64 @@ impl CoursePage {
         cx.notify();
     }
 
-    fn job_card(&self, job: &Job, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let t = *tokens(cx);
-        let done = job.state == JobState::Done;
-        let failed = matches!(job.state, JobState::Failed | JobState::Cancelled);
-        let title = match job.state {
-            JobState::Done => "筆記產生完成".to_owned(),
-            JobState::Failed => "產生筆記失敗".into(),
-            JobState::Cancelled => "已停止產生筆記".into(),
-            _ if job.message.is_empty() => "準備中".into(),
-            _ => job.message.clone(),
+    fn job_card(&self, course: &CourseDetail, job: &Job, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let to = |label: &'static str, route: Route| {
+            ui::outline(SharedString::from(format!("open-{}", job.id)), label)
+                .small()
+                .on_click(move |_, window, cx| shell::go(route.clone(), window, cx))
+                .into_any_element()
         };
-        let state = if done {
-            Icon::new(IconName::CircleCheck).size(px(16.)).text_color(t.success).into_any_element()
-        } else if failed {
-            Icon::new(IconName::CircleAlert).size(px(16.)).text_color(t.danger).into_any_element()
-        } else {
-            Spinner::new().small().color(t.brand).into_any_element()
-        };
-        let id = job.id.clone();
-        let time = job.started_at.as_deref().filter(|_| job.state == JobState::Running).map(clock::seconds_since);
-        let first = match &self.course {
-            Some(Ok(course)) => course.visible_decks().into_iter().find(|deck| deck.note_count > 0),
+        let result = match (job.kind.as_str(), job.recording(), job.exam()) {
+            ("export", ..) => Some(export::download(&self.id, &job.id).into_any_element()),
+            (_, Some(recording), _) => Some(to("看逐字稿", Route::Result(recording.into()))),
+            ("exam", _, Some(exam)) => {
+                Some(to("打開考前複習", Route::Exam { course: self.id.clone(), exam: exam.into(), tab: None }))
+            }
+            ("pipeline", ..) => course
+                .visible_decks()
+                .into_iter()
+                .find(|deck| deck.note_count > 0)
+                .map(|deck| to("開始讀", Route::Reader { course: self.id.clone(), deck: deck.id, slide: 1 })),
             _ => None,
         };
-        let read =
-            first.filter(|_| done).map(|deck| Route::Reader { course: self.id.clone(), deck: deck.id, slide: 1 });
-        let again = job.clone();
-        div()
-            .card(cx)
-            .when(failed, |card| card.border_color(t.danger.opacity(0.5)))
-            .p_4()
+        let retry = jobs::retryable(job).then(|| {
+            let (page, job) = (cx.entity(), job.clone());
+            Rc::new(move |window: &mut Window, cx: &mut App| page.update(cx, |page, cx| page.retry(&job, window, cx)))
+                as Rc<dyn Fn(&mut Window, &mut App)>
+        });
+        jobs::Card {
+            job,
+            labels: &jobs::LABELS,
+            retry,
+            retrying: self.retrying.is_some(),
+            note: None,
+            result: result.into_iter().collect(),
+        }
+        .render(cx)
+    }
+
+    /// One recorded here leads to its result: who says what, and the transcript.
+    fn video_title(&self, video: &Video, cx: &App) -> AnyElement {
+        let title = div().font_px(13.5).medium();
+        let Some(recording) = video.recording() else {
+            return title.child(video.title.clone()).into_any_element();
+        };
+        let route = Route::Result(recording.into());
+        let id = SharedString::from(format!("result-{}", video.id));
+        title
+            .flex()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .child(state)
-                    .child(div().flex_1().min_w_0().truncate().font_px(13.5).medium().child(title))
-                    .when(!job.state.finished(), |row| {
-                        row.children(time.and_then(elapsed).map(|time| div().font_px(12.5).quiet(cx).child(time)))
-                            .child(div().font_px(12.5).quiet(cx).child(format!("{}%", (job.progress * 100.).round())))
-                    })
-                    .children(read.map(|route| {
-                        ui::outline("start-reading", "開始讀")
-                            .small()
-                            .on_click(move |_, window, cx| shell::go(route.clone(), window, cx))
-                    }))
-                    .when(failed, |row| {
-                        row.child(
-                            ui::outline("retry-job", "再試一次")
-                                .small()
-                                .loading(self.retrying.is_some())
-                                .on_click(cx.listener(move |page, _, window, cx| page.retry(&again, window, cx))),
-                        )
-                    })
-                    .when(job.state.finished(), |row| {
-                        row.child(ui::tool("close-job", IconName::X, "關閉這則訊息").on_click(cx.listener(
-                            |page, _, _, cx| {
-                                page.job = None;
-                                cx.notify();
-                            },
-                        )))
-                    })
-                    .when(!job.state.finished(), |row| {
-                        row.child(ui::ghost("stop-job", "停止").small().on_click(move |_, window, cx| {
-                            let id = id.clone();
-                            ui::confirm(
-                                "要停止產生筆記嗎？",
-                                "已經寫好的筆記和逐字稿會留著。",
-                                "停止",
-                                window,
-                                cx,
-                                move |_, cx| {
-                                    if let Some(client) = client(cx) {
-                                        let id = id.clone();
-                                        // The answer arrives as a job event.
-                                        let request = net::send(async move { client.cancel_job(&id).await });
-                                        cx.spawn(async move |_| {
-                                            if let Err(error) = request.await {
-                                                log::warn!("cancelling a job: {error}");
-                                            }
-                                        })
-                                        .detach();
-                                    }
-                                },
-                            );
-                        }))
-                    }),
+                ui::pressable(id, video.title.clone(), cx, move |_, window, cx| shell::go(route.clone(), window, cx))
+                    .role(gpui_kit::Role::Link)
+                    .min_w_0()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .text_color(tokens(cx).brand)
+                    .hover(|style| style.underline())
+                    .child(video.title.clone()),
             )
-            .when(!done, |card| {
-                card.child(div().mt_3().h(px(4.)).rounded_full().overflow_hidden().bg(t.muted).child(
-                    div().h_full().w(relative(job.progress.clamp(0.02, 1.))).rounded_full().bg(if failed {
-                        t.danger
-                    } else {
-                        t.brand
-                    }),
-                ))
-            })
-            .when(job.steps.len() > 1, |card| {
-                card.child(div().flex().flex_wrap().gap_1p5().mt_3().children(job.steps.iter().map(|step| {
-                    let color = match step.state {
-                        JobState::Done => t.success,
-                        JobState::Failed => t.danger,
-                        JobState::Running => t.brand,
-                        _ => t.muted_foreground,
-                    };
-                    let mut label = step_name(&step.name).to_owned();
-                    if step.state == JobState::Running {
-                        label += &format!(" {}%", (step.progress * 100.).round());
-                    }
-                    ui::tag(label, color, cx)
-                })))
-            })
-            .when(failed && !job.message.is_empty(), |card| {
-                let why = job.error.clone().filter(|error| !error.is_empty()).unwrap_or_else(|| job.message.clone());
-                card.child(div().mt_2().font_px(12.5).text_color(t.danger).child(why))
-            })
+            .into_any_element()
     }
 
     fn videos(&self, videos: &[Video], cx: &mut Context<Self>) -> AnyElement {
@@ -549,11 +547,10 @@ impl CoursePage {
                     .iter()
                     .enumerate()
                     .map(|(n, video)| {
-                        let goes = "刪除後，筆記會留著，但裡面指向它的時間點就不能播放。";
                         let menu = ui::more(
                             SharedString::from(format!("video-menu-{}", video.id)).into(),
                             format!("「{}」的更多動作", video.title).into(),
-                            self.material_actions(Material::Video, &video.id, &video.title, goes, cx).into(),
+                            self.material_actions(Material::Video, &video.id, &video.title, cx).into(),
                         );
                         let play = playable(video).then(|| {
                             let video = video.clone();
@@ -570,18 +567,30 @@ impl CoursePage {
                             .px_4()
                             .py_2()
                             .when(n > 0, |row| row.border_t_1().border_color(t.hairline))
-                            .child(Icon::new(IconName::Film).size(px(16.)).text_color(t.muted_foreground))
+                            .min_h(px(48.))
                             .child(
-                                div().flex_1().min_w_0().truncate().font_px(13.5).medium().child(video.title.clone()),
-                            )
-                            .children(
-                                video
-                                    .date
-                                    .as_ref()
-                                    .map(|date| div().font_px(12.5).quiet(cx).child(date.replace('-', "/"))),
+                                Icon::new(if video.kind.as_deref() == Some("audio") {
+                                    IconName::AudioLines
+                                } else {
+                                    IconName::Film
+                                })
+                                .size(px(16.))
+                                .text_color(t.muted_foreground),
                             )
                             .child(
-                                div().w(px(96.)).text_right().font_px(12.5).quiet(cx).child(duration(video.duration)),
+                                div().flex_1().min_w_0().child(self.video_title(video, cx)).child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_x_3()
+                                        .font_px(12.)
+                                        .quiet(cx)
+                                        .children(video.date.as_ref().map(|date| date.replace('-', "/")))
+                                        .child(duration(video.duration))
+                                        .children(video.transcript_status.as_ref().map(|status| {
+                                            if status == "done" { "已有逐字稿" } else { "還沒轉成文字" }
+                                        })),
+                                ),
                             )
                             .children(play)
                             .child(menu)
@@ -594,8 +603,8 @@ impl CoursePage {
     fn content(&self, course: &CourseDetail, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let visible = course.visible_decks();
         let others: Vec<Deck> = course.decks.iter().filter(|deck| course.is_hidden(deck)).cloned().collect();
-        let job = self.current_job(cx);
-        let running = job.as_ref().is_some_and(|job| !job.state.finished());
+        let jobs = self.jobs(cx);
+        let running = jobs.iter().any(|job| job.kind == "pipeline" && !job.state.finished());
         let changed = Self::changed(cx);
         let menu = ui::more("course-menu".into(), "課程的更多動作".into(), self.course_actions(course, cx));
         let heading = |text: &'static str| div().mb_3().font_px(15.).strong().child(text);
@@ -629,10 +638,9 @@ impl CoursePage {
                         ),
                     )
                     .child(div().flex_1())
-                    .when(!course.decks.is_empty(), |header| {
+                    .when(!visible.is_empty(), |header| {
                         header.child(
                             ui::primary("generate", "產生筆記")
-                                .icon(IconName::Sparkles)
                                 .disabled(running)
                                 .on_click(cx.listener(|page, _, window, cx| page.ask_what_to_generate(window, cx))),
                         )
@@ -640,7 +648,10 @@ impl CoursePage {
                     .child(super::recording::button(Some(self.id.clone())))
                     .child(menu),
             )
-            .children(job.map(|job| self.job_card(&job, cx)))
+            .when(!jobs.is_empty(), |page| {
+                let cards: Vec<_> = jobs.iter().map(|job| self.job_card(course, job, cx).into_any_element()).collect();
+                page.child(div().flex().flex_col().gap_3().children(cards))
+            })
             .child(self.import.clone())
             .child(
                 div()
@@ -672,7 +683,7 @@ impl CoursePage {
                             .when(open, |section| section.child(div().mt_3().child(self.deck_grid(&others, cx))))
                     }),
             )
-            .child(exams::section(&self.id, &self.exams, &changed, cx))
+            .children(self.exams.as_ref().map(|exams| exams::section(&self.id, exams, &changed, cx)))
             .child(div().child(heading("上課錄影")).child(self.videos(&course.videos, cx)))
             .child(self.alignment.clone())
             .children(trash::button(&self.deleted, changed).map(|button| div().flex().child(button)))
@@ -691,26 +702,6 @@ fn note_progress(deck: &Deck) -> String {
         (slides, 0) => format!("{slides} 頁"),
         (slides, notes) if notes >= slides => format!("{slides} 頁，筆記已完成"),
         (slides, notes) => format!("{slides} 頁，{notes} 頁有筆記"),
-    }
-}
-
-pub(super) fn elapsed(seconds: u64) -> Option<String> {
-    match seconds / 60 {
-        0 => None,
-        minutes @ 1..60 => Some(format!("已跑 {minutes} 分鐘")),
-        minutes => Some(format!("已跑 {} 小時 {} 分鐘", minutes / 60, minutes % 60)),
-    }
-}
-
-fn step_name(id: &str) -> &str {
-    match id {
-        "scan" => "掃描教材",
-        "render" => "轉出投影片",
-        "align" => "對齊錄影",
-        "transcribe" => "語音轉文字",
-        "generate" => "撰寫筆記",
-        "review" => "筆記檢查",
-        other => other,
     }
 }
 
@@ -734,6 +725,8 @@ struct Generate {
     review: bool,
     selected: BTreeSet<String>,
     sending: Option<Task<()>>,
+    error: Option<String>,
+    _accounts: Subscription,
 }
 
 impl Generate {
@@ -745,18 +738,13 @@ impl Generate {
         let decks: Vec<_> =
             self.decks.iter().filter(|deck| self.selected.contains(&deck.id)).map(|deck| deck.id.clone()).collect();
         let review = self.review;
+        self.error = None;
         let work = async move { client.start_pipeline(&course, &decks, review).await };
         self.sending = Some(net::load(window, cx, work, |form: &mut Self, result, window, cx| {
             form.sending = None;
             match result {
-                Ok(job) => {
-                    form.page.update(cx, |page, cx| {
-                        page.job = Some(job);
-                        cx.notify();
-                    });
-                    window.close_dialog(cx);
-                }
-                Err(error) => ui::notify_error("無法開始", error, window, cx),
+                Ok(_) => window.close_dialog(cx),
+                Err(error) => form.error = Some(error.to_string()),
             }
         }));
         cx.notify();
@@ -768,8 +756,8 @@ impl Render for Generate {
         let t = *tokens(cx);
         let rows = self.decks.iter().map(|deck| {
             let id = deck.id.clone();
-            Checkbox::new(SharedString::from(format!("pick-{id}")))
-                .label(format!("{}（{}）", deck.title, note_progress(deck)))
+            let pick = Checkbox::new(SharedString::from(format!("pick-{id}")))
+                .label(deck.title.clone())
                 .checked(self.selected.contains(&id))
                 .on_change(cx.listener(move |form, checked: &bool, _, cx| {
                     if *checked {
@@ -778,10 +766,17 @@ impl Render for Generate {
                         form.selected.remove(&id);
                     }
                     cx.notify();
-                }))
+                }));
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().child(pick))
+                .child(div().flex_shrink_0().font_px(12.).quiet(cx).child(note_progress(deck)))
         });
         let rows: Vec<_> = rows.collect();
         let all = self.selected.len() == self.decks.len();
+        let some = !all && !self.selected.is_empty();
         div()
             .flex()
             .flex_col()
@@ -800,6 +795,18 @@ impl Render for Generate {
                     "寫筆記和檢查時，投影片圖片和筆記會送到你登入的 Claude 或 Codex。"
                 },
             ))
+            .children(accounts::claude_notice(cx))
+            .child(
+                Checkbox::new("all")
+                    .label(format!("全選（已選 {} 份）", self.selected.len()))
+                    .checked(all)
+                    .indeterminate(some)
+                    .on_change(cx.listener(move |form, _: &bool, _, cx| {
+                        let decks = form.decks.iter().filter(|_| !all);
+                        form.selected = decks.map(|deck| deck.id.clone()).collect();
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .id("decks")
@@ -829,23 +836,15 @@ impl Render for Generate {
                             .ml_6()
                             .font_px(12.)
                             .quiet(cx)
-                            .child("核對內容和投影片、逐字稿是否一致，會多用一些額度。"),
+                            .child("核對內容和投影片、逐字稿是否一致，會多用一些 Claude 額度。"),
                     ),
             )
+            .children(self.error.as_ref().map(|why| ui::problem(format!("無法開始：{why}"), cx)))
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .justify_end()
                     .gap_2()
-                    .child(div().font_px(12.).quiet(cx).child(format!("已選 {} 份", self.selected.len())))
-                    .child(ui::ghost("all", if all { "全部不選" } else { "全選" }).xsmall().on_click(cx.listener(
-                        move |form, _, _, cx| {
-                            let decks = form.decks.iter().filter(|_| !all);
-                            form.selected = decks.map(|deck| deck.id.clone()).collect();
-                            cx.notify();
-                        },
-                    )))
-                    .child(div().flex_1())
                     .child(ui::ghost("cancel", "取消").on_click(|_, window, cx| window.close_dialog(cx)))
                     .child(start_button(self, cx)),
             )
@@ -853,10 +852,14 @@ impl Render for Generate {
 }
 
 fn start_button(form: &Generate, cx: &mut Context<Generate>) -> Button {
-    ui::primary("start", "開始")
-        .icon(IconName::Sparkles)
-        .disabled(form.selected.is_empty())
-        .loading(form.sending.is_some())
+    let claude = accounts::claude(cx);
+    let label = match (&form.sending, claude) {
+        (Some(_), _) => "開始中…",
+        (_, Claude::Asking) => "確認帳號中…",
+        _ => "開始產生",
+    };
+    ui::primary("start", label)
+        .disabled(form.selected.is_empty() || form.sending.is_some() || claude != Claude::Ready)
         .on_click(cx.listener(|form, _, window, cx| form.start(window, cx)))
 }
 
@@ -864,12 +867,21 @@ impl Render for CoursePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.course {
             None => ui::loading("讀取課程", cx),
-            Some(Err(error)) => Empty::failed("無法讀取課程", error.clone())
-                .action(
-                    ui::outline("home", "回到課程列表").on_click(|_, window, cx| shell::go(Route::Courses, window, cx)),
-                )
-                .render(cx)
-                .into_any_element(),
+            Some(Err(error)) => {
+                let page = cx.entity();
+                let again = move |window: &mut Window, cx: &mut App| {
+                    page.update(cx, |page, cx| page.read_again(window, cx));
+                };
+                Empty::failed("無法開啟這門課", error.clone())
+                    .action(
+                        div().flex().gap_2().child(ui::retry("read-again", again)).child(
+                            ui::ghost("home", "回到課程列表")
+                                .on_click(|_, window, cx| shell::go(Route::Courses, window, cx)),
+                        ),
+                    )
+                    .render(cx)
+                    .into_any_element()
+            }
             Some(Ok(course)) => {
                 let course = course.clone();
                 self.content(&course, cx).into_any_element()

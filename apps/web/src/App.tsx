@@ -13,6 +13,9 @@ const Exam = lazy(() =>
   import("./pages/Exam").then((m) => ({ default: m.Exam })),
 );
 
+const TranscriptPage = lazy(() =>
+  import("./pages/TranscriptPage").then((m) => ({ default: m.TranscriptPage })),
+);
 const Recordings = lazy(() => import("./recordings/Recordings"));
 const Results = lazy(() => import("./recordings/Results"));
 const Library = lazy(() => import("./recordings/Library"));
@@ -70,6 +73,18 @@ export function App() {
           </Suspense>
         }
       />
+      {data.mode === "static" && (
+        <Route
+          path="/c/:courseId/v/:videoId"
+          element={
+            <Suspense
+              fallback={<LoadingState label="讀取逐字稿" className="h-dvh" />}
+            >
+              <TranscriptPage />
+            </Suspense>
+          }
+        />
+      )}
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

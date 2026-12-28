@@ -1,17 +1,22 @@
 //! The mock exam: answer like an online test, then check it to see mistakes, solutions and the agent's grading
 //! (apps/web/src/components/exam/Quiz.tsx).
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ListAlignment, ListState, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _, IntoElement,
+    ListAlignment, ListOffset, ListState, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Selectable as _, Sizable as _,
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenuItem},
+        popover::Popover,
     },
     div, list,
     prelude::*,
@@ -23,6 +28,7 @@ use marginalia_client::{
 };
 use marginalia_core::images::ImageSource;
 
+use super::GoSetup;
 use crate::{
     accounts, clock,
     markdown::{Kind, Markdown},
@@ -42,6 +48,8 @@ struct Card {
     options: Vec<Entity<Markdown>>,
     solution: Option<Entity<Markdown>>,
     blanks: Vec<Entity<InputState>>,
+    /// The first option of a choice question, for jumping to it.
+    first: FocusHandle,
     /// The written answer, or its rewrite while reviewing.
     text: Option<Entity<TextareaState>>,
     _subscriptions: Vec<Subscription>,
@@ -62,8 +70,10 @@ pub struct QuizView {
     cards: Vec<Card>,
     list: ListState,
     only_wrong: bool,
-    /// The questions were regenerated after this page loaded them: the backend refused the answers.
+    /// The questions were regenerated after this page loaded them: the backend would refuse the answers.
     outdated: bool,
+    /// Gradings whose answer is unfolded.
+    unfolded: HashSet<String>,
     grading: HashMap<String, Task<()>>,
     submitting: bool,
     /// Lets a test decide when the answer to a submission arrives.
@@ -73,6 +83,8 @@ pub struct QuizView {
     ticking: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<GoSetup> for QuizView {}
 
 type Loaded = (marginalia_client::Result<Option<Quiz>>, marginalia_client::Result<Vec<AttemptSummary>>);
 
@@ -97,6 +109,7 @@ impl QuizView {
             list: ListState::new(0, ListAlignment::Top, px(800.)),
             only_wrong: false,
             outdated: false,
+            unfolded: HashSet::new(),
             grading: HashMap::new(),
             submitting: false,
             #[cfg(test)]
@@ -129,6 +142,23 @@ impl QuizView {
             self.limit = seconds(minutes);
             cx.notify();
         }
+    }
+
+    /// The exam page heard which questions there are now. With nothing answered yet, just show those.
+    pub fn check(&mut self, hash: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = match &self.quiz {
+            Some(Ok(quiz)) => quiz.as_ref().map(|quiz| quiz.hash.as_str()),
+            _ => return,
+        };
+        if shown == hash || hash.is_none() || self.submitting {
+            return;
+        }
+        if self.answered() == 0 && self.attempt.is_none() {
+            return self.load(window, cx);
+        }
+        self.outdated = true;
+        self.list.remeasure();
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -259,6 +289,7 @@ impl QuizView {
             input
         });
         Card {
+            first: cx.focus_handle().tab_stop(true),
             number,
             prompt: markdown(prompt, Kind::Note, cx),
             options: question.options.iter().map(|option| markdown(option.text.clone(), Kind::Chat, cx)).collect(),
@@ -300,11 +331,24 @@ impl QuizView {
         self.answer(question.id.clone(), Answer::List(pick(picked, option, question.multiple)), cx);
     }
 
+    fn done(&self, question: &Question) -> bool {
+        self.draft.answers.get(&question.id).is_some_and(|answer| !answer.is_blank())
+    }
+
+    /// How many questions on the paper have an answer, also while an attempt is on screen.
     fn answered(&self) -> usize {
-        self.questions()
-            .iter()
-            .filter(|question| self.draft.answers.get(&question.id).is_some_and(|answer| !answer.is_blank()))
-            .count()
+        self.quiz().map_or(0, |quiz| quiz.questions.iter().filter(|question| self.done(question)).count())
+    }
+
+    /// Brings a question to the top, ready to be answered.
+    fn jump(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.cards.get(index) else { return };
+        // The heading is the first row.
+        self.list.scroll_to(ListOffset { item_ix: index + 1, offset_in_item: px(0.) });
+        let field = card.blanks.first().map(|blank| blank.read(cx).focus_handle(cx));
+        let field = field.or_else(|| card.text.as_ref().map(|text| text.read(cx).focus_handle(cx)));
+        field.unwrap_or_else(|| card.first.clone()).focus(window, cx);
+        cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -314,7 +358,8 @@ impl QuizView {
         }
         let s = strings(cx);
         let view = cx.entity();
-        ui::confirm_or(s.submit, s.submit_confirm(missing), s.submit, s.cancel, window, cx, move |window, cx| {
+        let ask = s.submit_confirm(missing);
+        ui::confirm_or(ask, "", s.submit_anyway, s.back_to_answering, window, cx, move |window, cx| {
             view.update(cx, |view, cx| view.submit_now(window, cx));
         });
     }
@@ -342,7 +387,7 @@ impl QuizView {
                         view.outdated = true;
                         view.list.scroll_to(Default::default());
                     }
-                    error => ui::notify_error(strings(cx).save_failed, error, window, cx),
+                    error => ui::notify_error(strings(cx).submit_failed, error, window, cx),
                 }
                 cx.notify();
             };
@@ -404,14 +449,21 @@ impl QuizView {
         let request = async move { client.attempt(&course, &exam, &id).await };
         self.loading = Some(net::load(window, cx, request, |view: &mut Self, attempt, window, cx| match attempt {
             Ok(attempt) => view.review(attempt, window, cx),
-            Err(error) => ui::notify_error("讀不到這次作答", error, window, cx),
+            Err(error) => ui::notify_error(strings(cx).attempt_failed, error, window, cx),
         }));
     }
 
-    fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Back to the paper, with whatever was answered on it.
+    fn answer_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.attempt = None;
         self.only_wrong = false;
-        self.draft = Self::fresh(&self.draft.quiz);
+        if self.answered() == 0 {
+            if self.outdated {
+                return self.load(window, cx);
+            }
+            self.draft = Self::fresh(&self.draft.quiz);
+            self.tick(cx);
+        }
         self.deal(window, cx);
     }
 
@@ -489,7 +541,7 @@ impl QuizView {
 
     fn heading(&self, cx: &mut Context<Self>) -> AnyElement {
         let (t, s) = (*tokens(cx), strings(cx));
-        let outdated = self.outdated.then(|| {
+        let outdated = (self.outdated && self.attempt.is_none()).then(|| {
             ui::notice(cx).child(div().flex_1().min_w_0().child(s.quiz_outdated)).child(
                 ui::primary("reload-quiz", s.reload_quiz)
                     .small()
@@ -554,7 +606,6 @@ impl QuizView {
                         div()
                             .flex()
                             .gap_2()
-                            .when(self.history.len() > 1, |row| row.child(self.past(cx)))
                             .child(ui::outline("only-wrong", s.only_wrong).small().selected(self.only_wrong).on_click(
                                 cx.listener(|view, _, window, cx| {
                                     view.only_wrong = !view.only_wrong;
@@ -562,10 +613,10 @@ impl QuizView {
                                 }),
                             ))
                             .child(
-                                ui::outline("retry", s.retry)
+                                ui::outline("retry", if self.answered() > 0 { s.back_to_answering } else { s.retry })
                                     .small()
                                     .icon(Icon::new(IconName::RotateCcw))
-                                    .on_click(cx.listener(|view, _, window, cx| view.restart(window, cx))),
+                                    .on_click(cx.listener(|view, _, window, cx| view.answer_again(window, cx))),
                             ),
                     ),
             )
@@ -613,13 +664,22 @@ impl QuizView {
             .mb_2p5()
             .child(div().mr_1().font_px(14.).strong().child(format!("{}.", card.number)))
             .child(ui::tag(s.type_name(question.kind), t.muted_foreground, cx))
-            .child(ui::tag(
-                if past { s.past_tag } else { s.new_tag },
-                if past { t.warning } else { t.muted_foreground },
-                cx,
-            ))
+            .when(past, |header| header.child(ui::tag(s.past_tag, t.warning, cx)))
             .child(div().flex_1().min_w_0().truncate().ml_1().font_px(12.).quiet(cx).children(question.topic.clone()))
-            .children(result.map(|result| ui::tag(s.status(result.status), tone(result.status, cx), cx)))
+            .children(result.map(|result| {
+                let color = tone(result.status, cx);
+                let mark = match result.status {
+                    ResultStatus::Correct => Some(IconName::CircleCheck),
+                    ResultStatus::Incorrect => Some(IconName::CircleX),
+                    _ => None,
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(mark.map(|mark| Icon::new(mark).size(px(14.)).text_color(color)))
+                    .child(ui::tag(s.status(result.status), color, cx))
+            }))
             .child(div().flex_shrink_0().font_px(12.).quiet(cx).child(points));
         div()
             .card(cx)
@@ -646,6 +706,16 @@ impl QuizView {
                 let picked = answer.map(Answer::list).unwrap_or_default();
                 let options = question.options.iter().zip(&card.options).enumerate().map(|(n, (option, text))| {
                     let chosen = picked.contains(&option.id);
+                    let right = review && question.answer.contains(&option.id);
+                    let color = match () {
+                        () if right => t.success,
+                        () if review && chosen => t.danger,
+                        () => t.brand,
+                    };
+                    let verdict = (right || review && chosen).then(|| {
+                        let text = if right { s.correct_answer } else { s.your_pick };
+                        div().flex_shrink_0().font_px(12.).medium().line_height(px(25.)).text_color(color).child(text)
+                    });
                     let mark = div()
                         .flex()
                         .flex_shrink_0()
@@ -655,9 +725,9 @@ impl QuizView {
                         .size(px(15.))
                         .map(|mark| if question.multiple { mark.rounded(px(4.)) } else { mark.rounded_full() })
                         .border_1()
-                        .border_color(if chosen { t.brand } else { t.muted_foreground })
+                        .border_color(if chosen { color } else { t.muted_foreground })
                         .when(chosen, |mark| {
-                            mark.bg(t.brand).child(if question.multiple {
+                            mark.bg(color).child(if question.multiple {
                                 Icon::new(IconName::Check)
                                     .size(px(11.))
                                     .text_color(t.brand_foreground)
@@ -684,6 +754,7 @@ impl QuizView {
                             gpui_kit::Role::RadioButton
                         })
                         .aria_selected(chosen)
+                        .when(n == 0, |row| row.track_focus(&card.first))
                         .when(!chosen, |row| row.hover(|style| style.bg(t.muted)))
                     };
                     row.flex()
@@ -691,8 +762,8 @@ impl QuizView {
                         .gap_2p5()
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(if chosen { t.brand } else { t.border })
-                        .when(chosen, |row| row.bg(t.brand_soft))
+                        .border_color(if chosen || right { color } else { t.border })
+                        .when(chosen || right, |row| row.bg(if review { color.opacity(0.09) } else { t.brand_soft }))
                         .px_3()
                         .py_2()
                         .child(mark)
@@ -705,6 +776,7 @@ impl QuizView {
                                 .child(format!("{}.", option.id)),
                         )
                         .child(div().flex_1().min_w_0().child(text.clone()))
+                        .children(verdict)
                 });
                 let options: Vec<_> = options.collect();
                 div()
@@ -727,7 +799,11 @@ impl QuizView {
                         .child(match card.blanks.get(n) {
                             Some(input) => div()
                                 .flex_1()
-                                .child(Input::new(input).aria_label(format!("{} ({})", s.your_answer, n + 1)))
+                                .child(
+                                    Input::new(input)
+                                        .id(SharedString::from(format!("blank-{}-{n}", question.id)))
+                                        .aria_label(format!("{} ({})", s.question_label(card.number), n + 1)),
+                                )
                                 .into_any_element(),
                             None => written(given.get(n).map(String::as_str).unwrap_or_default(), cx)
                                 .flex_1()
@@ -739,7 +815,9 @@ impl QuizView {
             _ if review => written(answer.map(Answer::text).unwrap_or_default(), cx).into_any_element(),
             _ => div()
                 .children(
-                    card.text.as_ref().map(|input| Textarea::new(input).aria_label(s.your_answer).text_size(px(14.))),
+                    card.text
+                        .as_ref()
+                        .map(|input| Textarea::new(input).aria_label(s.question_label(card.number)).text_size(px(14.))),
                 )
                 .into_any_element(),
         }
@@ -749,7 +827,7 @@ impl QuizView {
         let (t, s) = (*tokens(cx), strings(cx));
         let question = &card.question;
         let label = |text: &'static str| div().mb_1().font_px(12.5).medium().quiet(cx).child(text);
-        let correct = (!question.kind.subjective()).then(|| {
+        let correct = (question.kind == QuestionType::Fill).then(|| {
             div()
                 .flex()
                 .gap_1()
@@ -785,7 +863,7 @@ impl QuizView {
         let shown: Vec<_> = gradings
             .iter()
             .enumerate()
-            .map(|(n, grading)| grading_card(grading, n + 1, cx).into_any_element())
+            .map(|(n, grading)| self.grading_card(grading, n + 1, cx).into_any_element())
             .collect();
         let box_ = div().flex().flex_col().gap_2().when(!shown.is_empty(), |list| {
             list.child(div().font_px(12.5).medium().quiet(cx).child(s.gradings)).children(shown)
@@ -796,44 +874,86 @@ impl QuizView {
         let busy = self.grading.contains_key(&id);
         let text = card.text.as_ref().map(|text| text.read(cx).value().to_string()).unwrap_or_default();
         let empty = text.trim().is_empty();
-        let connect =
-            |_: &mut Window, cx: &mut App| accounts::accounts(cx).update(cx, |accounts, cx| accounts.reload(cx));
-        let menu = accounts::model_menu(busy, connect, cx);
+        let asked = accounts::accounts(cx).read(cx).list.is_some();
+        let menu = accounts::model_menu(busy, accounts::open_connect, cx);
         let again = !gradings.is_empty();
-        box_.when(again || empty, |list| {
+        box_.when(again, |list| {
             list.child(div().font_px(12.5).medium().child(s.rewrite))
                 .children(card.text.as_ref().map(|text| Textarea::new(text).aria_label(s.rewrite).text_size(px(14.))))
         })
-        .child(match menu {
-            Some(menu) => div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(menu)
-                .child(div().flex_1())
-                .child(
-                    ui::primary(
-                        SharedString::from(format!("grade-{id}")),
-                        match () {
-                            _ if busy => s.grading,
-                            _ if again => s.regrade,
-                            _ => s.agent_grade,
-                        },
-                    )
-                    .small()
-                    .icon(Icon::new(IconName::Sparkles))
-                    .loading(busy)
-                    .disabled(busy || empty)
-                    .on_click(cx.listener(move |view, _, window, cx| view.grade(id.clone(), text.clone(), window, cx))),
+        .child(
+            div().flex().items_center().gap_2().children(menu).child(div().flex_1()).child(
+                ui::primary(
+                    SharedString::from(format!("grade-{id}")),
+                    match () {
+                        _ if busy => s.grading,
+                        _ if again => s.regrade,
+                        _ => s.agent_grade,
+                    },
                 )
-                .into_any_element(),
-            None => accounts::connect_view(cx).into_any_element(),
-        })
+                .small()
+                .loading(busy)
+                .disabled(busy || empty || !asked)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if accounts::chosen(cx).is_none() {
+                        return accounts::open_connect(window, cx);
+                    }
+                    view.grade(id.clone(), text.clone(), window, cx)
+                })),
+            ),
+        )
+    }
+
+    /// 「已作答 3 / 10」, which opens the numbers of all questions to jump to one.
+    fn overview(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let s = strings(cx);
+        let all = self.questions();
+        let done: Vec<_> = all.iter().map(|question| self.done(question)).collect();
+        let view = cx.entity().downgrade();
+        Popover::new("questions")
+            .anchor(Anchor::BottomLeft)
+            .trigger(ui::outline("answered", s.answered(self.answered(), all.len())).small())
+            .content(move |_, _, cx| {
+                let (t, s, popover) = (*tokens(cx), strings(cx), cx.entity());
+                let numbers = done.iter().enumerate().map(|(index, done)| {
+                    let (view, popover) = (view.clone(), popover.clone());
+                    ui::pressable(("go-to-question", index), s.question_state(index + 1, *done), cx, {
+                        move |_, window, cx| {
+                            popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                            // After the popover has given the focus back.
+                            let view = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = view.update(cx, |view, cx| view.jump(index, window, cx));
+                            });
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(32.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .font_px(12.5)
+                    .map(|cell| match done {
+                        true => cell.border_color(t.brand).bg(t.brand_soft).text_color(t.brand).medium(),
+                        false => cell.border_color(t.border).hover(|style| style.bg(t.muted)),
+                    })
+                    .child((index + 1).to_string())
+                });
+                div().w(px(240.)).child(div().mb_2().font_px(12.5).medium().child(s.go_to_question)).child(
+                    div()
+                        .id("question-numbers")
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .child(div().grid().grid_cols(6).gap_1p5().children(numbers)),
+                )
+            })
     }
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (t, s) = (*tokens(cx), strings(cx));
-        let left = self.limit - clock::seconds_since(&self.draft.started_at) as i64;
+        let from = self.draft.timer_at.as_ref().unwrap_or(&self.draft.started_at);
+        let left = self.limit - clock::seconds_since(from) as i64;
         let late = left < 0;
         div().flex_shrink_0().border_t_1().border_color(t.hairline).bg(t.background).child(
             div()
@@ -845,13 +965,11 @@ impl QuizView {
                 .gap_3()
                 .px_6()
                 .py_2p5()
-                .child(div().font_px(12.5).quiet(cx).child(s.answered(self.answered(), self.questions().len())))
+                .child(self.overview(cx))
                 .child(Checkbox::new("timer").label(s.timer).checked(self.draft.timer).on_change(cx.listener(
                     |view, on: &bool, _, cx| {
                         view.draft.timer = *on;
-                        if *on {
-                            view.draft.started_at = clock::now_iso();
-                        }
+                        view.draft.timer_at = Some(clock::now_iso());
                         view.keep_draft(cx);
                         view.tick(cx);
                     },
@@ -918,49 +1036,67 @@ fn bullet(text: String) -> gpui_kit::Div {
         .child(div().flex_1().min_w_0().child(text))
 }
 
-fn grading_card(grading: &Grading, n: usize, cx: &App) -> impl IntoElement + use<> {
-    let (t, s) = (*tokens(cx), strings(cx));
-    let label = |text: &'static str| div().mt_2().mb_1().font_px(12.).medium().quiet(cx).child(text);
-    let issues = grading.issues.iter().map(|issue| {
-        div()
-            .rounded(px(6.))
-            .bg(t.muted)
-            .px_2p5()
-            .py_2()
-            .font_px(13.)
-            .when(!issue.quote.is_empty(), |card| card.child(div().quiet(cx).child(format!("「{}」", issue.quote))))
-            .child(div().child(issue.problem.clone()))
-            .when(!issue.fix.is_empty(), |card| {
-                card.child(div().text_color(t.success).child(format!("{}：{}", s.fix, issue.fix)))
-            })
-    });
-    div()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(t.border)
-        .bg(t.background)
-        .p_3()
-        .child(
+impl QuizView {
+    fn grading_card(&self, grading: &Grading, n: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (id, open) = (grading.id.clone(), self.unfolded.contains(&grading.id));
+        let (t, s) = (*tokens(cx), strings(cx));
+        let label = |text: &'static str| div().mt_2().mb_1().font_px(12.).medium().quiet(cx).child(text);
+        let issues = grading.issues.iter().map(|issue| {
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .font_px(12.5)
-                .child(div().medium().child(s.grading_n(n)))
-                .child(ui::tag(s.status(grading.verdict), tone(grading.verdict, cx), cx))
-                .child(div().medium().child(format!("{} / {}", grading.score, grading.max_score)))
-                .child(div().flex_1())
-                .child(div().quiet(cx).children(clock::date_time(&grading.created_at))),
-        )
-        .when(!grading.summary.is_empty(), |card| card.child(div().mt_2().font_px(13.5).child(grading.summary.clone())))
-        .when(!grading.issues.is_empty(), |card| {
-            card.child(label(s.issues)).child(div().flex().flex_col().gap_1p5().children(issues))
-        })
-        .when(!grading.missing.is_empty(), |card| {
-            card.child(label(s.missing)).children(grading.missing.iter().map(|item| bullet(item.clone())))
-        })
-        .child(label(s.your_answer))
-        .child(div().font_px(12.5).child(grading.answer.clone()))
+                .rounded(px(6.))
+                .bg(t.muted)
+                .px_2p5()
+                .py_2()
+                .font_px(13.)
+                .when(!issue.quote.is_empty(), |card| card.child(div().quiet(cx).child(format!("「{}」", issue.quote))))
+                .child(div().child(issue.problem.clone()))
+                .when(!issue.fix.is_empty(), |card| {
+                    card.child(div().text_color(t.success).child(format!("{}：{}", s.fix, issue.fix)))
+                })
+        });
+        div()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .font_px(12.5)
+                    .child(div().medium().child(s.grading_n(n)))
+                    .child(ui::tag(s.status(grading.verdict), tone(grading.verdict, cx), cx))
+                    .child(div().medium().child(format!("{} / {}", grading.score, grading.max_score)))
+                    .child(div().flex_1())
+                    .child(div().quiet(cx).children(clock::date_time(&grading.created_at))),
+            )
+            .when(!grading.summary.is_empty(), |card| {
+                card.child(div().mt_2().font_px(13.5).child(grading.summary.clone()))
+            })
+            .when(!grading.issues.is_empty(), |card| {
+                card.child(label(s.issues)).child(div().flex().flex_col().gap_1p5().children(issues))
+            })
+            .when(!grading.missing.is_empty(), |card| {
+                card.child(label(s.missing)).children(grading.missing.iter().map(|item| bullet(item.clone())))
+            })
+            .child(
+                div().mt_2().flex().child(
+                    ui::ghost(SharedString::from(format!("answer-of-{id}")), s.your_answer)
+                        .xsmall()
+                        .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if !view.unfolded.remove(&id) {
+                                view.unfolded.insert(id.clone());
+                            }
+                            view.list.remeasure();
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(open, |card| card.child(div().mt_1().font_px(12.5).child(grading.answer.clone())))
+    }
 }
 
 /// `{{n}}` blanks shown as numbered gaps; the inputs sit under the prompt.
@@ -1020,11 +1156,14 @@ impl Render for QuizView {
         match &self.quiz {
             None => return page.child(ui::loading(s.loading, cx)),
             Some(Err(error)) => {
-                return page.child(Empty::failed("讀不到這份模擬考", error.clone()).render(cx));
+                let again = ui::outline("retry-quiz", s.try_again)
+                    .icon(IconName::RotateCw)
+                    .on_click(cx.listener(|view, _, window, cx| view.load(window, cx)));
+                return page.child(Empty::failed(s.quiz_failed, error.clone()).action(again).render(cx));
             }
             Some(Ok(None)) => {
-                return page
-                    .child(Empty::new(IconName::ClipboardList, s.no_quiz).description(s.no_quiz_hint).render(cx));
+                let setup = ui::primary("go-setup", s.go_setup).on_click(cx.listener(|_, _, _, cx| cx.emit(GoSetup)));
+                return page.child(Empty::new(IconName::ClipboardList, s.no_quiz).action(setup).render(cx));
             }
             Some(Ok(Some(_))) => {}
         }

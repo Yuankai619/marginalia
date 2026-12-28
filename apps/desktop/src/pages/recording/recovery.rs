@@ -37,11 +37,11 @@ impl Recovery {
         }
         if self.force {
             let why = if self.server_only {
-                "缺少原本的寫入資訊。未送達的分段無法再補傳，本機的分段可另外匯出。"
+                "只會保留已經上傳的內容，這台電腦上的分段可以另外匯出。"
             } else {
-                "這份錄製可能來自其他裝置。復原後，其他裝置的分段就無法再補傳。"
+                "那台裝置可能還在離線錄製。繼續後只會保留已經上傳的內容。"
             };
-            ui::confirm("確定復原這份錄製？", why, self.label(), window, cx, then);
+            ui::confirm("其他裝置的錄製已經停止了嗎？", why, "已停止，繼續", window, cx, then);
         } else {
             // Let the click listener finish updating its entity first.
             window.defer(cx, then);
@@ -50,9 +50,9 @@ impl Recovery {
 
     pub fn discard_warning(self) -> &'static str {
         if self.force {
-            "本機與後端的分段都會永久刪除，其他裝置也無法再補傳。"
+            "這次錄下的內容會全部刪除，無法復原。其他裝置可能還在離線錄製，之後也不能再上傳。"
         } else {
-            "本機與後端的錄製分段都會永久刪除，無法復原。"
+            "這次錄下的內容會全部刪除，無法復原。"
         }
     }
 }

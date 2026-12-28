@@ -3,7 +3,7 @@ pub mod course;
 pub mod courses;
 pub mod exam;
 mod exams;
-mod import;
+pub mod import;
 mod prompt;
 pub mod reader;
 pub mod recording;

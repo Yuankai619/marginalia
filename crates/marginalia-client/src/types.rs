@@ -64,6 +64,18 @@ pub struct Video {
     pub duration: Option<f64>,
     pub source: Option<String>,
     pub date: Option<String>,
+    /// `audio` or `video`.
+    pub kind: Option<String>,
+    /// `done` or `pending`.
+    pub transcript_status: Option<String>,
+}
+
+impl Video {
+    /// The recording made in the app that this is.
+    pub fn recording(&self) -> Option<&str> {
+        let id = self.id.strip_prefix("rec-")?;
+        (id.len() == 32 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))).then_some(id)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -357,6 +369,7 @@ pub struct Job {
     pub message: String,
     pub error: Option<String>,
     pub steps: Vec<JobStep>,
+    pub created_at: Option<String>,
     pub started_at: Option<String>,
     /// What the job was created with; `params.options.exam` names the exam of an `exam` job.
     pub params: Value,
@@ -365,6 +378,11 @@ pub struct Job {
 impl Job {
     pub fn exam(&self) -> Option<&str> {
         self.params.pointer("/options/exam")?.as_str()
+    }
+
+    /// The recording a `recording` job is about.
+    pub fn recording(&self) -> Option<&str> {
+        self.params.get("recording")?.as_str()
     }
 }
 
@@ -724,6 +742,14 @@ pub struct ExamDetail {
     pub exam: ExamInfo,
     pub uploads: Vec<ExamUpload>,
     pub handout: Vec<SectionMeta>,
+    pub quiz: Option<QuizMeta>,
+}
+
+/// Which questions there are now, without the questions.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct QuizMeta {
+    pub hash: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

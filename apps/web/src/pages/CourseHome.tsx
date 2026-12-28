@@ -362,6 +362,7 @@ function CoursePage({ courseId }: { courseId: string }) {
               </h2>
               {course.videos.length ? (
                 <VideoList
+                  courseId={courseId}
                   videos={course.videos}
                   playable={(video) => source(video) !== null}
                   onPlay={(video) => setPlaying({ video: video.id, time: 0 })}
