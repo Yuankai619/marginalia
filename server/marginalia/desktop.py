@@ -17,7 +17,6 @@ import json
 import os
 import signal
 import socket
-import sys
 import threading
 import time
 
@@ -37,6 +36,16 @@ def read_token(line: str) -> str:
     if not isinstance(token, str) or len(token) < 32 or not token.isascii():
         raise SystemExit("desktop: the token must be at least 32 ASCII characters")
     return token
+
+
+def _take_stdin():
+    """The app's pipe, no longer as standard input. Children get that one, and on Windows a Python that starts with it
+    hangs for as long as watch() below is reading from the pipe."""
+    pipe = os.fdopen(os.dup(0), encoding="utf-8")
+    nothing = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nothing, 0)
+    os.close(nothing)
+    return pipe
 
 
 class Server(uvicorn.Server):
@@ -75,7 +84,8 @@ def _end_group_now() -> None:
 def main() -> None:
     if os.name == "posix" and os.getpgrp() != os.getpid():
         os.setpgid(0, 0)
-    token = read_token(sys.stdin.readline())
+    app = _take_stdin()
+    token = read_token(app.readline())
     # No browser page may call this backend, so no origin besides its own is allowed.
     os.environ["MARGINALIA_ALLOWED_ORIGINS"] = ""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -84,7 +94,7 @@ def main() -> None:
                                    timeout_graceful_shutdown=2))
 
     def watch() -> None:
-        while sys.stdin.read(4096):
+        while app.read(4096):
             pass
         server.should_exit = True
         timer = threading.Timer(GRACE, _end_group_now)
