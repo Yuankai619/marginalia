@@ -179,6 +179,11 @@ footer a {
   background: color-mix(in srgb, var(--accent) 80%, var(--ink));
 }
 
+.intro .start {
+  grid-column: 1 / -1;
+  justify-self: start;
+  margin-top: 1rem;
+}
 .intro {
   display: grid;
   grid-template-columns: 1fr 28%;
@@ -472,6 +477,23 @@ footer a:last-child {
 }
 footer a:last-child svg {
   transform: rotate(180deg);
+}
+
+#download dl {
+  margin-block: 1.5rem;
+}
+#download dt {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  font: inherit;
+}
+#download a {
+  margin-top: 0;
+}
+#download p + p {
+  margin-top: 0.75rem;
 }
 
 @media (max-width: 72rem) {

@@ -4,6 +4,7 @@ import { join, relative, sep } from "node:path";
 import { after, before, test } from "node:test";
 import axe from "axe-core";
 import { chromium } from "playwright";
+import { platforms } from "./content.mjs";
 
 const base = "https://yuankai619.github.io/marginalia/";
 const repo = "https://github.com/Yuankai619/marginalia";
@@ -19,7 +20,16 @@ for (const entry of readdirSync(dist, {
   files.set(url.replace(/\/index\.html$/, "/"), path);
 }
 
-// Validate the only outbound links against this checkout, including GitHub README anchors.
+const archives = {
+  Linux: "marginalia-desktop-linux-x86_64.tar.gz",
+  macOS: "marginalia-desktop-macos-aarch64.zip",
+  Windows: "marginalia-desktop-windows-x86_64.zip",
+};
+const downloads = platforms.map(
+  ({ name }) =>
+    `${repo}/releases/download/desktop-v0.1.0-preview.1/${archives[name]}`,
+);
+
 const readme = readFileSync(
   new URL("../../README.md", import.meta.url),
   "utf8",
@@ -43,6 +53,7 @@ async function checkLinks(page) {
   for (const link of new Set(links)) {
     const { hash } = new URL(link);
     const url = link.split("#")[0];
+    if (downloads.includes(link)) continue;
     if (url === repo) {
       assert.ok(
         !hash || headings.includes(hash),
@@ -221,6 +232,12 @@ for (const [lang, path] of [
         [1200, 630],
       );
       await checkLinks(page);
+      assert.deepEqual(
+        await page
+          .locator("#download a")
+          .evaluateAll((links) => links.map((link) => link.href)),
+        downloads,
+      );
       await checkAccessibility(page);
 
       const dark = colorScheme === "dark";
@@ -233,7 +250,7 @@ for (const [lang, path] of [
         dark ? "light" : "dark",
       );
       await page.keyboard.press("Space");
-      await page.locator(".start").focus();
+      await page.locator('.intro a[href="#download"]').focus();
       await page.keyboard.press("Tab");
       for (const id of ["reader", "replay", "editor"]) {
         if (id !== "reader") await page.keyboard.press("ArrowRight");
