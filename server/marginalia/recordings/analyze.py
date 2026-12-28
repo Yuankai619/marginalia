@@ -10,11 +10,11 @@ from uuid import uuid4
 import numpy as np
 from fastapi import HTTPException
 
-from .. import media
+from .. import cancel, media
 from ..jobs import JobError
 from ..store import read_json
 from . import attribution, diarize, library, speech, store
-from .models import RATE, encode, unit
+from .models import RATE, Missing, encode, unit
 from .publish import publish
 
 
@@ -140,6 +140,8 @@ def process(course, rid: str, progress) -> None:
                 pcm, lambda f: progress(0.05 + f * 0.23, "辨識說話者")
             )
             diarize.cluster(turns)
+        except Missing as exc:
+            raise JobError(str(exc)) from exc
         except Exception as exc:
             raise JobError(
                 "無法分析說話者，請確認模型已下載或可連線下載，再重試"
@@ -163,6 +165,7 @@ def process(course, rid: str, progress) -> None:
                     "轉錄失敗。錄製已保留，請檢查 Whisper 模型與可用記憶體後重試"
                 ) from exc
         result = summarize(pcm, transcript, turns)
+    cancel.checkpoint()
     store.persist(store.private(rid, "result.json"), result)
     store.update(record, state="ready")
 
@@ -233,11 +236,14 @@ def _enrollment_sample(record: dict, data: dict, sid: str):
         or course.fingerprint(video) != data["fingerprint"]
     ):
         raise HTTPException(409, "原始錄製檔已變更")
-    with samples(course, vid) as pcm:
-        vector = evidence(pcm, data["ranges"][sid])
-        if vector is None:
-            raise HTTPException(422, "聲音不夠一致，無法儲存聲紋")
-        return vector, channel_evidence(pcm, data["ranges"][sid])
+    try:
+        with samples(course, vid) as pcm:
+            vector = evidence(pcm, data["ranges"][sid])
+            if vector is None:
+                raise HTTPException(422, "聲音不夠一致，無法儲存聲紋")
+            return vector, channel_evidence(pcm, data["ranges"][sid])
+    except Missing as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 def correct(

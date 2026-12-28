@@ -14,6 +14,7 @@ import type {
   SectionMeta,
   StaticExam,
 } from "./exam-types";
+import { apiFetch, reportStatus } from "./session";
 import type {
   Account,
   Alignment,
@@ -201,7 +202,7 @@ const OFFLINE = "連不上 Marginalia，請確認程式還開著，再試一次"
 /** `fetch`, with the browser's English network error replaced by one the reader can act on. */
 const request = async (path: string, init?: RequestInit) => {
   try {
-    return await fetch(path, init);
+    return await apiFetch(path, init);
   } catch (error) {
     if (init?.signal?.aborted) throw error;
     throw new HttpError(OFFLINE, 0);
@@ -254,10 +255,12 @@ const sendFiles = (
     xhr.responseType = "json";
     xhr.upload.onprogress = (event) =>
       event.lengthComputable && onProgress?.(event.loaded / event.total);
-    xhr.onload = () =>
-      xhr.status < 300
-        ? resolve(xhr.response)
-        : reject(failure(xhr.status, xhr.response, "匯入檔案失敗，請再試一次"));
+    xhr.onload = () => {
+      reportStatus(xhr.status);
+      if (xhr.status < 300) resolve(xhr.response);
+      else
+        reject(failure(xhr.status, xhr.response, "匯入檔案失敗，請再試一次"));
+    };
     xhr.onerror = () => reject(new HttpError(OFFLINE, 0));
     xhr.onabort = () => reject(new DOMException("aborted", "AbortError"));
     signal?.addEventListener("abort", () => xhr.abort());

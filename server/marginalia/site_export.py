@@ -27,7 +27,7 @@ from pydantic import (
     field_validator,
 )
 
-from . import config, export
+from . import config, export, reader
 from .errors import JobError
 from .store import Course, atomic_output, read_json, unlink_output, write_json
 
@@ -107,6 +107,8 @@ def _current(course: Course, record: dict) -> bool:
 
 
 def _build_reader(out: Path, base: str, progress: Progress) -> None:
+    if reader.install(out, base):  # the container image has no Node.js
+        return
     web = config.ROOT / "apps" / "web"
     vite = web / "node_modules" / "vite" / "bin" / "vite.js"
     node = shutil.which("node")

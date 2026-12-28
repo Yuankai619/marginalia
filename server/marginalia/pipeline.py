@@ -40,7 +40,7 @@ def process(course: Course, decks: list[str] | None = None, progress: Progress =
     to_render = [
         deck
         for deck in selected
-        if not (course.deck(deck) or {}).get("rendered") or not course.deck_path(deck, "slides.json").exists()
+        if not slides.rendered(course, deck)
     ]
     for index, deck in enumerate(to_render):
         render_progress(index / max(len(to_render), 1), f"準備 {titles[deck]}")

@@ -64,6 +64,8 @@ def _claude() -> dict[str, Any]:
         ],
         "efforts": ["low", "medium", "high", "xhigh", "max"],
         **({"plan": plan} if plan else {}),
+        # A server install signs in through its own script, not a bare `claude` on this machine.
+        **({"loginCommand": command} if (command := os.environ.get("MARGINALIA_CLAUDE_LOGIN_COMMAND")) else {}),
     }
 
 

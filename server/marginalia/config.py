@@ -23,7 +23,13 @@ VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".m4v"}
 AUDIO_EXTS = {".m4a", ".mp3", ".wav"}
 
 WHISPER_MODEL = os.environ.get("MARGINALIA_WHISPER_MODEL", "large-v3-turbo")
+# Exact Hugging Face commit of the model; when set, it must already be downloaded.
+WHISPER_REVISION = os.environ.get("MARGINALIA_WHISPER_REVISION") or None
+# 0 on a private server, where deploy/fetch_models.py is the only thing that downloads a model.
+MODEL_DOWNLOADS = os.environ.get("MARGINALIA_MODEL_DOWNLOADS") != "0"
 WHISPER_THREADS = int(os.environ.get("MARGINALIA_WHISPER_THREADS", max(1, (os.cpu_count() or 4) - 2)))
+# Shared GPU server: run Whisper in a child process on CUDA, with a CPU fallback (see gpu.py).
+GPU = os.environ.get("MARGINALIA_GPU") == "1"
 
 # Model aliases resolved by Claude Code itself, so they never go stale.
 WRITER_MODEL = os.environ.get("MARGINALIA_WRITER_MODEL", "opus")

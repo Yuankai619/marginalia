@@ -90,3 +90,23 @@ def test_process_retranscribes_replaced_sources_with_real_scan(monkeypatch, cour
 
     assert transcribed == ["recording"]
     assert result["transcribed"] == ["recording"]
+
+
+@pytest.mark.parametrize("missing", [("slides", "002.webp"), ("thumbs", "001.webp"), None])
+def test_restored_deck_without_its_images_is_rendered_again(monkeypatch, course, missing):
+    register(course, [{"id": "deck-one", "rendered": True, "slideCount": 2}], [])
+    write_json(course.deck_path("deck-one", "slides.json"), [{"index": 1}, {"index": 2}])
+    for folder in ("slides", "thumbs"):
+        for name in ("001.webp", "002.webp"):
+            image = course.deck_path("deck-one", folder, name)
+            image.parent.mkdir(parents=True, exist_ok=True)
+            image.write_bytes(b"image")
+    if missing:
+        course.deck_path("deck-one", *missing).unlink()
+    rendered = []
+    monkeypatch.setattr(pipeline.ingest, "scan", lambda _: course.manifest())
+    monkeypatch.setattr(pipeline.slides, "render_deck", lambda _, deck, __: rendered.append(deck))
+    monkeypatch.setattr(pipeline.align, "align_course", lambda *_: {"segments": []})
+    monkeypatch.setattr("marginalia.notes.generate.generate_deck", lambda *_: None)
+    pipeline.process(course)
+    assert rendered == (["deck-one"] if missing else [])

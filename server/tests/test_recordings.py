@@ -305,7 +305,7 @@ def test_bilingual_clips_rebase_word_times_and_bound_long_audio(course, monkeypa
     monkeypatch.setattr(
         speech.transcribe,
         "load_model",
-        lambda _: SimpleNamespace(transcribe=transcribe),
+        lambda *_: SimpleNamespace(transcribe=transcribe),
     )
     course.save_info({"title": "測試"})
     monkeypatch.setattr(speech.transcribe, "_vocabulary", lambda c: "課本詞彙")

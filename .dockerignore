@@ -1,0 +1,16 @@
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!apps/web
+!server/marginalia
+!server/pyproject.toml
+!server/uv.lock
+!server/.python-version
+!deploy/healthcheck.py
+!deploy/fetch_models.py
+**/node_modules
+**/dist
+**/dist-static
+**/__pycache__
+**/.env*
