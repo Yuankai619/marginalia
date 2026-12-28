@@ -1,0 +1,23 @@
+# A repaired copy of zed-xim-ctext, used through [patch.crates-io] in the workspace. See README.md.
+[package]
+name = "zed-xim-ctext"
+version = "0.3.0" # the version it stands in for
+description = "compound text en/decoder"
+authors = ["Riey <creeper844@gmail.com>"]
+repository = "https://github.com/Riey/xim-rs"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "xim_ctext"
+
+[dependencies]
+encoding_rs = "0.8.35"
+
+[features]
+default = ["std"]
+std = []
+
+[lints.clippy]
+byte_char_slices = "allow" # as upstream wrote it
