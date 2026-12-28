@@ -14,7 +14,7 @@ On your own computer, from a clean checkout:
 deploy/build.sh marginalia.tar
 ssh SERVER 'mkdir -p -m 700 ~/marginalia'
 scp deploy/{marginalia.sh,gpu-requirements.txt} SERVER:marginalia/
-rsync --inplace --partial marginalia.tar SERVER:marginalia/marginalia.tar
+rsync --partial marginalia.tar SERVER:marginalia/marginalia.tar
 ```
 
 Build elsewhere rather than on a shared server: a build there can push other people's layers out of the build cache. Base images, Python and web packages are pinned, so the same commit gives the same software; the Debian packages (LibreOffice, fonts) are the current ones.
@@ -74,7 +74,7 @@ On a full disk you can still sign in, edit notes, delete files and answer questi
 
 ## Update and roll back
 
-Build and copy the new image as in Install, and copy the two files from `deploy/` again. While the old `marginalia.tar` is still on the server, `rsync` sends only what changed. Then:
+Build and copy the new image as in Install, and copy the two files from `deploy/` again. While the old `marginalia.tar` is still on the server, `rsync` sends only what changed. It writes the new file beside the old one, which takes about 0.7 GB for a moment. Do not add `--inplace`: the unchanged layers move by a few KB between versions, and then nearly everything is sent again. Then:
 
 ```sh
 ./marginalia.sh update marginalia.tar
