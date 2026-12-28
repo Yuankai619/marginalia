@@ -32,6 +32,8 @@ use gpui_kit::{
     WindowOptions, component::input::Redo, point, px, size,
 };
 
+use marginalia_update::install::Instead;
+
 use crate::{pages::reader, paths::Paths, settings::Settings, shell::Shell};
 
 gpui_kit::actions!(marginalia, [Quit, GoBack, ToggleTheme]);
@@ -45,7 +47,7 @@ fn main() -> std::process::ExitCode {
     logging::init(&paths.log("app.log"));
     // `--installed`: this version, whatever has been downloaded since.
     let newest = std::env::args().nth(1).as_deref() != Some("--installed");
-    let gave_up = newest.then(|| updates::start_newest(&paths)).flatten();
+    let instead = newest.then(|| updates::start_newest(&paths)).flatten();
     let _hold = updates::hold(&paths);
     let _lock = match instance::claim(&paths.data) {
         Ok(lock) => lock,
@@ -60,7 +62,7 @@ fn main() -> std::process::ExitCode {
     };
     let settings = Settings::load(&paths.settings());
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx: &mut App| {
-        start(paths, settings, gave_up, cx);
+        start(paths, settings, instead, cx);
         gpui_kit::open_window(window_options(cx), cx, |window, cx| cx.new(|cx| Shell::new(window, cx)))
             .detach_and_log_err(cx);
         cx.activate(true);
@@ -69,7 +71,7 @@ fn main() -> std::process::ExitCode {
 }
 
 /// Everything but the window.
-fn start(paths: Paths, settings: Settings, gave_up: Option<semver::Version>, cx: &mut App) {
+fn start(paths: Paths, settings: Settings, instead: Option<Instead>, cx: &mut App) {
     gpui_kit::init(cx);
     gpui_kit::component::set_locale("zh-TW");
     theme::apply(settings.appearance, None, cx);
@@ -77,7 +79,7 @@ fn start(paths: Paths, settings: Settings, gave_up: Option<semver::Version>, cx:
     let session = session::init(paths, settings, cx);
     markdown::init(cx);
     accounts::init(cx);
-    updates::init(gave_up, cx);
+    updates::init(instead, cx);
     updates::report_when_ready(cx);
     session.update(cx, |session, cx| session.connect(cx));
     bind_keys(cx);

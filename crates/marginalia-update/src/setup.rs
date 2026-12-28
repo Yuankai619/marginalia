@@ -15,8 +15,8 @@ use std::{
 
 use crate::{
     Versions,
-    data::{copy_files, resolve},
-    files::{Files, Kind, Made, is, kind},
+    data::resolve,
+    files::{Files, Kind, NewFile, is, kind},
     install::Layout,
     versions::new_id,
 };
@@ -97,8 +97,8 @@ impl Place {
         let beside = |name: &str| self.app.with_file_name(format!("marginalia-{name}-{}", &new_id()[..8]));
         let (new, old) = (beside("new"), beside("old"));
         fs::create_dir_all(self.app.parent().ok_or(io::ErrorKind::NotFound)?)?;
-        let mut made = Made::default();
-        let result = self.fill(&files, from, &new, &mut made).and_then(|()| {
+        let mut copied = Files::default();
+        let result = self.fill(&files, from, &new, &mut copied).and_then(|()| {
             if there {
                 fs::rename(&self.app, &old)?;
             }
@@ -109,24 +109,37 @@ impl Place {
             })
         });
         if let Err(error) = result {
-            made.undo();
+            wipe(&new, &copied)?;
             return Err(error);
         }
         if there { clear(&old) } else { Ok(Vec::new()) }
     }
 
-    /// A complete copy, before anything that is there changes.
-    fn fill(&self, files: &Files, from: &Path, new: &Path, made: &mut Made) -> io::Result<()> {
+    /// A complete copy, before anything that is there changes. `copied` is what has been made, also after a failure.
+    fn fill(&self, files: &Files, from: &Path, new: &Path, copied: &mut Files) -> io::Result<()> {
         fs::create_dir(new)?;
-        made.add(new);
-        copy_files(files, from, new, false, made)?;
-        if Files::of(new)? != *files {
+        for (path, kind) in &files.0 {
+            let (source, target) = (from.join(path), new.join(path));
+            match kind {
+                Kind::Folder => fs::create_dir(target)?,
+                Kind::Link(to) => std::os::unix::fs::symlink(to, target)?,
+                Kind::File { .. } => {
+                    let mut old = fs::File::open(source)?;
+                    let mut file = NewFile::create(&target)?;
+                    let done = io::copy(&mut old, &mut file);
+                    copied.0.insert(path.clone(), file.kind());
+                    done?;
+                    file.file.set_permissions(old.metadata()?.permissions())?;
+                    continue;
+                }
+            }
+            copied.0.insert(path.clone(), kind.clone());
+        }
+        if copied != files {
             return Err(io::Error::other(format!("{} is damaged; download it again", from.display())));
         }
-        made.add(new.join(LIST));
         write(&new.join(LIST), files)?;
         if let Some(outside) = read(&self.app.join(OUTSIDE))? {
-            made.add(new.join(OUTSIDE));
             write(&new.join(OUTSIDE), &outside)?;
         }
         rustix::fs::syncfs(fs::File::open(new)?)?;
@@ -169,10 +182,15 @@ pub fn record(app: &Path) -> io::Result<()> {
 
 /// Deletes the app in `folder`, as far as it is ours, and returns what stays.
 fn clear(folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(files) = read(&folder.join(LIST))? else {
-        return Ok(vec![folder.to_owned()]);
-    };
-    let mut left = files.clear(folder)?;
+    match read(&folder.join(LIST))? {
+        Some(files) => wipe(folder, &files),
+        None => Ok(vec![folder.to_owned()]),
+    }
+}
+
+/// Deletes `files` and the lists.
+fn wipe(folder: &Path, files: &Files) -> io::Result<Vec<PathBuf>> {
+    let mut left = files.remove(folder)?;
     left.retain(|path| *path != folder.join(LIST) && *path != folder.join(OUTSIDE));
     // Last, so that a removal that was cut short can be finished.
     for list in [OUTSIDE, LIST] {

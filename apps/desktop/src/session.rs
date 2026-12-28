@@ -41,8 +41,6 @@ pub struct Session {
     pub jobs: BTreeMap<String, Job>,
     /// Work outside the backend's job list that must not be cut off: agent replies, an export. Named for the user.
     working: Vec<(Weak<()>, &'static str)>,
-    /// The courses are being copied to another folder.
-    pub moving: bool,
     pub ffmpeg: Option<std::path::PathBuf>,
     /// The PATH the backend was started with.
     pub path: std::ffi::OsString,
@@ -65,7 +63,6 @@ pub fn init(paths: Paths, settings: Settings, cx: &mut App) -> Entity<Session> {
         uids: HashMap::new(),
         jobs: BTreeMap::new(),
         working: Vec::new(),
-        moving: false,
         ffmpeg: None,
         path: Default::default(),
         backend: None,

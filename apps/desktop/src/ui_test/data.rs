@@ -1,14 +1,16 @@
-//! Where things belong: two courses folders side by side, answers to mock exams, downloaded versions, and moving out of
+//! Where things belong: two courses folders side by side, answers to mock exams, downloaded versions, and courses in
 //! the programs' folder.
 
 use std::time::Duration;
+
+use marginalia_update::install::Instead;
 
 use super::*;
 use crate::{
     images,
     pages::{
         exam::{Tab, quiz::QuizView},
-        settings::{move_courses, use_courses},
+        settings::use_courses,
     },
     session::{self, configure, session, settings},
     settings::Draft,
@@ -271,6 +273,14 @@ fn the_user_removes_old_versions(cx: &mut TestAppContext) {
     driver.until("one row less", |window, _| window.try_find(("remove-version", 1usize)).is_none().then_some(()));
     assert!(!folder(&older).exists() && folder(&old).exists());
 
+    // Neither is one that was cut short, but its folder is.
+    let cut = add("0.1.5");
+    fs::remove_file(folder(&cut).join("files.json")).unwrap();
+    driver.act(|_, cx| updates(cx).update(cx, |updates, cx| updates.look_at_versions(cx)));
+    driver.until("the folder", |window, _| window.try_find(("open-version", 1usize)));
+    assert!(!is_there(&mut driver, ("remove-version", 1usize)));
+    assert!(folder(&cut).exists());
+
     // One that runs is not offered.
     let app = mine.parent().unwrap();
     let hold = versions.hold(app).unwrap();
@@ -281,52 +291,36 @@ fn the_user_removes_old_versions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn courses_move_out_of_the_programs_folder(cx: &mut TestAppContext) {
+fn courses_in_the_programs_folder_only_keep_updates_away(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (inside, outside) = (dir.path().join("versions/mine"), dir.path().join("文件"));
+    let inside = dir.path().join("versions/mine");
     make_folder(&dir.path().join("courses"), "外面的筆記", 16);
     make_folder(&inside, "使用者的筆記", 16);
-    fs::create_dir_all(&outside).unwrap();
-    let (mut driver, shell) = open(dir.path(), cx);
+    let (mut driver, _) = open(dir.path(), cx);
 
     driver.act(|window, cx| use_courses(Some(inside.clone()), window, cx));
     driver.until("the reason", |window, cx| (!window.notifications(cx).is_empty()).then_some(()));
     assert_eq!(driver.act(|_, cx| settings(cx).courses.clone()), Some(dir.path().join("courses")));
 
-    // Chosen before that was refused.
-    driver.act(|_, cx| {
-        configure(cx, |settings| settings.courses = Some(inside.clone()));
-        session(cx).update(cx, |session, cx| session.connect(cx));
-    });
-    driver.until("the backend", |_, cx| crate::session::client(cx));
-    // On its way out it still covers the buttons below it.
-    driver.until("the reason to go", |window, cx| window.notifications(cx).is_empty().then_some(()));
-    let quiz = open_quiz(&mut driver, &shell);
-    driver.click("option-q1-1");
-    assert_eq!(answers(&mut driver, &quiz), ["B"]);
-    type_into_note(&mut driver, &shell, "unsaved ");
     driver.close();
 
+    // Set some other way: the course works, and the reason is there.
     let (mut driver, shell) = open_with(dir.path(), Some(inside.clone()), cx);
-    driver.click_news("move-courses-out");
-    driver.until("the way out", |window, _| window.try_find("move-courses"));
-    let before = fs::read_to_string(inside.join("demo/notes/ch1/001.md")).unwrap();
-    driver.act(|window, cx| move_courses(outside.clone(), window, cx));
-    let name = session::name_of(&outside);
-    driver.until("the new folder", |_, cx| {
-        crate::session::client(cx)?;
-        (session(cx).read(cx).folder() == name).then_some(())
+    driver.click_news("courses-in-the-way");
+    // On its way out it still covers the buttons below it.
+    driver.until("the settings", |window, cx| window.notifications(cx).is_empty().then_some(()));
+    driver.until("the settings", |window, _| window.try_find("choose-courses"));
+    assert!(driver.act(|_, cx| crate::updates::courses_in_the_way(cx)).is_some());
+    let versions = driver.act(|_, cx| {
+        let session = session(cx).read(cx);
+        session.paths.versions(session.courses()).unwrap()
     });
-    for courses in [&inside, &outside] {
-        assert_eq!(fs::read_to_string(courses.join("demo/notes/ch1/001.md")).unwrap(), before);
-    }
-    driver.act(|window, cx| window.close_all_dialogs(cx));
-    assert!(!is_there(&mut driver, "move-courses"));
-    let quiz = open_quiz(&mut driver, &shell);
-    assert_eq!(answers(&mut driver, &quiz), ["B"], "answers go along");
-    driver.act(|window, cx| go(reader_page(1), window, cx));
-    let editor = driver.until("the text", |_, cx| shell.read(cx).reader()?.read(cx).editor());
-    assert!(driver.act(|_, cx| editor.read(cx).text(cx)).contains("unsaved "), "so does unsaved text");
+    let refused = versions.add_for_test(&"0.9.0".parse().unwrap(), |_| {});
+    assert!(matches!(refused, Err(marginalia_update::Error::Overlap(_))), "{refused:?}");
+    type_into_note(&mut driver, &shell, "still works ");
+    driver.act(|window, cx| window.press("secondary-s", cx));
+    let note = inside.join("demo/notes/ch1/001.md");
+    driver.until("the note", |_, _| fs::read_to_string(&note).unwrap().contains("still works").then_some(()));
     driver.close();
 }
 
@@ -335,12 +329,15 @@ fn going_back_to_an_older_version_is_said(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (mut driver, _) = open(dir.path(), cx);
     assert!(driver.act(|window, cx| window.notifications(cx).is_empty()));
-    driver.act(|_, cx| updates(cx).update(cx, |updates, _| updates.gave_up = Some("9.9.9".parse().unwrap())));
-    let window = driver.cx.add_window(|window, cx| {
-        let shell = cx.new(|cx| Shell::new(window, cx));
-        Root::new(shell, window, cx)
-    });
-    driver.window = window;
-    driver.until("the news", |window, cx| (!window.notifications(cx).is_empty()).then_some(()));
+    let newer: semver::Version = "9.9.9".parse().unwrap();
+    for instead in [Instead::GaveUp(newer.clone()), Instead::NotNoted(newer, "disk full".into())] {
+        driver.act(|_, cx| updates(cx).update(cx, |updates, _| updates.instead = Some(instead)));
+        let window = driver.cx.add_window(|window, cx| {
+            let shell = cx.new(|cx| Shell::new(window, cx));
+            Root::new(shell, window, cx)
+        });
+        driver.window = window;
+        driver.until("the news", |window, cx| (!window.notifications(cx).is_empty()).then_some(()));
+    }
     driver.close();
 }

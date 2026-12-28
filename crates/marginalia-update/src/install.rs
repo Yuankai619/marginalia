@@ -11,7 +11,10 @@ use std::{
 
 use semver::Version;
 
-use crate::{Error, Staged, Versions, versions};
+use crate::{
+    Error, Staged, Versions,
+    versions::{self, Start},
+};
 
 /// Tells the new version where to report that it is up, and [`READY_ID_VARIABLE`] what to write there.
 pub const READY_VARIABLE: &str = "MARGINALIA_UPDATE_READY";
@@ -192,13 +195,22 @@ fn wait_until_ready(child: &mut Child, ready: &Path, id: &str, patience: Duratio
     false
 }
 
-/// Becomes the downloaded version in use when that is newer than this one. Returns when there is none that starts:
-/// then this version goes on. The result is the version that has been given up, for the user to know.
+/// Why the version in use was not started.
+#[derive(Clone, Debug)]
+pub enum Instead {
+    /// It no longer starts, and is not tried again.
+    GaveUp(Version),
+    /// Its start could not be noted, so nobody would find out if it failed: the disk is full or read-only.
+    NotNoted(Version, String),
+}
+
+/// Starts the downloaded version in use when that is newer than this one, and ends this process once it is up. Returns
+/// when there is none that starts: then this version goes on, and tells the user why.
 ///
-/// A start is noted before and taken back by the app once it is up ([`Versions::came_up`]). When the last one never got
-/// that far, this process stays to watch the next. One that fails again is given up for good, so that broken versions
-/// are never tried in turns: every one of them can only be given up once, and the installed one is what is left.
-pub fn start_newest(versions: &Versions, own: &Version, running: &Path) -> Option<Version> {
+/// A start is noted before and taken back by the app once it is up ([`Versions::came_up`]). One that fails again right
+/// after the last is given up for good, so that broken versions are never tried in turns: every one of them can only be
+/// given up once, and the installed one is what is left.
+pub fn start_newest(versions: &Versions, own: &Version, running: &Path) -> Option<Instead> {
     // Started from there already, or by the updater, which decides itself what runs.
     let decided = [READY_VARIABLE, FAILED_VARIABLE].iter().any(|name| std::env::var_os(name).is_some());
     if decided || versions.name_of(running).is_some() {
@@ -211,24 +223,29 @@ pub fn start_newest(versions: &Versions, own: &Version, running: &Path) -> Optio
         if let Some(version) = &given_up {
             command.env(GAVE_UP_VARIABLE, version.to_string());
         }
-        let unfinished = versions.unfinished_starts(&name);
-        let works = if versions.runs(&name) {
-            // It does work: it is open already, and says so itself.
-            become_it(command)
-        } else if unfinished > 1 {
-            false
-        } else if let Err(error) = versions.note_start(&name) {
-            log::warn!("could not note the start of {name}: {error}");
-            become_it(command)
-        } else if unfinished == 0 && given_up.is_none() {
-            become_it(command)
-        } else {
-            comes_up(command, versions, &name)
+        let start = match versions.begin(&name) {
+            Ok(start) => start,
+            Err(error) => {
+                log::error!("could not note the start of {name}: {error}");
+                return Some(Instead::NotNoted(version, error.to_string()));
+            }
         };
-        if works {
-            std::process::exit(0);
+        let started = match &start {
+            Start::Broken => None,
+            _ => command.spawn().inspect_err(|error| log::error!("could not start {name}: {error}")).ok(),
+        };
+        if let Some(child) = started {
+            // One that is open already says so itself.
+            if matches!(start, Start::Running) || comes_up(child, versions, &name) {
+                std::process::exit(0);
+            }
+            // Once can be chance: the user opens it again.
+            if matches!(start, Start::Noted { first: true, .. }) && given_up.is_none() {
+                std::process::exit(1);
+            }
         }
         log::error!("{name} does not start any more");
+        drop(start);
         let gave_up = versions.enter(Duration::from_secs(5)).and_then(|mut space| Ok(space.give_up(&name)?));
         given_up.get_or_insert(version);
         if let Err(error) = gave_up {
@@ -236,39 +253,16 @@ pub fn start_newest(versions: &Versions, own: &Version, running: &Path) -> Optio
             break;
         }
     }
-    given_up
-}
-
-/// Only returns (`false`) when the program cannot be started at all.
-fn become_it(mut command: Command) -> bool {
-    #[cfg(unix)]
-    let error = {
-        use std::os::unix::process::CommandExt as _;
-        command.exec()
-    };
-    #[cfg(not(unix))]
-    let error = match command.spawn() {
-        Ok(_) => return true,
-        Err(error) => error,
-    };
-    log::error!("could not start: {error}");
-    false
+    given_up.map(Instead::GaveUp)
 }
 
 /// Whether the app takes its start back before it ends. One that is merely slow is left alone.
-fn comes_up(mut command: Command, versions: &Versions, name: &str) -> bool {
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            log::error!("could not start: {error}");
-            return false;
-        }
-    };
+fn comes_up(mut child: Child, versions: &Versions, name: &str) -> bool {
     let deadline = Instant::now() + READY_TIMEOUT;
     while Instant::now() < deadline {
         let ended = !matches!(child.try_wait(), Ok(None));
         // Looked at after the process: it may do both between two looks.
-        if versions.unfinished_starts(name) == 0 {
+        if versions.is_up(name) {
             return true;
         }
         if ended {

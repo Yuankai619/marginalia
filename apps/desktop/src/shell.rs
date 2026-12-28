@@ -10,6 +10,8 @@ use gpui_kit::{
     px,
 };
 
+use marginalia_update::install::Instead;
+
 use crate::{
     GoBack, Quit, ToggleTheme, images, net,
     pages::{
@@ -18,7 +20,7 @@ use crate::{
         exam::{ExamPage, Tab},
         reader::ReaderPage,
         recordings,
-        settings::{self as settings_page, SettingsPage},
+        settings::SettingsPage,
     },
     session::{self, State, session},
     settings::Appearance,
@@ -298,28 +300,41 @@ impl Shell {
                 );
             });
         }
-        if let Some(broken) = updates(cx).read(cx).gave_up.clone() {
+        if let Some(instead) = updates(cx).read(cx).instead.clone() {
             window.defer(cx, move |window, cx| {
-                let text = format!(
-                    "{broken} 版無法啟動，已經改開 {} 版，之後不會再開啟 {broken} 版。課程資料沒有受影響。",
-                    updates::version()
-                );
-                ui::notify_error("換回前一個版本", text, window, cx);
+                let own = updates::version();
+                let (title, text) = match instead {
+                    Instead::GaveUp(broken) => (
+                        "換回前一個版本",
+                        format!(
+                            "{broken} 版無法啟動，已經改開 {own} 版，之後不會再開啟 {broken} 版。課程資料沒有受影響。"
+                        ),
+                    ),
+                    Instead::NotNoted(wanted, why) => (
+                        "這次開的是安裝的版本",
+                        format!(
+                            "沒有辦法寫入 {wanted} 版的啟動紀錄，所以改開 {own} 版。請確認磁碟還有空間，而且可以寫入（{why}）。"
+                        ),
+                    ),
+                };
+                ui::notify_error(title, text, window, cx);
             });
         }
-        if settings_page::courses_in_the_way(cx).is_some() {
+        if updates::courses_in_the_way(cx).is_some() {
             window.defer(cx, |window, cx| {
-                let note = Notification::warning("更新或移除程式時，課程可能跟著消失。")
-                    .title("課程資料夾放在程式的資料夾裡")
-                    .autohide(false)
-                    .action(|_, _, cx| {
-                        ui::outline("move-courses-out", "到設定搬出來").small().on_click(cx.listener(
-                            |note, _, window, cx| {
-                                note.dismiss(window, cx);
-                                go(Route::Settings, window, cx);
-                            },
-                        ))
-                    });
+                let note = Notification::warning(
+                    "課程可以照常使用，但是不能更新。請自己把資料夾移到別的地方，再到設定重新選擇。",
+                )
+                .title("課程資料夾放在程式的資料夾裡")
+                .autohide(false)
+                .action(|_, _, cx| {
+                    ui::outline("courses-in-the-way", "打開設定").small().on_click(cx.listener(
+                        |note, _, window, cx| {
+                            note.dismiss(window, cx);
+                            go(Route::Settings, window, cx);
+                        },
+                    ))
+                });
                 window.push_notification(note, cx);
             });
         }
@@ -619,10 +634,6 @@ impl Shell {
 
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         let shared = session(cx);
-        // Nothing may be written to a folder that is being copied.
-        if shared.read(cx).moving {
-            return ui::loading("正在複製課程資料並核對內容，完成前請不要關閉", cx);
-        }
         match (&shared.read(cx).state, &self.page) {
             (State::Ready(_), Some(page)) => page.view(),
             (State::Ready(_) | State::Starting, _) => ui::loading("正在啟動本機後端", cx),

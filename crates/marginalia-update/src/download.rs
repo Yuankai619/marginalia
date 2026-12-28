@@ -14,7 +14,12 @@ use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
 use tar::EntryType;
 
-use crate::{Error, Hold, Release, Source, Versions, files::Made, install::Layout, private, target};
+use crate::{
+    Error, Hold, Release, Source, Versions,
+    files::{Files, Kind, NewFile},
+    install::Layout,
+    private, target,
+};
 
 const MAX_UNPACKED: u64 = 6 * 1024 * 1024 * 1024;
 
@@ -30,7 +35,7 @@ pub struct Staged {
 
 impl Source {
     /// Downloads, verifies and unpacks `release` into a new folder of `versions`. `progress` gets 0..1. The version in
-    /// use stays as it is; any failure removes what was written.
+    /// use stays as it is; what a failed one has written goes again.
     pub async fn download(
         &self,
         release: &Release,
@@ -41,10 +46,12 @@ impl Source {
         // Whoever asks may be older than what is in use.
         space.check_newer(&release.version)?;
         let name = space.prepare(&release.version)?;
+        let hold = versions.hold_name(&name)?;
         let archive = match self.fetch(release, &versions.root().join(&name), progress).await {
             Ok(archive) => archive,
             Err(error) => {
-                space.take_back(&name, Made::default());
+                drop(hold);
+                space.take_back(&name, &Files::default());
                 return Err(error);
             }
         };
@@ -54,14 +61,17 @@ impl Source {
         let (sender, done) = oneshot();
         thread::spawn(move || {
             let app = space.versions.app(&name);
-            let mut made = Made::default();
-            let result = unpack(archive, &app, &mut made).and_then(|()| trial_run(&app, &version));
-            let result = result.and_then(|()| space.versions.hold_name(&name));
-            let result = result.and_then(|hold| space.finish(&name).map(|()| hold).map_err(Error::from));
+            let mut files = Files::default();
+            let result = unpack(archive, &app, &mut files)
+                // Before anything runs: only what is from the archive belongs to the version.
+                .and_then(|()| Ok(space.versions.write_list(&name, &files)?))
+                .and_then(|()| trial_run(&app, &version))
+                .and_then(|()| Ok(space.finish(&name)?));
             sender(match result {
-                Ok(hold) => Ok(Staged { version, name, _hold: hold }),
+                Ok(()) => Ok(Staged { version, name, _hold: hold }),
                 Err(error) => {
-                    space.take_back(&name, made);
+                    drop(hold);
+                    space.take_back(&name, &files);
                     Err(error)
                 }
             });
@@ -141,11 +151,11 @@ fn oneshot<T: Send + 'static>() -> (impl FnOnce(T) + Send, impl Future<Output = 
 }
 
 /// Unpacks a `.tar.gz` holding exactly one folder, whose contents become `app`. The checksum already ties the archive
-/// to the signed manifest; the checks here keep a packaging mistake from reaching anything outside `app`.
-fn unpack(archive: File, app: &Path, made: &mut Made) -> Result<(), Error> {
+/// to the signed manifest; the checks here keep a packaging mistake from reaching anything outside `app`. `files` is
+/// what has been made, also after a failure.
+fn unpack(archive: File, app: &Path, files: &mut Files) -> Result<(), Error> {
     let damaged = |error: std::io::Error| Error::Damaged(error.to_string());
     private::create(app)?;
-    made.add(app);
     let mut tar = tar::Archive::new(GzDecoder::new(archive).take(MAX_UNPACKED));
     let mut bundle: Option<OsString> = None;
     let mut links = Vec::new();
@@ -166,22 +176,23 @@ fn unpack(archive: File, app: &Path, made: &mut Made) -> Result<(), Error> {
         }
         let target = app.join(&inside);
         match entry.header().entry_type() {
-            EntryType::Directory => made.folder(app, &target)?,
+            EntryType::Directory => folder(app, &inside, files)?,
             EntryType::Regular if !inside.as_os_str().is_empty() => {
-                made.folder(app, target.parent().expect("it is inside the app"))?;
-                let mut file = File::create_new(&target)?;
-                made.add(&target);
-                std::io::copy(&mut entry, &mut file).map_err(damaged)?;
+                folder(app, inside.parent().expect("it is inside the app"), files)?;
+                let mut file = NewFile::create(&target)?;
+                let copied = std::io::copy(&mut entry, &mut file);
+                files.0.insert(inside, file.kind());
+                copied.map_err(damaged)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
                     let programs = entry.header().mode().map_err(damaged)? & 0o100 != 0;
-                    file.set_permissions(fs::Permissions::from_mode(if programs { 0o755 } else { 0o644 }))?;
+                    file.file.set_permissions(fs::Permissions::from_mode(if programs { 0o755 } else { 0o644 }))?;
                 }
             }
             // Made last, so that nothing is ever written through one.
             EntryType::Symlink if cfg!(unix) && !inside.as_os_str().is_empty() => {
-                links.push((target, entry.link_name().map_err(damaged)?.ok_or_else(unexpected)?.into_owned()));
+                links.push((inside, entry.link_name().map_err(damaged)?.ok_or_else(unexpected)?.into_owned()));
             }
             _ => return Err(unexpected()),
         }
@@ -189,21 +200,32 @@ fn unpack(archive: File, app: &Path, made: &mut Made) -> Result<(), Error> {
     if bundle.is_none() {
         return Err(Error::Damaged("the archive is empty".into()));
     }
-    link(&links, app, made)
+    link(&links, app, files)
+}
+
+/// Makes the folder `inside` the app, and those above it, where they are missing.
+fn folder(app: &Path, inside: &Path, files: &mut Files) -> std::io::Result<()> {
+    if app.join(inside).is_dir() {
+        return Ok(());
+    }
+    folder(app, inside.parent().expect("the app folder is there"), files)?;
+    std::fs::create_dir(app.join(inside))?;
+    files.0.insert(inside.to_owned(), Kind::Folder);
+    Ok(())
 }
 
 /// Makes the symbolic links, all of which have to lead to something inside `app`.
-fn link(links: &[(PathBuf, PathBuf)], app: &Path, made: &mut Made) -> Result<(), Error> {
+fn link(links: &[(PathBuf, PathBuf)], app: &Path, files: &mut Files) -> Result<(), Error> {
     #[cfg(not(unix))]
-    let _ = made; // there are none
+    let _ = files; // there are none
     #[cfg(unix)]
     for (path, to) in links {
-        std::os::unix::fs::symlink(to, path)?;
-        made.add(path);
+        std::os::unix::fs::symlink(to, app.join(path))?;
+        files.0.insert(path.clone(), Kind::Link(to.clone()));
     }
     let root = app.canonicalize()?;
     for (path, to) in links {
-        if to.is_absolute() || !path.canonicalize().is_ok_and(|real| real.starts_with(&root)) {
+        if to.is_absolute() || !app.join(path).canonicalize().is_ok_and(|real| real.starts_with(&root)) {
             return Err(Error::Damaged(format!("the link {} leads outside the app", path.display())));
         }
     }
@@ -297,7 +319,9 @@ mod tests {
             #[cfg(unix)]
             symlink(tar, "Marginalia/bin/again", "../data");
         });
-        unpack(packed, &app, &mut Made::default()).unwrap();
+        let mut files = Files::default();
+        unpack(packed, &app, &mut files).unwrap();
+        assert_eq!(files, Files::of(&app).unwrap());
         assert_eq!(fs::read(app.join("bin/run")).unwrap(), b"text");
         #[cfg(unix)]
         {
@@ -307,7 +331,7 @@ mod tests {
             assert_eq!(fs::read(app.join("bin/again")).unwrap(), b"text");
         }
         let two = archive(|tar| ["a/x", "b/x"].iter().for_each(|path| file(tar, path, 0o644)));
-        assert!(matches!(unpack(two, &dir.path().join("two"), &mut Made::default()), Err(Error::Damaged(_))));
+        assert!(matches!(unpack(two, &dir.path().join("two"), &mut Files::default()), Err(Error::Damaged(_))));
     }
 
     #[cfg(unix)]
@@ -318,7 +342,7 @@ mod tests {
         let absolute = dir.path().join("private").display().to_string();
         for (n, to) in [absolute.as_str(), "../private", "../../private", "missing"].into_iter().enumerate() {
             let packed = archive(|tar| symlink(tar, "Marginalia/link", to));
-            let result = unpack(packed, &dir.path().join(format!("app{n}")), &mut Made::default());
+            let result = unpack(packed, &dir.path().join(format!("app{n}")), &mut Files::default());
             assert!(matches!(result, Err(Error::Damaged(_))), "{to}: {result:?}");
         }
         // Nothing is written through a link either.
@@ -326,7 +350,7 @@ mod tests {
             symlink(tar, "Marginalia/out", "..");
             file(tar, "Marginalia/out/planted", 0o644);
         });
-        assert!(unpack(packed, &dir.path().join("through"), &mut Made::default()).is_err());
+        assert!(unpack(packed, &dir.path().join("through"), &mut Files::default()).is_err());
         assert!(!dir.path().join("planted").exists());
     }
 }

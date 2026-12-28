@@ -5,20 +5,20 @@
 //! <root>/lock
 //! <root>/0.2.0-3f9c…/id              the folder is the one in the list
 //! <root>/0.2.0-3f9c…/app             the app folder (`Marginalia.app` on macOS)
-//! <root>/0.2.0-3f9c…/files.json      what `app` consists of
+//! <root>/0.2.0-3f9c…/files.json      what `app` consists of, as it was in the archive
 //! <root>/0.2.0-3f9c…/in-use          locked by every process that needs this version
-//! <root>/0.2.0-3f9c…/starting        there from a start until the app is up: how many in a row did not get there
+//! <root>/0.2.0-3f9c…/starting        how many starts in a row have not come up; empty when the last one did
 //! ```
 //!
 //! The app the user installed is not in here and is never changed: it starts the version in use when that is newer
 //! ([`Versions::to_start`]), and is what is left when nothing here can be used.
 //!
 //! No version is ever deleted by itself. The user can remove one ([`Versions::remove`]) that is in the list, not needed
-//! and not running, and only if it holds nothing but the files it came with.
+//! and not running, and that deletes nothing but the files it came with.
 
 use std::{
     fs::{self, File, TryLockError},
-    io::{self, Write as _},
+    io::{self, Read as _, Seek as _, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error,
     data::{overlap, resolve},
-    files::{self, Files, Made},
+    files::{self, Files},
     install::Layout,
     private,
 };
@@ -114,6 +114,22 @@ pub enum Need {
     /// The one to go back to.
     Previous,
     Running,
+    /// A download that was cut short. Nothing says which files are from it, so only the user can delete the folder.
+    Unfinished,
+}
+
+/// A start of a version, see [`Versions::begin`].
+pub(crate) enum Start {
+    /// It is open, or being started, already.
+    Running,
+    /// It has failed too often.
+    Broken,
+    Noted {
+        /// Until the app holds itself.
+        _hold: Hold,
+        /// The one before came up.
+        first: bool,
+    },
 }
 
 /// A downloaded version, for the user to look at.
@@ -173,10 +189,14 @@ impl Versions {
             return None;
         }
         let state = State::read(&self.root).inspect_err(|error| log::error!("versions: {error}")).ok()?;
+        let entry = self.in_use_now(&state).filter(|entry| entry.version > *own)?;
+        Some((entry.name.clone(), entry.version.clone(), self.app(&entry.name)))
+    }
+
+    /// The version in use, or the one before when that cannot be used. Downloading, switching and starting all go by it.
+    fn in_use_now<'a>(&self, state: &'a State) -> Option<&'a Entry> {
         let names = [&state.current, &state.previous].into_iter().flatten();
-        let mut usable =
-            names.filter_map(|name| state.find(name)).filter(|entry| entry.version > *own && self.usable(entry));
-        usable.next().map(|entry| (entry.name.clone(), entry.version.clone(), self.app(&entry.name)))
+        names.filter_map(|name| state.find(name)).find(|entry| self.usable(entry))
     }
 
     fn usable(&self, entry: &Entry) -> bool {
@@ -184,11 +204,10 @@ impl Versions {
         entry.stage == Stage::Ready && self.is_ours(entry) && layout.app.is_file() && layout.updater.is_file()
     }
 
-    /// The version in use, when it can be used. Nothing older should be downloaded.
+    /// The version in use. Nothing older should be downloaded.
     pub fn newest(&self) -> Option<Version> {
         let state = State::read(&self.root).ok()?;
-        let current = state.find(state.current.as_deref()?)?;
-        self.usable(current).then(|| current.version.clone())
+        self.in_use_now(&state).map(|entry| entry.version.clone())
     }
 
     pub(crate) fn app(&self, name: &str) -> PathBuf {
@@ -250,6 +269,7 @@ impl Versions {
         let mut space = self.enter(Duration::from_secs(5))?;
         let name = space.prepare(version)?;
         fill(&self.app(&name));
+        self.write_list(&name, &Files::of(&self.app(&name))?)?;
         space.finish(&name)?;
         Ok(name)
     }
@@ -262,16 +282,21 @@ impl Versions {
         let state = State::read(&self.root)?;
         let mut kept = Vec::new();
         for entry in &state.versions {
+            let folder = self.root.join(&entry.name);
+            if !folder.is_dir() {
+                continue;
+            }
             let need = if state.current.as_ref() == Some(&entry.name) {
                 Some(Need::Current)
             } else if state.previous.as_ref() == Some(&entry.name) {
                 Some(Need::Previous)
             } else if self.is_ours(entry) && matches!(self.alone(&entry.name), Err(Error::Running)) {
                 Some(Need::Running)
+            } else if !folder.join(FILES).is_file() {
+                Some(Need::Unfinished)
             } else {
                 None
             };
-            let folder = self.root.join(&entry.name);
             let size = files::size(&folder)?;
             kept.push(Kept { name: entry.name.clone(), version: entry.version.clone(), folder, size, need });
         }
@@ -279,9 +304,14 @@ impl Versions {
         Ok(kept)
     }
 
-    /// Removes a version because the user asked for it. All of it stays when anything in it is not what it came with.
+    /// Removes a version because the user asked for it. What it did not come with, or has changed, stays, and is the
+    /// error's [`Error::Unfamiliar`].
     pub fn remove(&self, name: &str) -> Result<(), Error> {
         self.enter(Duration::from_secs(5))?.remove(name)
+    }
+
+    pub(crate) fn write_list(&self, name: &str, files: &Files) -> io::Result<()> {
+        fs::write(self.root.join(name).join(FILES), serde_json::to_vec(files)?)
     }
 
     /// Keeps `app`, a version's app folder, from being removed until the result is dropped. `None` for the app the
@@ -324,32 +354,52 @@ impl Versions {
         }
     }
 
-    pub(crate) fn runs(&self, name: &str) -> bool {
-        matches!(self.alone(name), Err(Error::Running))
-    }
-
-    /// How many starts in a row have not come up.
-    pub(crate) fn unfinished_starts(&self, name: &str) -> u32 {
-        match fs::read_to_string(self.root.join(name).join(STARTING)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            count => count.ok().and_then(|count| count.parse().ok()).unwrap_or(1),
+    /// Notes that `name` is about to be started, and holds it. One after the other, so that several starts at once are
+    /// never taken for several that failed.
+    pub(crate) fn begin(&self, name: &str) -> Result<Start, Error> {
+        let mut note = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join(name).join(STARTING))?;
+        note.lock()?;
+        if matches!(self.alone(name), Err(Error::Running)) {
+            return Ok(Start::Running);
         }
+        let failed = count(&note)?;
+        if failed > 1 {
+            return Ok(Start::Broken);
+        }
+        note.rewind()?;
+        // One digit, in place of the one before.
+        write!(note, "{}", failed + 1)?;
+        Ok(Start::Noted { _hold: self.hold_name(name)?, first: failed == 0 })
     }
 
-    pub(crate) fn note_start(&self, name: &str) -> io::Result<()> {
-        let count = self.unfinished_starts(name).saturating_add(1);
-        fs::write(self.root.join(name).join(STARTING), count.to_string())
+    /// Whether the last start of `name` came up.
+    pub(crate) fn is_up(&self, name: &str) -> bool {
+        File::open(self.root.join(name).join(STARTING)).and_then(|note| count(&note)).is_ok_and(|failed| failed == 0)
     }
 
     /// Notes that `app` came up, so that it is started again next time.
     pub fn came_up(&self, app: &Path) {
-        if let Some(name) = self.name_of(app)
-            && let Err(error) = fs::remove_file(self.root.join(&name).join(STARTING))
-            && error.kind() != io::ErrorKind::NotFound
-        {
+        let Some(name) = self.name_of(app) else { return };
+        let note = match File::options().write(true).open(self.root.join(&name).join(STARTING)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            note => note,
+        };
+        if let Err(error) = note.and_then(|note| note.lock().and_then(|()| note.set_len(0))) {
             log::warn!("could not note that {name} works: {error}");
         }
     }
+}
+
+/// How many starts in a row have not come up.
+fn count(note: &File) -> io::Result<u32> {
+    let mut text = String::new();
+    note.take(8).read_to_string(&mut text)?;
+    Ok(if text.is_empty() { 0 } else { text.parse().unwrap_or(1) })
 }
 
 /// See [`Versions::hold`].
@@ -399,10 +449,8 @@ impl Space {
         self.state.versions.iter_mut().filter(|entry| entry.name == name).for_each(|entry| entry.stage = stage);
     }
 
-    /// The version is complete: from here on, what is in it now is what belongs to it.
+    /// The version is complete, and can be switched to.
     pub fn finish(&mut self, name: &str) -> io::Result<()> {
-        let files = serde_json::to_vec(&Files::of(&self.versions.app(name))?)?;
-        fs::write(self.versions.root.join(name).join(FILES), files)?;
         self.mark(name, Stage::Ready);
         self.save()
     }
@@ -415,8 +463,7 @@ impl Space {
 
     /// Refuses `version` when the one in use is as new, whichever version asks.
     pub fn check_newer(&self, version: &Version) -> Result<(), Error> {
-        let current = self.state.current.as_ref().and_then(|name| self.state.find(name));
-        match current.filter(|entry| self.versions.usable(entry) && entry.version >= *version) {
+        match self.versions.in_use_now(&self.state).filter(|entry| entry.version >= *version) {
             Some(entry) => Err(Error::Older(entry.version.clone())),
             None => Ok(()),
         }
@@ -457,14 +504,10 @@ impl Space {
         self.save().inspect_err(|_| self.state = old)
     }
 
-    /// Takes back a download that failed: only what it `made` itself.
-    pub fn take_back(&mut self, name: &str, made: Made) {
-        made.undo();
-        let folder = self.versions.root.join(name);
-        let empty = fs::read_dir(&folder).is_ok_and(|entries| entries.flatten().all(|entry| entry.file_name() == ID));
-        // Otherwise it stays in the list, for the user to look at.
-        if empty && fs::remove_file(folder.join(ID)).and_then(|()| fs::remove_dir(&folder)).is_ok() {
-            self.forget(name);
+    /// Takes back a download that failed. What stays is in the list, for the user to look at.
+    pub fn take_back(&mut self, name: &str, files: &Files) {
+        if let Err(error) = self.versions.alone(name).and_then(|alone| self.clear(name, files, alone)) {
+            log::warn!("{name} stays: {error}");
         }
     }
 
@@ -483,64 +526,64 @@ impl Space {
             return Err(Error::Running);
         }
         let folder = self.versions.root.join(name);
-        // An empty one was cut short before it had an `id`, or after it lost it.
-        let gone = fs::remove_dir(&folder).is_ok()
-            || matches!(folder.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound);
-        if !gone {
-            if !self.versions.is_ours(&entry) {
-                return Err(Error::Unfamiliar(folder));
-            }
-            let alone = self.versions.alone(name)?;
-            let files = match fs::read(folder.join(FILES)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Files::default(),
-                list => serde_json::from_slice(&list?).map_err(io::Error::from)?,
-            };
-            let own = own_files(&folder)?;
-            let app = self.versions.app(name);
-            if let Some(stranger) = files.stranger(&app)? {
-                return Err(Error::Unfamiliar(stranger));
-            }
-            // From here on it is incomplete, also when this is cut short.
-            self.mark(name, Stage::Removing);
-            self.save()?;
-            files.remove(&app)?;
-            if app.is_dir() {
-                fs::remove_dir(&app)?;
-            }
-            drop(alone);
-            // The `id` goes last, so that an interrupted removal can be told from a stranger's folder.
-            for file in own.iter().map(String::as_str).chain([FILES, ID]) {
-                match fs::remove_file(folder.join(file)) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                    _ => {}
-                }
-            }
-            fs::remove_dir(&folder)?;
+        if matches!(folder.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+            self.forget(name);
+            return Ok(());
         }
+        let files = match fs::read(folder.join(FILES)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Error::Unfamiliar(folder)),
+            list => serde_json::from_slice(&list?).map_err(io::Error::from)?,
+        };
+        if !self.versions.is_ours(&entry) {
+            return Err(Error::Unfamiliar(folder));
+        }
+        let alone = self.versions.alone(name)?;
+        // From here on it is incomplete, also when this is cut short.
+        self.mark(name, Stage::Removing);
+        self.save()?;
+        self.clear(name, &files, alone)
+    }
+
+    /// The only place that deletes anything of a version: what is in `files` and unchanged goes, and the rest stays.
+    fn clear(&mut self, name: &str, files: &Files, alone: File) -> Result<(), Error> {
+        let folder = self.versions.root.join(name);
+        let app = self.versions.app(name);
+        let mut left = files.remove(&app)?;
+        if left.is_empty() && app.is_dir() {
+            fs::remove_dir(&app)?;
+        }
+        drop(alone);
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            match entry.file_name().to_str() {
+                Some(APP | FILES | ID) => {}
+                Some(name) if is_note(name, &entry)? => fs::remove_file(entry.path())?,
+                _ => left.push(entry.path()),
+            }
+        }
+        if let Some(stranger) = left.into_iter().next() {
+            return Err(Error::Unfamiliar(stranger));
+        }
+        // The `id` goes last, so that an interrupted removal can be told from a stranger's folder.
+        for file in [FILES, ID] {
+            match fs::remove_file(folder.join(file)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+        }
+        fs::remove_dir(&folder)?;
         self.forget(name);
         Ok(())
     }
 }
 
-/// The files beside `app` that may go before the last two. Fails when there is anything else.
-fn own_files(folder: &Path) -> Result<Vec<String>, Error> {
-    let mut own = Vec::new();
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let name = entry.file_name().into_string().unwrap_or_default();
-        if [APP, FILES, ID].contains(&name.as_str()) {
-            continue;
-        }
-        // An updater that was cut short leaves the last one.
-        let ready = name.strip_prefix(READY).is_some_and(|id| {
-            id.len() == 32 && fs::read_to_string(entry.path()).is_ok_and(|text| text.is_empty() || text == id)
-        });
-        if !entry.file_type()?.is_file() || !(ready || [IN_USE, STARTING].contains(&name.as_str())) {
-            return Err(Error::Unfamiliar(entry.path()));
-        }
-        own.push(name);
-    }
-    Ok(own)
+/// Whether a file beside `app` is one that only the updates use.
+fn is_note(name: &str, entry: &fs::DirEntry) -> io::Result<bool> {
+    // An updater that was cut short leaves this one.
+    let ready = name.strip_prefix(READY).is_some_and(|id| {
+        id.len() == 32 && fs::read_to_string(entry.path()).is_ok_and(|text| text.is_empty() || text == id)
+    });
+    Ok(entry.file_type()?.is_file() && (ready || [IN_USE, STARTING].contains(&name)))
 }
 
 #[cfg(target_os = "linux")]
@@ -608,15 +651,12 @@ mod tests {
 
         /// A complete version made of empty programs.
         fn add(&self, version: &str) -> String {
-            let mut space = self.enter();
-            let name = space.prepare(&version.parse().unwrap()).unwrap();
-            let layout = Layout::of(&self.versions.app(&name));
-            fs::create_dir_all(layout.app.parent().unwrap()).unwrap();
-            for program in [layout.app, layout.updater] {
-                fs::write(program, "").unwrap();
-            }
-            space.finish(&name).unwrap();
-            name
+            let fill = |app: &Path| {
+                let layout = Layout::of(app);
+                fs::create_dir_all(layout.app.parent().unwrap()).unwrap();
+                [layout.app, layout.updater].iter().for_each(|program| fs::write(program, "").unwrap());
+            };
+            self.versions.add_for_test(&version.parse().unwrap(), fill).unwrap()
         }
 
         fn has(&self, name: &str) -> bool {
@@ -666,7 +706,7 @@ mod tests {
         }
         drop(running);
         assert!(names.iter().all(|name| place.has(name)));
-        place.versions.note_start(&names[0]).unwrap();
+        place.versions.begin(&names[0]).unwrap();
         fs::write(place.versions.root.join(&names[0]).join(format!("{READY}{}", "a".repeat(32))), "").unwrap();
         for name in [&names[0], &names[3]] {
             place.versions.remove(name).unwrap();
@@ -677,30 +717,46 @@ mod tests {
     }
 
     #[test]
-    fn a_version_with_anything_else_in_it_stays() {
+    fn what_a_version_did_not_come_with_stays() {
         let place = Place::new();
         for stranger in ["app/courses/demo/note.md", "note.md", "ready-mine", "starting/note.md", "app/changed"] {
-            let mut space = place.enter();
-            let name = space.prepare(&"0.2.0".parse().unwrap()).unwrap();
-            let app = place.versions.app(&name);
-            fs::create_dir_all(&app).unwrap();
-            fs::write(app.join("changed"), "before").unwrap();
-            space.finish(&name).unwrap();
-            drop(space);
+            let fill = |app: &Path| {
+                fs::create_dir_all(app).unwrap();
+                fs::write(app.join("changed"), "before").unwrap();
+                fs::write(app.join("same"), "before").unwrap();
+            };
+            let name = place.versions.add_for_test(&"0.2.0".parse().unwrap(), fill).unwrap();
             let folder = place.versions.root.join(&name);
+            let app = place.versions.app(&name);
             let stranger = match stranger.strip_prefix("app/") {
                 Some(inside) => app.join(inside),
                 None => folder.join(stranger),
             };
             fs::create_dir_all(stranger.parent().unwrap()).unwrap();
             fs::write(&stranger, "使用者的筆記").unwrap();
-            let before = Files::of(&folder).unwrap();
-            assert!(matches!(place.versions.remove(&name), Err(Error::Unfamiliar(_))), "{}", stranger.display());
-            fs::remove_file(folder.join(IN_USE)).unwrap_or_default();
-            let mut after = before.clone();
-            after.0.remove(Path::new(IN_USE));
-            assert_eq!(Files::of(&folder).unwrap(), after, "nothing of it is touched");
+            for _ in 0..2 {
+                let left = place.versions.remove(&name);
+                assert!(matches!(left, Err(Error::Unfamiliar(ref left)) if stranger.starts_with(left)), "{left:?}");
+                assert_eq!(fs::read_to_string(&stranger).unwrap(), "使用者的筆記");
+                assert!(!app.join("same").exists());
+            }
         }
+    }
+
+    #[test]
+    fn a_download_that_was_cut_short_is_shown_and_left_alone() {
+        let place = Place::new();
+        let name = place.enter().prepare(&"0.2.0".parse().unwrap()).unwrap();
+        let app = place.versions.app(&name);
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("half"), "").unwrap();
+        let kept = place.versions.list().unwrap().remove(0);
+        assert_eq!((kept.need, &kept.folder), (Some(Need::Unfinished), &place.versions.root.join(&name)));
+        assert!(matches!(place.versions.remove(&name), Err(Error::Unfamiliar(folder)) if folder == kept.folder));
+        assert!(app.join("half").exists());
+        // The user deletes it.
+        fs::remove_dir_all(kept.folder).unwrap();
+        assert!(place.versions.list().unwrap().is_empty());
     }
 
     #[test]

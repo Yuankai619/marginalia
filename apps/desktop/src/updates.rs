@@ -4,7 +4,10 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
-use marginalia_update::{Error, Hold, Kept, Release, Source, Staged, Versions, install};
+use marginalia_update::{
+    Error, Hold, Kept, Release, Source, Staged, Versions,
+    install::{self, Instead},
+};
 use semver::Version;
 
 use crate::{
@@ -41,8 +44,8 @@ pub struct Updates {
     pub state: State,
     /// The version before is running because the new one did not come up.
     pub rolled_back: bool,
-    /// One that used to work no longer starts, so this one runs in its place.
-    pub gave_up: Option<Version>,
+    /// Why this version runs in place of a newer one.
+    pub instead: Option<Instead>,
     /// The downloaded versions on this computer; `None` until someone has looked.
     pub kept: Option<Vec<Kept>>,
     /// The name of the one being removed.
@@ -69,10 +72,11 @@ pub fn releases_page() -> &'static str {
     RELEASES
 }
 
-/// The app the user installed starts the newest version downloaded since, and is what is left without one. Returns the
-/// version that no longer starts, when this one runs in its place.
-pub fn start_newest(paths: &Paths) -> Option<Version> {
+/// The app the user installed starts the newest version downloaded since, and is what is left without one. Returns why
+/// this one runs in place of a newer one.
+pub fn start_newest(paths: &Paths) -> Option<Instead> {
     let given_up = std::env::var(install::GAVE_UP_VARIABLE).ok().and_then(|version| Version::parse(&version).ok());
+    let given_up = given_up.map(Instead::GaveUp);
     let (Some(versions), Some(install)) = (paths.versions(paths.data.clone()), &paths.install) else {
         return given_up;
     };
@@ -91,7 +95,7 @@ pub fn came_up(paths: &Paths) {
     }
 }
 
-pub fn init(gave_up: Option<Version>, cx: &mut App) {
+pub fn init(instead: Option<Instead>, cx: &mut App) {
     let install = session(cx).read(cx).paths.install.clone();
     // Another address, for trying updates against a local server; the signature has to match all the same.
     let base = std::env::var("MARGINALIA_UPDATE_URL").unwrap_or_else(|_| RELEASES.to_owned());
@@ -99,7 +103,7 @@ pub fn init(gave_up: Option<Version>, cx: &mut App) {
     let updates = cx.new(|cx| Updates {
         state: State::default(),
         rolled_back: std::env::var_os(install::FAILED_VARIABLE).is_some(),
-        gave_up,
+        instead,
         kept: None,
         removing: None,
         refused: None,
@@ -124,6 +128,12 @@ pub fn init(gave_up: Option<Version>, cx: &mut App) {
         }),
     });
     cx.set_global(Shared(updates));
+}
+
+/// The programs' folder that the courses folder in use overlaps with. The courses work, but nothing is updated.
+pub fn courses_in_the_way(cx: &App) -> Option<PathBuf> {
+    let session = session(cx).read(cx);
+    session.paths.in_the_way(&session.courses())
 }
 
 /// Where new versions go; never where the user's data is.
@@ -183,6 +193,10 @@ impl Updates {
         let (Some(source), Some(_), Some(versions)) = (self.source.clone(), &self.install, versions(cx)) else {
             return;
         };
+        if let Some(programs) = courses_in_the_way(cx) {
+            self.state = State::Failed(explain(&Error::Overlap(programs)), Some(release));
+            return cx.notify();
+        }
         self.state = State::Downloading(release.clone(), 0.);
         cx.notify();
         let (sender, mut progress) = tokio::sync::watch::channel(0f32);
@@ -242,7 +256,7 @@ impl Updates {
         }));
     }
 
-    /// Removes the downloaded version `name`. Nothing of it goes when it has anything in it that it did not come with.
+    /// Removes the downloaded version `name`, except for what it did not come with.
     pub fn remove(&mut self, name: String, cx: &mut Context<Self>) {
         let Some(versions) = versions(cx).filter(|_| self.removing.is_none()) else {
             return;
@@ -317,11 +331,13 @@ pub fn report_when_ready(cx: &mut App) {
 fn why_kept(error: Error) -> (String, Option<PathBuf>) {
     let (why, file) = match error {
         Error::Unfamiliar(file) => {
-            ("裡面有不屬於這個版本的檔案，所以整個留著。請先把它搬到別的地方，再移除一次", Some(file))
+            ("裡面有不屬於這個版本的檔案，已經留著。請先把它搬到別的地方，再移除一次", Some(file))
         }
         Error::Running => ("這個版本還開著，關掉之後才能移除", None),
         Error::Busy => ("更新還在進行，請稍後再試", None),
-        Error::Overlap(folder) => ("課程或設定的資料夾和放新版本的資料夾重疊，請先把課程搬出來", Some(folder)),
+        Error::Overlap(folder) => {
+            ("課程或設定的資料夾和放新版本的資料夾重疊，請先把課程移到別的地方，再到「課程資料」重新選擇", Some(folder))
+        }
         Error::Shared(_) => ("放新版本的資料夾可以被別人修改，為了安全沒有動它", None),
         _ => ("沒辦法刪除其中的檔案，請確認權限後再試一次", None),
     };
@@ -337,7 +353,9 @@ fn explain(error: &Error) -> String {
         Error::Damaged(_) => "下載的檔案有損壞，沒有安裝，請再試一次",
         Error::Unusable(_) => "新版本在這台電腦上無法執行，沒有安裝",
         Error::Shared(_) => "放新版本的資料夾可以被別人修改，為了安全沒有安裝，請到下載頁手動安裝",
-        Error::Overlap(_) => "課程或設定的資料夾和放新版本的資料夾重疊，沒有安裝，請先換一個課程資料夾",
+        Error::Overlap(_) => {
+            "課程或設定的資料夾和放新版本的資料夾重疊，沒有安裝。請先把課程移到別的地方，再到設定的「課程資料」重新選擇"
+        }
         Error::Older(_) => "已經有一樣新或更新的版本，沒有安裝。重新開啟 Marginalia 就會用那個版本",
         Error::Running | Error::Unfamiliar(_) => "沒有辦法換成新版本，請重新開啟 Marginalia 再試一次",
         Error::Busy => "另一個更新還在進行，請稍後再試",
