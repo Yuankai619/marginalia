@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: desktop-release-${{ github.ref }}
+  group: desktop-release-${{ github.ref }}-${{ github.sha }}
 
 permissions:
   contents: read
@@ -58,6 +58,8 @@ jobs:
   build:
     needs: [version, reader]
     strategy:
+      # One system that cannot be built does not take the others with it.
+      fail-fast: false
       matrix:
         # The oldest Linux still offered, so that the app also runs on older distributions. No Intel Macs: the speech
         # recognition's onnxruntime has no build for them.
