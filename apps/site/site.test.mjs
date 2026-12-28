@@ -16,7 +16,7 @@ const archives = {
   Windows: "marginalia-desktop-windows-x86_64.zip",
 };
 const downloads = platforms.map(
-  ({ name }) => `${repo}/releases/download/desktop-v0.1.1/${archives[name]}`,
+  ({ name }) => `${repo}/releases/download/desktop-v0.1.2/${archives[name]}`,
 );
 
 const readme = readFileSync(
