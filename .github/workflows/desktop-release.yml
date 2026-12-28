@@ -96,7 +96,7 @@ jobs:
             target/release/marginalia-updater
             target/release/marginalia.exe
             target/release/marginalia-updater.exe
-          key: programs-${{ matrix.os }}-${{ vars.MARGINALIA_UPDATE_KEY }}-${{ hashFiles('Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'crates/**', 'apps/desktop/**', '!apps/desktop/release/**') }}
+          key: programs-${{ matrix.os }}-${{ vars.MARGINALIA_UPDATE_KEY }}-${{ hashFiles('.github/workflows/desktop-release.yml', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'crates/**', 'apps/desktop/**', '!apps/desktop/release/**') }}
       - if: steps.programs.outputs.cache-hit != 'true'
         run: cargo build --release --locked -p marginalia-desktop -p marginalia-update
       - if: github.ref_type != 'tag' && steps.programs.outputs.cache-hit != 'true'
