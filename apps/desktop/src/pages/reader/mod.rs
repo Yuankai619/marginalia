@@ -145,7 +145,7 @@ impl ReaderPage {
             configure(cx, |s| s.show_agent = Some(window.viewport_size().width >= px(1680.)));
         }
         let note_view = cx.new(|_| Markdown::new(Kind::Note, ""));
-        let stage = cx.new(|_| Stage::new());
+        let stage = cx.new(|_| Stage::default());
         let strip = cx.new(|_| TranscriptList::new(true));
         let transcript_view = cx.new(|_| TranscriptList::new(false));
         let transcript_selected =
@@ -308,8 +308,7 @@ impl ReaderPage {
             });
         }
         self.ask = None;
-        let label = picker::name(&slide);
-        self.stage.update(cx, |stage, cx| stage.show(slide.image.clone(), label, cx));
+        self.stage.update(cx, |stage, cx| stage.show(&slide, picker::name(&slide), cx));
         if let Some(position) = self.slides().iter().position(|other| other.index == slide.index) {
             self.film.scroll_to_item(position, ScrollStrategy::Nearest);
         }
@@ -768,11 +767,12 @@ impl ReaderPage {
                         .items_center()
                         .when(!below, |column| column.justify_center())
                         .gap(px(GAP))
-                        .on_prepaint(move |bounds, _, cx| {
+                        .on_prepaint(move |bounds, window, cx| {
                             let _ = measured.update(cx, |page, cx| {
                                 if page.stage_space.size != bounds.size {
                                     page.stage_space = bounds;
-                                    cx.notify();
+                                    // During prepaint a notification won't schedule another frame.
+                                    cx.defer_in(window, |_, _, cx| cx.notify());
                                 }
                             });
                         })
