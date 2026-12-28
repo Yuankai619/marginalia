@@ -73,6 +73,8 @@ pub struct Settings {
     pub dismissed: Vec<String>,
     /// The first-start check was read and closed.
     pub welcomed: bool,
+    /// How to leave the note editor with Tab was said once.
+    pub tab_hint: bool,
     pub check_updates: bool,
     pub window: Option<[f32; 4]>,
 }
@@ -101,6 +103,7 @@ impl Default for Settings {
             pasted: BTreeMap::new(),
             dismissed: Vec::new(),
             welcomed: false,
+            tab_hint: false,
             check_updates: true,
             window: None,
         }

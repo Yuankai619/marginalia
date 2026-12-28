@@ -59,6 +59,7 @@ import { ALERTS, type AlertKind } from "@/lib/remark-notes";
 import type { VideoTime } from "@/lib/types";
 import { cn, errorMessage } from "@/lib/utils";
 import { timestampLabel, timestampLink } from "@/lib/video";
+import { wrap } from "@/lib/wrap";
 
 import {
   composed,
@@ -706,16 +707,3 @@ export function NoteEditor({
 }
 
 /** Surrounds the selection (or `fallback`) with `mark` on both sides, e.g. `**` or `==`. */
-function wrap(view: EditorView, mark: string, fallback: string) {
-  const { from, to } = view.state.selection.main;
-  const selected = view.state.sliceDoc(from, to) || fallback;
-  view.dispatch({
-    changes: { from, to, insert: `${mark}${selected}${mark}` },
-    selection: {
-      anchor: from + mark.length,
-      head: from + mark.length + selected.length,
-    },
-  });
-  view.focus();
-  return true;
-}

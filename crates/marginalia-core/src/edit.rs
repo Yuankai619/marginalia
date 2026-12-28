@@ -70,7 +70,7 @@ pub fn alert(kind: &str) -> (String, Range<usize>) {
 pub const TABLE: (&str, Range<usize>) = ("| 項目 | 說明 |\n| --- | --- |\n| 內容 | 內容 |", 2..8);
 pub const DIAGRAM: &str = "```mermaid\nflowchart LR\n  A[\"開始\"] --> B[\"結束\"]\n```";
 
-fn line_start(doc: &str, at: usize) -> usize {
+pub(crate) fn line_start(doc: &str, at: usize) -> usize {
     doc[..at].rfind('\n').map_or(0, |newline| newline + 1)
 }
 

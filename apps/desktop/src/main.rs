@@ -2,6 +2,13 @@
 //! this app starts and stops itself.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+/// The platform's main modifier with a key.
+macro_rules! main_key {
+    ($key:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
+    };
+}
+
 mod accounts;
 mod agent;
 mod clock;
@@ -111,26 +118,21 @@ fn say_already_running() {
 }
 
 fn bind_keys(cx: &mut App) {
-    /// The platform's main modifier with a key.
-    macro_rules! main {
-        ($key:literal) => {
-            if cfg!(target_os = "macos") { concat!("cmd-", $key) } else { concat!("ctrl-", $key) }
-        };
-    }
     cx.bind_keys([
-        KeyBinding::new(main!("q"), Quit, None),
-        KeyBinding::new(main!("shift-d"), ToggleTheme, None),
+        KeyBinding::new(main_key!("q"), Quit, None),
+        KeyBinding::new(main_key!("shift-d"), ToggleTheme, None),
         KeyBinding::new(if cfg!(target_os = "macos") { "cmd-[" } else { "alt-left" }, GoBack, None),
         KeyBinding::new("space", player::TogglePlay, Some(player::CONTEXT)),
         KeyBinding::new("left", player::Back, Some(player::CONTEXT)),
         KeyBinding::new("right", player::Forward, Some(player::CONTEXT)),
-        KeyBinding::new(main!("s"), editor::Save, Some(editor::CONTEXT)),
+        KeyBinding::new(main_key!("s"), editor::Save, Some(editor::CONTEXT)),
         // Next to the editor's own Ctrl+Y, as on the web.
-        KeyBinding::new(main!("shift-z"), Redo, Some(editor::CONTEXT)),
-        KeyBinding::new(main!("s"), editor::Save, Some(reader::CONTEXT)),
-        KeyBinding::new(main!("b"), editor::Bold, Some(editor::CONTEXT)),
-        KeyBinding::new(main!("shift-h"), editor::Mark, Some(editor::CONTEXT)),
+        KeyBinding::new(main_key!("shift-z"), Redo, Some(editor::CONTEXT)),
+        KeyBinding::new(main_key!("s"), editor::Save, Some(reader::CONTEXT)),
+        KeyBinding::new(main_key!("b"), editor::Bold, Some(editor::CONTEXT)),
+        KeyBinding::new(main_key!("shift-h"), editor::Mark, Some(editor::CONTEXT)),
     ]);
+    editor::keys::bind(cx);
 }
 
 fn window_options(cx: &App) -> WindowOptions {

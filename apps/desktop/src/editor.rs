@@ -1,11 +1,13 @@
 //! Markdown source with a live preview, for notes and exam handouts (apps/web/src/components/notes/NoteEditor.tsx).
 
+pub mod keys;
+
 use std::{ops::Range, path::PathBuf};
 
 use gpui_kit::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, HighlightStyle,
-    IntoElement, ParentElement as _, PathPromptOptions, Pixels, Point, Render, SharedString, Styled as _,
-    StyledImage as _, Subscription, Task, TestSupportExt as _, Window,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement as _, PathPromptOptions, Pixels, Point, Render,
+    SharedString, Styled as _, StyledImage as _, Subscription, Task, TestSupportExt as _, Window,
     assets::IconName,
     component::{
         Disableable as _, ElementExt as _, Icon, Sizable as _,
@@ -90,6 +92,7 @@ pub struct NoteEditor {
     playback: Option<Option<VideoTime>>,
     picker: Option<Entity<SlidePicker>>,
     picking: bool,
+    leaving: keys::Leaving,
     refresh: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -136,6 +139,7 @@ impl NoteEditor {
             playback: None,
             picker: None,
             picking: false,
+            leaving: keys::Leaving::default(),
             refresh: None,
             _subscriptions: vec![subscription],
         };
@@ -242,12 +246,22 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.text(cx);
+        let edit = make(&self.text(cx), self.state.read(cx).selected_range());
+        self.write(edit, false, window, cx);
+    }
+
+    /// One step that undo takes back, with the selection as it was. `reversed` puts the cursor at the selection's start.
+    fn write(&mut self, edit: Edit, reversed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Half a character cannot be replaced.
+        if self.text(cx).get(edit.range.clone()).is_none() {
+            return;
+        }
         self.state.update(cx, |state, cx| {
-            let edit = make(&text, state.selected_range());
+            state.begin_undo_group();
             state.set_selected_range(edit.range, cx);
             state.replace(edit.text, window, cx);
-            state.set_selected_range(edit.select, cx);
+            state.set_selected_range_with_direction(edit.select, reversed, cx);
+            state.end_undo_group();
             state.focus(window, cx);
         });
     }
@@ -357,7 +371,7 @@ impl NoteEditor {
     fn paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let files = pasted_images(item);
         if files.is_empty() {
-            return false;
+            return self.paste_link(item, window, cx);
         }
         self.upload(files, window, cx);
         true
@@ -631,17 +645,20 @@ impl Render for NoteEditor {
         });
         let toolbar = self.toolbar(shown, cx);
         let measured = cx.weak_entity();
-        div()
-            .key_context(CONTEXT)
+        keys::listen(div().key_context(CONTEXT), cx)
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .on_action(cx.listener(|editor, _: &Bold, window, cx| {
-                editor.apply(|doc, selection| edit::wrap(doc, selection, "**", "粗體"), window, cx)
+                if !editor.state.read(cx).is_composing() {
+                    editor.apply(|doc, selection| edit::wrap(doc, selection, "**", "粗體"), window, cx);
+                }
             }))
             .on_action(cx.listener(|editor, _: &Mark, window, cx| {
-                editor.apply(|doc, selection| edit::wrap(doc, selection, "==", "重點"), window, cx)
+                if !editor.state.read(cx).is_composing() {
+                    editor.apply(|doc, selection| edit::wrap(doc, selection, "==", "重點"), window, cx);
+                }
             }))
             .on_action(cx.listener(|_, _: &Save, _, cx| cx.emit(Event::Save)))
             .on_prepaint(move |bounds, window, cx| {
