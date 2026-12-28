@@ -263,7 +263,7 @@ export default function Results() {
     <AppShell
       crumbs={[{ label: "錄製", to: "/record" }, { label: "錄製結果" }]}
       actions={
-        <ButtonLink variant="outline" to="/voiceprints">
+        <ButtonLink variant="outline" size="sm" to="/voiceprints">
           <Fingerprint />
           聲紋庫
         </ButtonLink>
@@ -299,19 +299,26 @@ export default function Results() {
             action={<RetryButton onClick={reload} />}
           />
         ) : recording?.state === "failed" ? (
-          <div role="alert" className="grid justify-items-start gap-4">
-            {recording.mediaUrl && (
-              <a
-                className="text-brand underline"
-                href={recording.mediaUrl}
-                download
-              >
-                下載原始錄製
-              </a>
-            )}
-            <p>{job?.error ?? "處理中斷，錄製檔已保留。"}</p>
-            <Button onClick={retry}>重新處理</Button>
-          </div>
+          <EmptyState
+            tone="error"
+            icon={CircleAlert}
+            title="這次錄製沒有處理完"
+            description={job?.error ?? "處理中斷，錄製檔已保留。"}
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-4 text-sm">
+                <Button onClick={retry}>重新處理</Button>
+                {recording.mediaUrl && (
+                  <a
+                    className="text-brand underline"
+                    href={recording.mediaUrl}
+                    download
+                  >
+                    下載原始錄製
+                  </a>
+                )}
+              </div>
+            }
+          />
         ) : recording?.state === "recording" ? (
           <div className="grid justify-items-start gap-4 text-sm">
             <p>這次錄製還沒有結束，或中途中斷了。</p>
@@ -322,12 +329,20 @@ export default function Results() {
         ) : (
           <div role="status" className="grid gap-3 text-sm">
             <p>{job?.message ?? "正在準備錄製檔"}</p>
-            <progress
-              className="h-2 w-full accent-brand"
-              max={1}
-              value={job?.progress ?? 0}
-            />
-            <p>可先關閉此頁，稍後從錄製紀錄查看。</p>
+            <div
+              role="progressbar"
+              aria-label="處理進度"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round((job?.progress ?? 0) * 100)}
+              className="h-1.5 overflow-hidden rounded-full bg-muted"
+            >
+              <div
+                className="h-full rounded-full bg-brand transition-[width]"
+                style={{ width: `${(job?.progress ?? 0) * 100}%` }}
+              />
+            </div>
+            <p>可以先離開，處理完會在錄製紀錄裡。</p>
           </div>
         )}
       </div>

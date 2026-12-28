@@ -3,6 +3,8 @@ import {
   history,
   historyKeymap,
   indentWithTab,
+  isolateHistory,
+  redo,
 } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
@@ -59,9 +61,9 @@ import { cn, errorMessage } from "@/lib/utils";
 import { timestampLabel, timestampLink } from "@/lib/video";
 
 import {
+  composed,
   fillEnded,
   fillPlaceholder,
-  historyKeysPast,
   keepPlaceholdersWhole,
   wholePlaceholders,
 } from "./upload-placeholders";
@@ -267,6 +269,8 @@ export function NoteEditor({
   const uploads = useRef<AbortController | null>(null);
   // What takes the place of a placeholder whose upload ended: undo, redo or a paste can bring one back after that.
   const ended = useRef(new Map<string, string>());
+  // Where each batch of files being inserted goes on; follows the text as it changes.
+  const places = useRef(new Set<{ at: number | null }>());
   const latest = useRef({ onChange, onSave, uploadImage });
   latest.current = { onChange, onSave, uploadImage };
   const [wide, setWide] = useState(false);
@@ -287,6 +291,9 @@ export function NoteEditor({
   const upload = async (files: File[]) => {
     const editor = view.current;
     if (!editor) return;
+    // Behind the image before it, wherever the user is writing by then and also when that image was undone.
+    const next: { at: number | null } = { at: null };
+    places.current.add(next);
     for (const [index, file] of files.entries()) {
       if (!IMAGE_MIME.has(file.type)) {
         toast.error("只能插入 png、jpg、webp 或 svg 圖片");
@@ -296,19 +303,27 @@ export function NoteEditor({
       const { from, to } = wholePlaceholders(
         editor.state,
         originals,
-        editor.state.selection.main,
+        next.at === null
+          ? editor.state.selection.main
+          : { from: next.at, to: next.at },
       );
+      const { main } = editor.state.selection;
+      const follows = next.at === null || (main.empty && main.head === next.at);
       rememberOriginal(originals, marker, editor.state.sliceDoc(from, to));
       editor.dispatch({
         changes: { from, to, insert: marker },
-        selection: { anchor: from + marker.length },
+        selection: follows ? { anchor: from + marker.length } : undefined,
+        annotations: isolateHistory.of("full"),
       });
-      const finish = (
+      next.at = from + marker.length;
+      const finish = async (
         text: string,
-        select?: { at: number; length: number },
+        caption?: { at: number; length: number },
       ) => {
+        await composed(editor);
+        if (view.current !== editor) return;
         ended.current.set(marker, text);
-        fillPlaceholder(editor, marker, text, select);
+        next.at = fillPlaceholder(editor, marker, text, caption) ?? next.at;
       };
       try {
         const signal = uploads.current?.signal ?? AbortSignal.abort();
@@ -322,18 +337,19 @@ export function NoteEditor({
             .trim() || "圖片";
         const image = `![${caption}](${path})`;
         // The caption is selected to be typed over, except where the next file goes in.
-        finish(
+        await finish(
           image,
           index === files.length - 1
             ? { at: 2, length: caption.length }
-            : { at: image.length, length: 0 },
+            : undefined,
         );
       } catch (error) {
         if (view.current !== editor) return;
-        finish(originals.get(marker) ?? "");
+        await finish(originals.get(marker) ?? "");
         toast.error("圖片上傳失敗", { description: errorMessage(error) });
       }
     }
+    places.current.delete(next);
     if (view.current === editor) editor.focus();
   };
   const uploadRef = useRef(upload);
@@ -363,8 +379,8 @@ export function NoteEditor({
               run: (v) => wrap(v, "==", "重點"),
             },
             ...defaultKeymap,
-            ...historyKeysPast(ended.current),
             ...historyKeymap,
+            { key: "Mod-Shift-z", run: redo, preventDefault: true },
             { key: "Tab", run: tellHowToLeave },
             indentWithTab,
           ]),
@@ -382,8 +398,11 @@ export function NoteEditor({
           keepPlaceholdersWhole(originals),
           EditorView.updateListener.of((update) => {
             if (!update.docChanged) return;
+            for (const next of places.current)
+              if (next.at !== null) next.at = update.changes.mapPos(next.at, 1);
             latest.current.onChange(update.state.doc.toString());
-            queueMicrotask(() => {
+            queueMicrotask(async () => {
+              if (update.view.composing) await composed(update.view);
               if (view.current === update.view)
                 fillEnded(update.view, ended.current);
             });
@@ -420,6 +439,7 @@ export function NoteEditor({
       const doc = withoutUploads(text, originals);
       originals.clear();
       ended.current.clear();
+      places.current.clear();
       if (doc !== text) {
         latest.current.onChange(doc);
         toast("圖片上傳已取消", {

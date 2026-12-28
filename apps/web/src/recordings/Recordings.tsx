@@ -24,8 +24,7 @@ function Pending({ item, refresh }: { item: Recording; refresh: () => void }) {
       force &&
       !(await ask({
         title: "其他裝置的錄製已經停止了嗎？",
-        description:
-          "那台裝置可能仍在離線錄製。繼續後只會保留已傳到伺服器的分段。",
+        description: "那台裝置可能還在離線錄製。繼續後只會保留已經上傳的內容。",
         confirm: "已停止，繼續",
       }))
     )
@@ -34,7 +33,7 @@ function Pending({ item, refresh }: { item: Recording; refresh: () => void }) {
       discard &&
       !(await ask({
         title: `捨棄「${item.title}」？`,
-        description: "這次錄製的所有分段都會刪除，無法復原。",
+        description: "這次錄下的內容會全部刪除，無法復原。",
         confirm: "捨棄",
         danger: true,
       }))
@@ -131,13 +130,21 @@ function DeleteRecording({
   );
 }
 
-function LocalParts({ id, refresh }: { id: string; refresh: () => void }) {
+function LocalParts({
+  id,
+  name,
+  refresh,
+}: {
+  id: string;
+  name: string;
+  refresh: () => void;
+}) {
   const { ask, dialog } = useAsk();
   async function handle(clear: boolean) {
     if (
       clear &&
       !(await ask({
-        title: "清除這台裝置未上傳的分段？",
+        title: `清除${name}還沒上傳的內容？`,
         description: "清除後無法復原。",
         confirm: "清除",
         danger: true,
@@ -162,7 +169,8 @@ function LocalParts({ id, refresh }: { id: string; refresh: () => void }) {
   return (
     <div className="mb-3 grid gap-2 border-y border-border py-3 text-sm">
       <p>
-        錄製 {id.slice(0, 8)} 有分段未上傳。若缺少檔頭，匯出的分段無法單獨播放。
+        {name}
+        還有內容沒上傳，只存在這台裝置。匯出的檔案不一定能直接播放。
       </p>
       <div className="flex gap-2">
         <Button variant="outline" size="sm" onClick={() => handle(false)}>
@@ -211,12 +219,20 @@ export default function Recordings() {
     return () => clearTimeout(timer);
   }, [refresh, items]);
   const busy = (id: string) => local?.held.has(`marginalia-recording-${id}`);
+  // The start of the id is also in the name of the exported file.
+  const nameOf = (id: string) => {
+    const title = items?.find((item) => item.id === id)?.title;
+    if (!title) return `錄製 ${id.slice(0, 8)} `;
+    return items?.some((item) => item.id !== id && item.title === title)
+      ? `「${title}」（${id.slice(0, 8)}）`
+      : `「${title}」`;
+  };
   const titles = new Map(courses.map((c) => [c.id, c.title]));
   return (
     <AppShell
       crumbs={[{ label: "錄製" }]}
       actions={
-        <ButtonLink variant="outline" to="/voiceprints">
+        <ButtonLink variant="outline" size="sm" to="/voiceprints">
           <Fingerprint />
           聲紋庫
         </ButtonLink>
@@ -239,7 +255,12 @@ export default function Recordings() {
           {local?.ids
             .filter((id) => !busy(id))
             .map((id) => (
-              <LocalParts key={id} id={id} refresh={refresh} />
+              <LocalParts
+                key={id}
+                id={id}
+                name={nameOf(id)}
+                refresh={refresh}
+              />
             ))}
           {error ? (
             <EmptyState
@@ -252,9 +273,12 @@ export default function Recordings() {
           ) : !items ? (
             <LoadingState />
           ) : items.length === 0 ? (
-            <p className="border-t border-border py-5 text-sm">
-              還沒有錄製紀錄。
-            </p>
+            <EmptyState
+              icon={FileAudio}
+              title="還沒有錄製紀錄"
+              description="錄完會自動轉成逐字稿，並分出說話者。"
+              className="rounded-[10px] border border-dashed border-border py-12"
+            />
           ) : (
             <ul className="divide-y divide-border border-y border-border">
               {items.map((item) => (
@@ -269,14 +293,18 @@ export default function Recordings() {
                   )}
                   <div className="min-w-32 flex-1 truncate text-sm">
                     <div className="truncate font-medium">{item.title}</div>
-                    <div className="mt-1 truncate text-[0.8125rem] text-muted-foreground">
-                      {new Date(item.createdAt).toLocaleString("zh-TW", {
-                        month: "numeric",
-                        day: "numeric",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })}
-                      　{titles.get(item.course)}
+                    <div className="mt-1 flex gap-3 text-[0.8125rem] text-muted-foreground">
+                      <span className="shrink-0">
+                        {new Date(item.createdAt).toLocaleString("zh-TW", {
+                          month: "numeric",
+                          day: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </span>
+                      <span className="truncate">
+                        {titles.get(item.course)}
+                      </span>
                     </div>
                   </div>
                   {item.state === "recording" ? (

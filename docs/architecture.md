@@ -298,9 +298,11 @@ Every editor (page notes, handout sections) goes through `apps/web/src/lib/draft
   that is still uploading is stored as the text it replaced, also when it was put over another one still uploading.
 - **Moving to another tab.** Only when the first tab is certainly gone: each tab holds a Web Lock for as long as its
   page exists, however busy it is. No timeouts. Without Web Locks (plain http from another device) nobody can tell, so
-  the text is offered as a copy; the original is removed once that copy is saved, unless it was typed on since.
+  the text is offered as a copy; the original is removed once that copy is saved, unless it was typed on since. A first
+  tab that turns out to be open stores what it shows again as soon as it sees the removal.
 - **Replacing.** Saving names the version it was written on, and a conflict is always the user's choice. Text given up
-  there can be brought back only while nothing newer has been typed in its place.
+  there can be brought back only while nothing newer has been typed in its place. Unsaved text of a handout section that
+  is gone (the handout was generated again with fewer) moves to a new last section, which is saved like any other.
 
 Mock exam answers and the exam setup form are also kept under the exam's `uid`.
 

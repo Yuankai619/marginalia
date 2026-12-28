@@ -268,9 +268,8 @@ export function Recorder({
         {source && <Preview source={source} />}
         {!started && screen && (
           <p className="text-[0.8125rem] leading-6">
-            請選會議分頁並勾選「分享分頁音訊」。若 macOS 或 Firefox
-            收不到聲音，改用 Chrome 或 Edge
-            分享會議分頁，播放聲音確認音量表有反應。
+            分享時選會議所在的分頁，並勾選「分享分頁音訊」。macOS 或 Firefox
+            收不到聲音時，改用 Chrome 或 Edge。
           </p>
         )}
         {!started && source?.display && !source.system && (
@@ -320,7 +319,9 @@ export function Recorder({
           <div className="grid gap-3">
             <p className="text-[0.8125rem]">
               錄製前請先取得所有參與者同意。
-              {source ? "請試說一句，確認收到聲音。" : ""}
+              {source
+                ? "請試說一句，確認收到聲音。"
+                : "測試沒問題就能開始錄製。"}
             </p>
             {source ? (
               <div className="flex flex-wrap justify-end gap-2">
