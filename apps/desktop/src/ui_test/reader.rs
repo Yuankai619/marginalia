@@ -58,7 +58,10 @@ fn a_bad_pdf_offers_conversion_again_without_starting_the_note_pipeline(cx: &mut
     let (mut driver, _) = open(dir.path(), cx);
     driver.act(|window, cx| go(reader_page(1), window, cx));
     driver.click("convert");
-    driver.until("retry for a malformed PDF", |window, _| window.try_find("retry-conversion"));
+    let id = driver.until("retry for a malformed PDF", |window, cx| {
+        let id = crate::session::session(cx).read(cx).jobs.keys().next()?.clone();
+        window.try_find(gpui_kit::SharedString::from(format!("retry-job-{id}"))).map(|_| id)
+    });
     driver.act(|_, cx| {
         let jobs = &crate::session::session(cx).read(cx).jobs;
         assert_eq!(jobs.len(), 1);
@@ -66,6 +69,8 @@ fn a_bad_pdf_offers_conversion_again_without_starting_the_note_pipeline(cx: &mut
         assert_eq!(job.kind, "render");
         assert_eq!(job.params["decks"], serde_json::json!(["ch1"]));
     });
+    driver.click(gpui_kit::SharedString::from(format!("close-job-{id}")));
+    driver.until("convert after dismissing the error", |window, _| window.try_find("convert"));
     driver.close();
 }
 
