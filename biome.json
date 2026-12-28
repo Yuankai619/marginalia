@@ -21,7 +21,10 @@
       "apps/site/*.mjs",
       "apps/site/package.json",
       "apps/site/assets/*.js",
-      "apps/site/assets/*.css"
+      "apps/site/assets/*.css",
+      "apps/site/demo/*.ts",
+      "apps/site/demo/*.tsx",
+      "apps/site/media/*.mjs"
     ]
   }
 }
