@@ -24,7 +24,7 @@ fn play(program: &Path) {
     };
     if act == "installed" {
         let app = Layout::of(&place.join("installed"));
-        assert_eq!(app.app, program);
+        assert_eq!(app.app, program.canonicalize().unwrap());
         start_newest(&versions(&place), &version.parse().unwrap(), &place.join("installed"));
     }
     let failed = if std::env::var_os(FAILED_VARIABLE).is_some() { " again" } else { "" };
