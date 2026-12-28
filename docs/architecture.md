@@ -32,6 +32,9 @@ apps/web/                 Vite + React 19 + TS + Tailwind 4 + shadcn (same stack
 apps/desktop/             desktop app, Rust + GPUI (desktop.md)
 crates/                   its parts without a UI: backend process, API client, media, updates
 apps/site/                Static bilingual product site for GitHub Pages. Never exports courses.
+  demo/                   The playable demo: apps/web's own pages, with the API, recording and router answered from
+                          memory. `vite.config.mjs` lists every module it swaps.
+  media/                  Scripts that draw the demo's slides and recordings, and take the site's pictures from it.
 server/                   Python 3.12, uv
   marginalia/
     config.py store.py    paths, on-disk layout helpers (read store.py docstring first)
