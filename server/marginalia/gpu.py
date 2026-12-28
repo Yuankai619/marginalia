@@ -9,7 +9,6 @@ whether it is waiting, loading or decoding.
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import multiprocessing
 import os
@@ -40,6 +39,8 @@ class WorkFailed(RuntimeError):
 
 @contextmanager
 def _exclusive(on_wait: Callable[[], None]) -> Iterator[None]:
+    import fcntl  # here because Windows, where the desktop app imports this module, does not have it
+
     path = Path(os.environ.get("MARGINALIA_GPU_LOCK") or Path(tempfile.gettempdir()) / f"marginalia-gpu-{os.getuid()}.lock")
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     waiting = False

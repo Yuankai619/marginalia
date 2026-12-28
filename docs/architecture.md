@@ -15,6 +15,11 @@ with the whole course as context.
 | Agent chat / generation | yes | hidden |
 | Video | served from `courses/<c>/materials` with Range support | `course.json` `videoUrls[<video>]` if set, else timestamps show as text |
 
+A third way to run it is the desktop app (`apps/desktop`, Rust + GPUI): the local mode's features and the same data on
+disk, over a backend it starts itself with `python -m marginalia desktop`. That backend takes a random port on
+127.0.0.1 and requires `Authorization: Bearer <token>` on every request; the HTTP API below is otherwise the same.
+See [desktop.md](desktop.md), and [desktop-parity.md](desktop-parity.md) when changing a feature of either app.
+
 The frontend picks its data adapter from `import.meta.env.VITE_MARGINALIA_MODE` (`local` | `static`).
 
 A private server (`deploy/`) runs the local mode as one container: FastAPI also serves a `VITE_MARGINALIA_MODE=local`
@@ -24,6 +29,8 @@ build, behind the login described in [Private server](#private-server).
 
 ```
 apps/web/                 Vite + React 19 + TS + Tailwind 4 + shadcn (same stack as open-slide)
+apps/desktop/             desktop app, Rust + GPUI (desktop.md)
+crates/                   its parts without a UI: backend process, API client, media, updates
 apps/site/                Static bilingual product site for GitHub Pages. Never exports courses.
 server/                   Python 3.12, uv
   marginalia/
@@ -31,6 +38,8 @@ server/                   Python 3.12, uv
     ingest.py             scan materials/, unpack zips, register decks + videos
     slides.py             pptx/pdf -> PDF -> webp slides + per-slide text
     media.py              ffmpeg helpers
+    names.py              path names from outside, judged as text before any lookup (rules in its docstring)
+    programs.py           finds the programs above and the model CLIs, and where they run (rules in its docstring)
     transcribe.py         faster-whisper, local, multilingual (en + zh)
     align.py              which slide is on screen when (frame matching + Viterbi)
     pipeline.py           scan -> render -> align -> transcribe -> generate -> review, as a job
@@ -42,9 +51,10 @@ server/                   Python 3.12, uv
     agents/               chat: Q&A, interview, on-demand review (streaming)
     jobs.py               background job runner + progress events
     api.py                FastAPI app
+    desktop.py            the same app for the desktop: token over stdin, random port, ends with its parent
     auth.py webapp.py     private server only: login, serving the built web app
     disk.py gpu.py        private server only: disk reserve for uploads, Whisper on a shared GPU
-    reader.py             private server only: prebuilt static reader for exports, instead of Node.js
+    reader.py             prebuilt static reader for exports, instead of Node.js (private server and desktop app)
     cancel.py             lets code deep inside a job notice that the job was cancelled
     export.py             static export used by `pnpm build`
     cli.py                `uv run marginalia <cmd>`
@@ -66,6 +76,10 @@ See the docstring at the top of `server/marginalia/store.py`. Key points:
 - `store.py` 集中驗證 deck/video id 為單一 slug（字母、數字、底線、連字號，不能以連字號開頭）；
   來源必須使用相對路徑，解析 symlink 後仍在該課程的 `materials/`。輸出與讀取路徑在操作前解析，
   必須留在課程的對應 `generated/`、`notes/`、`chats/` 根目錄。
+- 從外面來的路徑名稱（ZIP 成員、上傳的資料夾、助教要讀的檔案、閱讀器清單）先由 `names.relative` 只看文字判斷：絕對路徑、
+  磁碟代號、UNC、反斜線、`..` 和 Windows 保留名稱一律拒絕，三個系統用同一套規則。通過後才碰檔案系統，因為在 Windows
+  光是解析 `//host/share` 就會連到那台主機。`confined_path` 也先確認磁碟或主機和根目錄相同、沒有 `..`，才解析路徑。
+  已經在磁碟上的檔名（manifest 的 `source`、`/files`）只走後者，因為 Linux 允許的檔名比較多。
 - manifest 的素材項目新增 `mtimeNs`，與 `size` 一起判斷來源是否更新；mtime 推測的 `date` 只用於
   對齊的軟性 prior，不排除未來日期的簡報。取樣影格等比縮放並補黑邊至 384×216，裁框採候選簡報的
   實際 `width/height`，未知比例時保留亮框。
@@ -212,6 +226,7 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/health` | | `{mode:"local", version, login:bool}`; `login` says whether this backend requires signing in |
+| POST / DELETE | `/api/desktop/pause` | | 204; desktop backend only. POST: nothing new starts until DELETE, 409 (changing nothing) while a job, a save or an answer is under way, or any recording is still in state `recording`, also when `active` is false |
 | GET | `/api/courses` | | `[{id,title,subtitle,deckCount,videoCount,updatedAt}]` |
 | POST | `/api/courses` | `{id?, title}` | course; 409 when another course has this title. Without `id`, a taken slug gets a number |
 | GET | `/api/courses/{c}` | | `{info, decks:[deck], videos:[video], status}`; each deck adds `noteCount` and `stale` (its pictures are from an older file), each video `transcriptStatus: "done"|"pending"` |
@@ -248,8 +263,8 @@ steps:[{name,state,progress,message}], createdAt, startedAt?, finishedAt?, error
 Job kinds: `pipeline` (everything for the given decks; `options.review: true` runs the note checks at the end),
 `scan`, `render`, `align`, `transcribe`, `generate`, `review`, `exam` (see Exam prep), `recording` (see Local
 recording) and `export` (builds the static reader for this course into one ZIP per job; it needs Node.js and the
-installed web packages, and never touches `apps/web/dist`). Export options: `version` and `videoUrls` as the user saw
-them (required, see Confirmed export), `base` (default `/`) and
+installed web packages, or a reader built beforehand, see Export without Node.js, and never touches
+`apps/web/dist`). Export options: `version` and `videoUrls` as the user saw them (required, see Confirmed export), `base` (default `/`) and
 `exclude: {transcripts, speakerNotes, edited, editedSections, exams:[id]}`; unknown keys are a 422.
 `error` is written for the user: `errors.JobError` messages pass through, anything else becomes a generic sentence
 and the traceback goes to the server log. A full disk is a 507 on any route.
@@ -656,8 +671,9 @@ dist/files/<c>/exams/<e>/handout/assets/*   referenced handout images, revalidat
 
 ## Private server
 
-`deploy/README.md` covers operation. Every feature here is off unless its variable is set, so `pnpm dev` and the
-desktop app behave as before.
+`deploy/README.md` covers operation. Every feature here is off unless its variable is set, so `pnpm dev`
+behaves as before. The desktop app drops these variables before it starts its backend, and sets only
+`MARGINALIA_STATIC_DIST`.
 
 | Variable | Effect |
 | --- | --- |
@@ -734,9 +750,11 @@ That leaves the shared card to Whisper.
 
 ### Export without Node.js
 
-The image has no Node.js. It holds a second web build in static mode whose address is the placeholder
+The image and the desktop app have no Node.js. Each holds a web build in static mode whose address is the placeholder
 `/__MARGINALIA_BASE__/`. `reader.install(out, base)` copies it to `out`, writes the real address into the HTML,
-JavaScript and CSS, and returns True. It returns False when `MARGINALIA_STATIC_DIST` is unset; the `export` job then runs Vite.
+JavaScript, CSS and JSON, and returns True. Only the files listed in its `files.json` (`{"files": ["index.html", …]}`,
+written after the build by `scripts/list-files.mjs`) are copied. A reader that has no list, already holds `data/` or
+`files/`, overlaps the courses, or lists anything missing or behind a link is refused, and the export fails. It returns False when `MARGINALIA_STATIC_DIST` is unset; the `export` job then runs Vite.
 
 ## LLM usage rule
 
@@ -817,7 +835,8 @@ The common fields below include nullable `video`, `mediaUrl` and `job`.
   after restarting a capture device. Finalize the available prefix and start a new recording.
 - Keep a persistent FIFO on the client until each PUT succeeds. Retry the same bytes at the
   same index after a lost response. While recording, duplicates with identical contents are
-  idempotent. Conflicting bytes, gaps and finish counts differing from `nextChunk` return 409.
+  idempotent. Conflicting bytes, gaps and finish counts differing from `nextChunk` return 409. So does
+  every chunk while an update has paused the desktop backend: nothing was stored, send the same part again later.
   A chunk write failure returns 507. Keep the bytes, report the disk error and retry after
   freeing space. On 404/409 stop automatic retries, explain the conflict and offer export of
   local bytes even if the server no longer lists this id. Such a tail may lack a header.

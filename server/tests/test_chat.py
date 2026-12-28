@@ -7,10 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from marginalia import config
+from marginalia import config, programs
 from marginalia.agents import chat, codex_chat
 from marginalia.llm import claude
 from marginalia.store import Course, read_json
+
+
+def test_claude_does_not_work_in_the_course():
+    assert claude._options(claude.Call("question")).cwd == str(programs.CWD)
 
 
 def test_claude_read_permissions_confine_all_tools(tmp_path):
@@ -21,7 +25,7 @@ def test_claude_read_permissions_confine_all_tools(tmp_path):
     outside.write_text("outside")
     (root / "escape.md").symlink_to(outside)
     call = claude.Call(
-        "question", cwd=root, tools=["Read", "Grep", "Glob"], read_root=root
+        "question", tools=["Read", "Grep", "Glob"], read_root=root
     )
     options = claude._options(call)
     assert options.allowed_tools == []
@@ -44,15 +48,18 @@ def test_claude_read_permissions_confine_all_tools(tmp_path):
             hook = options.hooks["PreToolUse"][0].hooks[0]
             result = await hook({"tool_name": name, "tool_input": data}, None, None)
             assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert (
-            await options.can_use_tool("Read", {"file_path": "note.md"}, None)
-        ).behavior == "allow"
+        # Claude itself works somewhere else, so it is handed the full path.
+        allowed = await options.can_use_tool("Read", {"file_path": "note.md"}, None)
+        assert allowed.behavior == "allow"
+        assert allowed.updated_input == {"file_path": str(root / "note.md")}
         (root / "escape.md").unlink()
         for name, data in [
             ("Grep", {"pattern": "fixture"}),
             ("Glob", {"pattern": "**/*.md"}),
         ]:
-            assert (await options.can_use_tool(name, data, None)).behavior == "allow"
+            allowed = await options.can_use_tool(name, data, None)
+            assert allowed.behavior == "allow"
+            assert allowed.updated_input == {**data, "path": str(root)}
         (root / "alias").symlink_to(tmp_path, target_is_directory=True)
         assert (
             await options.can_use_tool("Glob", {"pattern": "**/*"}, None)
@@ -62,7 +69,7 @@ def test_claude_read_permissions_confine_all_tools(tmp_path):
 
 
 def setup_codex(tmp_path, monkeypatch):
-    monkeypatch.setattr(codex_chat.shutil, "which", lambda name: "/fixture/codex")
+    monkeypatch.setattr(codex_chat.programs, "find", lambda name: "/fixture/codex")
     home = tmp_path / "home"
     account = home / ".codex-test"
     account.mkdir(parents=True)

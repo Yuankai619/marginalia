@@ -7,11 +7,13 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json apps/web/
 RUN pnpm install --frozen-lockfile --filter @marginalia/web
 COPY apps/web apps/web
+COPY scripts/list-files.mjs scripts/
 # One build talks to the backend. The other is the read-only reader for exported courses, made for a placeholder
-# address that server/marginalia/reader.py replaces, so the image needs no Node.js.
+# address that server/marginalia/reader.py replaces, so the image needs no Node.js. Exports copy only the listed files.
 RUN cd apps/web && pnpm exec tsc -b \
     && VITE_MARGINALIA_MODE=local pnpm exec vite build \
-    && VITE_MARGINALIA_MODE=static VITE_BASE_PATH=/__MARGINALIA_BASE__/ pnpm exec vite build --outDir dist-static
+    && VITE_MARGINALIA_MODE=static VITE_BASE_PATH=/__MARGINALIA_BASE__/ pnpm exec vite build --outDir dist-static \
+    && node /src/scripts/list-files.mjs dist-static
 
 FROM ghcr.io/astral-sh/uv:0.13.3-python3.12-trixie-slim@sha256:717e09370920d9f72cffdb55584c237bbb97ae0a50f9f483b4f736af17c92018 AS server
 ENV UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECODE=1

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -47,6 +48,16 @@ def test_html_file_is_downloaded(tmp_path, monkeypatch):
     response = client.get(f"/files/{course.id}/materials/unsafe.html")
     assert response.headers["content-disposition"].startswith("attachment;")
     assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_svg_with_a_chinese_name_is_served(tmp_path, monkeypatch):
+    course = make_course(tmp_path, monkeypatch)
+    (course.materials / "狀態圖.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+    client = TestClient(create_app(JobRunner()))
+    response = client.get(f"/files/{course.id}/materials/狀態圖.svg")
+    assert response.status_code == 200
+    assert response.headers["content-disposition"].startswith("attachment;")
+    assert "default-src 'none'" in response.headers["content-security-policy"]
 
 
 def test_video_suffix_range(tmp_path, monkeypatch):
@@ -476,6 +487,7 @@ def test_store_validation_errors_are_http_errors(tmp_path, monkeypatch):
         )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no directory descriptors to pin")
 @pytest.mark.parametrize("when", ["before-pin", "after-pin"])
 @pytest.mark.parametrize("folder", ["drop", "drop/nested"])
 @pytest.mark.parametrize("ancestor", ["drop", "materials"])

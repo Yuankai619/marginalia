@@ -1,0 +1,15 @@
+[package]
+name = "marginalia-media"
+description = "Plays lecture recordings: ffmpeg decodes, the sound card keeps the time"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cpal = "=0.18.2"
+log.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

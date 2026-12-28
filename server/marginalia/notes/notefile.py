@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import re
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -84,12 +84,31 @@ def locked(path: Path) -> Iterator[None]:
     notes folder itself, so no lock file lands among the user's notes. Held only around disk access, never across a
     model call."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path.parent, os.O_RDONLY)
+    if os.name == "posix":
+        import fcntl
+
+        fd = os.open(path.parent, os.O_RDONLY)
+        lock = lambda: fcntl.flock(fd, fcntl.LOCK_EX)
+    else:
+        # Windows cannot lock a folder: lock a file named after it in the temporary directory.
+        import msvcrt
+
+        name = hashlib.sha256(str(path.parent.resolve()).encode()).hexdigest()[:32]
+        fd = os.open(os.path.join(tempfile.gettempdir(), f"marginalia-{name}.lock"), os.O_RDWR | os.O_CREAT)
+        lock = lambda: _wait_lock(msvcrt, fd)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock()
         yield
     finally:
         os.close(fd)  # closing releases the lock
+
+
+def _wait_lock(msvcrt, fd: int) -> None:
+    while True:
+        try:
+            return msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # gives up with OSError after ten tries, one a second
+        except OSError:
+            continue
 
 
 def commit(path: Path, meta: dict, body: str, expected: str | None, force: bool = False) -> bool:

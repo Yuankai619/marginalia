@@ -16,7 +16,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-from . import config, media, trash
+from . import config, media, names, trash
 from .store import Course, confined_path, move_output, slugify
 
 log = logging.getLogger(__name__)
@@ -35,8 +35,13 @@ def zip_problem(file) -> str | None:
                 return "ZIP 檔有損壞，請重新下載或壓縮一次"
     except (zipfile.BadZipFile, zlib.error, RuntimeError, OSError, EOFError, NotImplementedError):
         return "ZIP 檔打不開，可能沒有下載完整"
-    names = [Path(m.filename) for m in members if not m.is_dir()]
-    if not any(p.suffix.lower() in MATERIAL_EXTS and not any(part.startswith(".") for part in p.parts) for p in names):
+    try:
+        for member in members:
+            names.relative(member.orig_filename)
+    except ValueError:
+        return "ZIP 檔裡有不安全的檔案路徑，請重新壓縮一次"
+    paths = [Path(m.filename) for m in members if not m.is_dir()]
+    if not any(p.suffix.lower() in MATERIAL_EXTS and not any(part.startswith(".") for part in p.parts) for p in paths):
         return "ZIP 檔裡沒有投影片或錄影"
     return None
 
@@ -62,11 +67,13 @@ def natural_key(s: str):
 
 
 def _safe_extract(zf: zipfile.ZipFile, dest: Path) -> None:
-    root = dest.resolve()
     for member in zf.infolist():
-        target = (dest / member.filename).resolve()
-        if Path(member.filename).is_absolute() or not target.is_relative_to(root):
-            raise RuntimeError(f"zip 內有不安全的路徑：{member.filename}")
+        try:
+            # As it is in the archive: on Windows `filename` has had its backslashes replaced.
+            names.relative(member.orig_filename)
+            confined_path(dest, dest / member.filename)
+        except ValueError as exc:
+            raise RuntimeError(f"unsafe path in the ZIP: {member.orig_filename!r}") from exc
     zf.extractall(dest)
 
 
@@ -145,7 +152,7 @@ def _scan(course: Course, titles: dict[str, str]) -> dict:
             files.append(path)
     for p in sorted(files, key=lambda p: natural_key(p.name)):
         ext = p.suffix.lower()
-        rel = str(p.relative_to(course.dir))
+        rel = p.relative_to(course.dir).as_posix()
         p = course.source_path(rel)
         prev = old_by_src.get(rel, {})
         fresh = {} if prev else moved.get(slugify(p.stem), {})  # the same file in another folder keeps its settings

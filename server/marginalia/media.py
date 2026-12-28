@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
-import shutil
+import os
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
 
+from . import programs
 from .store import atomic_output
 
 
 def ffmpeg_exe() -> str:
-    found = shutil.which("ffmpeg")
+    found = programs.find("ffmpeg")
     if found:
         return found
     import imageio_ffmpeg
 
-    return imageio_ffmpeg.get_ffmpeg_exe()
+    bundled = imageio_ffmpeg.get_ffmpeg_exe()
+    if not os.path.isabs(bundled):  # it falls back to the bare name
+        raise RuntimeError("no ffmpeg")
+    return bundled
 
 
 def duration(path: Path) -> float:
@@ -36,7 +40,7 @@ def extract_audio(video: Path, out_wav: Path, *, root: Path) -> Path:
     with atomic_output(out_wav, root=root) as audio:
         subprocess.run(
             [ffmpeg_exe(), "-loglevel", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"],
-            stdout=audio, check=True,
+            stdout=audio, check=True, cwd=programs.CWD,
         )
     return out_wav
 
@@ -53,6 +57,7 @@ def sample_frames(video: Path, every: float = 2.0, width: int = 384, height: int
             "-f", "rawvideo", "-",
         ],
         stdout=subprocess.PIPE,
+        cwd=programs.CWD,
     )
     size = width * height
     i = 0
@@ -79,6 +84,6 @@ def frame_at(video: Path, seconds: float, out: Path, width: int = 960) -> Path:
         subprocess.run(
             [ffmpeg_exe(), "-loglevel", "error", "-ss", f"{seconds:.2f}", "-i", str(video),
              "-frames:v", "1", "-vf", f"scale={width}:-2", "-c:v", codec, "-f", "image2pipe", "pipe:1"],
-            stdout=output, check=True,
+            stdout=output, check=True, cwd=programs.CWD,
         )
     return out

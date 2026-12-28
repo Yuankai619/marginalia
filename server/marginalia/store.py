@@ -35,7 +35,7 @@ from threading import RLock
 from typing import Any, BinaryIO
 from weakref import WeakValueDictionary
 
-from . import config
+from . import config, names
 
 
 def slugify(name: str) -> str:
@@ -43,7 +43,8 @@ def slugify(name: str) -> str:
     name = re.sub(r"\.[A-Za-z0-9]+$", "", name)
     name = name.replace("&", " and ")
     s = re.sub(r"[^\w]+", "-", name.lower(), flags=re.UNICODE).strip("-_")
-    return re.sub(r"-{2,}", "-", s) or "untitled"
+    s = re.sub(r"-{2,}", "-", s) or "untitled"
+    return f"{s}-1" if names.reserved(s) else s
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -142,6 +143,17 @@ def unlink_output(path: Path) -> None:
         pass
 
 
+def read_pinned(path: Path) -> bytes | None:
+    """The file's bytes, None when absent; refuses a symlink anywhere on the way."""
+    try:
+        with _directory_fd(path.parent, create=False) as directory:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(fd, "rb") as source:
+                return source.read()
+    except FileNotFoundError:
+        return None
+
+
 def move_output(source: Path, target: Path) -> None:
     """Rename a file or folder through pinned parent directories. Never replaces anything and needs no free space."""
     with _directory_fd(source.parent, create=False) as src, _directory_fd(target.parent) as dst:
@@ -152,6 +164,15 @@ def move_output(source: Path, target: Path) -> None:
         else:
             raise FileExistsError(target.name)
 
+
+if os.name != "posix":  # Windows has no directory descriptors
+    from . import store_portable
+
+    atomic_output = store_portable.atomic_output
+    exclusive_output = store_portable.exclusive_output
+    move_output = store_portable.move_output
+    read_pinned = store_portable.read_pinned
+    unlink_output = store_portable.unlink_output
 
 
 def slide_name(index: int) -> str:
@@ -167,6 +188,7 @@ def validate_id(value: str) -> str:
 
 
 def confined_path(root: Path, path: Path) -> Path:
+    names.check_below(root, path)
     resolved = path.resolve()
     if not resolved.is_relative_to(root.resolve()):
         raise ValueError(f"路徑超出允許範圍：{path}")
@@ -203,7 +225,8 @@ class Course:
         return confined_path(root, self.dir.joinpath(*parts))
 
     def source_path(self, source: str) -> Path:
-        if Path(source).is_absolute():
+        # Not `names.relative`: this is what a scan found on the disk, and Linux allows more names than Windows.
+        if Path(source).anchor:
             raise ValueError(f"來源必須是相對路徑：{source}")
         return confined_path(self.materials, self.dir / source)
 

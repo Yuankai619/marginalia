@@ -543,6 +543,19 @@ def test_old_trash_is_purged_on_the_next_delete(client, courses):
     assert [e["title"] for e in client.get("/api/trash").json()] == ["new"]
 
 
+def test_a_conflict_shows_a_note_with_a_plain_date(client):
+    """YAML reads an unquoted `updatedAt: 2026-01-02` as a date, which plain JSON cannot hold."""
+    create(client, "demo")
+    course = Course("demo")
+    course.save_manifest({"decks": [{"id": "a", "title": "a", "source": "materials/a.pdf"}], "videos": []})
+    path = course.note_path("a", 1)
+    path.parent.mkdir(parents=True)
+    path.write_text("---\nstatus: draft\nupdatedAt: 2026-01-02\n---\n甲\n", "utf-8")
+    late = client.put("/api/courses/demo/decks/a/notes/1", json={"markdown": "乙", "version": "old"})
+    assert late.status_code == 409
+    assert late.json()["current"]["meta"]["updatedAt"] == "2026-01-02"
+
+
 def test_correcting_a_segment_replaces_the_automatic_match(client):
     create(client, "demo")
     course = Course("demo")

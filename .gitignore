@@ -11,3 +11,7 @@ __pycache__/
 *.pyc
 .DS_Store
 .env*
+
+# Rust build output and the desktop app's packed reader
+/target/
+/apps/web/dist-reader/

@@ -27,6 +27,7 @@ from claude_agent_sdk import (
     query,
 )
 
+from .. import names, programs
 from ..course_access import check_tree, confined
 
 
@@ -37,7 +38,6 @@ class Call:
     images: list[Path] = field(default_factory=list)
     model: str = "sonnet"
     effort: str | None = None
-    cwd: Path | None = None
     tools: list[str] = field(
         default_factory=list
     )  # e.g. ["Read", "Grep"] for read-only course access
@@ -61,29 +61,36 @@ def _env() -> dict[str, str]:
     return env
 
 
-def _read_target(root: Path, name: str, data: dict) -> None:
+def _read_target(root: Path, name: str, data: dict) -> dict:
+    """The input with its path in full, once that is certain to be inside `root`."""
     if name not in {"Read", "Grep", "Glob"}:
         raise ValueError("不允許的工具")
-    value = data.get("file_path") if name == "Read" else data.get("path", ".")
+    key = "file_path" if name == "Read" else "path"
+    value = data.get(key) if name == "Read" else data.get(key, ".")
     if not isinstance(value, str) or not value:
         raise ValueError("缺少讀取路徑")
-    path = confined(root / Path(value).expanduser(), root)
+    path = Path(value)
+    if path.anchor:
+        # The model also uses the full paths it was given. Compared as text; ValueError when it is elsewhere.
+        value = path.relative_to(root).as_posix()
+    path = confined(root / names.relative(value), root)
     if name in {"Grep", "Glob"}:
         pattern = data.get("pattern" if name == "Glob" else "glob", "")
         if (
             not isinstance(pattern, str)
-            or ".." in Path(pattern).parts
-            or Path(pattern).is_absolute()
         ):
             raise ValueError("搜尋範圍不正確")
+        names.relative(pattern)
         check_tree(path, root)
+    return {**data, key: str(path)}
 
 
 def _options(c: Call) -> ClaudeAgentOptions:
     opts = {
         "system_prompt": c.system or None,
         "model": c.model,
-        "cwd": str(c.cwd) if c.cwd else None,
+        # Never the course: settings a program looks for where it works must not come from uploaded files.
+        "cwd": str(programs.CWD),
         "tools": c.tools,
         "allowed_tools": [] if c.read_root else c.tools,
         "disallowed_tools": [
@@ -107,10 +114,10 @@ def _options(c: Call) -> ClaudeAgentOptions:
         async def permission(name, data, context):
             del context
             try:
-                _read_target(c.read_root, name, data)
+                target = _read_target(c.read_root, name, data)
             except (ValueError, TypeError):
                 return PermissionResultDeny(message="只允許讀取這門課的資料")
-            return PermissionResultAllow()
+            return PermissionResultAllow(updated_input=target)
 
         async def before_tool(data, tool_use_id, context):
             result = await permission(data["tool_name"], data["tool_input"], context)
@@ -119,6 +126,7 @@ def _options(c: Call) -> ClaudeAgentOptions:
                     "hookEventName": "PreToolUse",
                     "permissionDecision": result.behavior,
                     "permissionDecisionReason": "課程資料讀取邊界",
+                    **({"updatedInput": result.updated_input} if result.behavior == "allow" else {}),
                 }
             }
 

@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import align, cancel, config, ingest, slides, transcribe
+from . import activity, align, cancel, config, ingest, slides, transcribe
 from .course_access import check_course
 from .errors import JobError
 from .store import Course, list_courses, read_json, write_json
@@ -90,12 +90,17 @@ class JobRunner:
             (j.copy() for j in jobs), key=lambda j: j["createdAt"], reverse=True
         )
 
+    def busy(self) -> str | None:
+        """Says so when a job waits or runs."""
+        return "還有工作在進行" if any(j["state"] in {"queued", "running"} for j in self.jobs.values()) else None
+
     def get(self, job_id: str) -> Job | None:
         job = self.jobs.get(job_id)
         return job.copy() if job else None
 
     async def create(self, course: Course, kind: str, **params: Any) -> Job:
         check_course(course)
+        activity.check_open()
         if kind not in {
             "pipeline",
             "scan",

@@ -2,7 +2,7 @@ import zipfile
 
 import pytest
 
-from marginalia import align, cli, ingest, slides, transcribe
+from marginalia import align, cli, config, ingest, slides, transcribe
 from marginalia.store import Course, unlink_output, write_json
 
 
@@ -167,3 +167,12 @@ def test_exclusive_output_cleanup_stays_on_pinned_parent(course, tmp_path):
         raise RuntimeError("fixture interruption")
     assert protected.read_bytes() == b"outside original"
     assert not (moved / "fixture.txt").exists()
+
+
+def test_scan_works_below_a_hidden_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "COURSES_DIR", tmp_path / ".local" / "courses")
+    course = Course("os")
+    (course.materials / ".trash").mkdir(parents=True)
+    (course.materials / "deck.pdf").write_bytes(b"pdf")
+    (course.materials / ".trash" / "old.pdf").write_bytes(b"pdf")
+    assert [deck["source"] for deck in ingest.scan(course)["decks"]] == ["materials/deck.pdf"]
