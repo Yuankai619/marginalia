@@ -90,8 +90,8 @@ impl Bus {
 
     pub fn lost(&self, source: usize) {
         let mut tracks = self.audio.lock().unwrap();
-        tracks[source].state = State::Lost;
-        tracks[source].heard = false;
+        // Never play the previous device's backlog after the route has changed.
+        tracks[source] = Audio { state: State::Lost, ..Audio::default() };
     }
 
     pub fn screen_lost(&self) {
@@ -184,6 +184,21 @@ mod tests {
         bus.samples(MIC, std::iter::repeat_n(0.3, 4 * SAMPLES));
         assert!(bus.dropped());
         assert!(bus.any_live());
+    }
+
+    #[test]
+    fn changing_outputs_clears_only_the_old_monitor_and_keeps_the_clock() {
+        let bus = Bus::default();
+        bus.samples(SYSTEM, std::iter::repeat_n(0.5, 2 * SAMPLES));
+        bus.samples(MIC, std::iter::repeat_n(0.25, SAMPLES));
+        bus.lost(SYSTEM);
+        let mic = bus.mix();
+        assert_eq!(mic.len(), SAMPLES * 2);
+        assert!(mic.as_chunks::<2>().0.iter().all(|&s| i16::from_le_bytes(s) == 8191));
+        assert_eq!(bus.mix(), vec![0; SAMPLES * 2]);
+        bus.samples(SYSTEM, std::iter::repeat_n(0.125, SAMPLES));
+        assert_eq!(bus.levels().system_peak, 0.125);
+        assert!(bus.mix().as_chunks::<2>().0.iter().all(|&s| i16::from_le_bytes(s) == 4095));
     }
 
     #[test]

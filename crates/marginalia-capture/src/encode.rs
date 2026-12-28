@@ -219,6 +219,19 @@ fn feed(preview: Preview, mut input: impl Write, progress: &Mutex<Progress>) -> 
     unreachable!()
 }
 
+fn enqueue(tx: &mpsc::SyncSender<Vec<u8>>, bytes: &[u8], progress: &Mutex<Progress>) -> Result<()> {
+    match tx.try_send(bytes.to_vec()) {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Disconnected(_)) => anyhow::bail!("recording storage closed"),
+        Err(mpsc::TrySendError::Full(part)) => {
+            progress.lock().unwrap().disk_wait = Some(Instant::now());
+            let sent = tx.send(part);
+            progress.lock().unwrap().disk_wait = None;
+            sent.map_err(|_| anyhow::anyhow!("recording storage closed"))
+        }
+    }
+}
+
 fn run_child(
     preview: Preview,
     mut child: std::process::Child,
@@ -233,9 +246,7 @@ fn run_child(
         // Each chunk ends at a complete mdat. Absorb slow syncs without allowing
         // a stalled disk to turn the entire recording into a memory buffer.
         let (tx, rx) = mpsc::sync_channel(8);
-        let drain = scope.spawn(move || {
-            fragments(output, |bytes| tx.send(bytes.to_vec()).map_err(|_| anyhow::anyhow!("recording storage closed")))
-        });
+        let drain = scope.spawn(move || fragments(output, |bytes| enqueue(&tx, bytes, progress)));
         let storage = scope.spawn(move || -> Result<()> {
             for bytes in rx {
                 save(&bytes)?;
@@ -248,13 +259,19 @@ fn run_child(
         let mut watch = Watch::new(Instant::now());
         let status = loop {
             if let Some(status) = child.try_wait()? {
-                break Some(status);
+                break Ok(status);
             }
-            let ticks = (progress.lock().unwrap().timeline.recorded.as_millis() / PERIOD.as_millis()) as u32;
-            if watch.expired(Instant::now(), ticks, stop.load(Ordering::Acquire)) {
+            let (ticks, disk_wait) = {
+                let state = progress.lock().unwrap();
+                ((state.timeline.recorded.as_millis() / PERIOD.as_millis()) as u32, state.disk_wait)
+            };
+            if let Some(reason) = watch.timeout(Instant::now(), ticks, stop.load(Ordering::Acquire), disk_wait) {
                 let _ = child.kill();
                 child.wait()?;
-                break None;
+                // A blocked sync can outlive the encoder. Report the stop before joining storage.
+                stop.store(true, Ordering::Release);
+                progress.lock().unwrap().end = Some(reason);
+                break Err(reason);
             }
             thread::sleep(Duration::from_millis(50));
         };
@@ -263,8 +280,9 @@ fn run_child(
         storage.join().expect("recording storage panicked")?;
         // A timeout can split the last box. All preceding complete fragments
         // still go through the usual acknowledgement and finish protocol.
-        let Some(status) = status else {
-            return Ok(End::EncoderTimeout);
+        let status = match status {
+            Ok(status) => status,
+            Err(reason) => return Ok(reason),
         };
         drained?;
         ensure!(status.success(), "encoder exited with {status}");
@@ -336,6 +354,29 @@ mod tests {
     }
 
     #[test]
+    fn only_a_blocked_drain_reports_a_full_storage_queue() {
+        let progress = Mutex::new(Progress::default());
+        let (tx, rx) = mpsc::sync_channel(1);
+        enqueue(&tx, &[1], &progress).unwrap();
+        assert!(progress.lock().unwrap().disk_wait.is_none());
+        thread::scope(|scope| {
+            let drain = scope.spawn(|| enqueue(&tx, &[2], &progress));
+            let start = Instant::now();
+            while progress.lock().unwrap().disk_wait.is_none() {
+                if start.elapsed() > Duration::from_secs(2) {
+                    drop(rx);
+                    panic!("the drain never reported a full queue");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(rx.recv().unwrap(), [1]);
+            drain.join().unwrap().unwrap();
+            assert!(progress.lock().unwrap().disk_wait.is_none());
+            assert_eq!(rx.recv().unwrap(), [2]);
+        });
+    }
+
+    #[test]
     fn a_slow_sync_does_not_stall_the_encoder() {
         use std::sync::{Arc, atomic::AtomicBool};
         let bus = Arc::new(crate::Bus::default());
@@ -381,6 +422,11 @@ mod tests {
             if kept == 1 {
                 assert!(Command::new("kill").args(["-STOP", &pid.to_string()]).status()?.success());
                 stop.store(true, Ordering::Release);
+                // The page must see the timeout before this write returns.
+                while progress.lock().unwrap().end.is_none() && start.elapsed() < Duration::from_secs(10) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                assert_eq!(progress.lock().unwrap().end, Some(End::EncoderTimeout));
             }
             Ok(())
         })

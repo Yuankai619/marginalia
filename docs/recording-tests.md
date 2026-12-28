@@ -31,6 +31,15 @@ checks both tracks with ffprobe. It does not open a capture device or run a mode
 cargo test --locked -p marginalia-capture three_hours_of_capture -- --ignored --nocapture
 ```
 
+To test output changes, repeat on isolated PulseAudio and PipeWire with WirePlumber
+(policy only) and pipewire-pulse. Use a synthetic microphone and two null outputs.
+Play a steady tone into the microphone and a different tone pulsing once per second
+on the default output. During one screen recording switch outputs, remove the new
+default, then add it back and select it. After each change check the monitor and the
+recorded audio. The microphone should continue at the same level and the pulses
+should return on the original beat. Also test moving the recorder to the microphone
+without changing the default output where the server permits this.
+
 For interactive tests use a separate Xvfb display, window manager, session bus, two
 PulseAudio null sinks and an isolated desktop data directory and course root. Monitor
 one sink as the microphone, leave the other as the default output. Check both meters

@@ -364,17 +364,20 @@ impl Versions {
             .write(true)
             .open(self.root.join(name).join(STARTING))?;
         note.lock()?;
-        if matches!(self.alone(name), Err(Error::Running)) {
-            return Ok(Start::Running);
+        match self.alone(name) {
+            Ok(_) => {}
+            Err(Error::Running) => return Ok(Start::Running),
+            Err(error) => return Err(error),
         }
         let failed = count(&note)?;
         if failed > 1 {
             return Ok(Start::Broken);
         }
+        let hold = self.hold_name(name)?;
         note.rewind()?;
         // One digit, in place of the one before.
         write!(note, "{}", failed + 1)?;
-        Ok(Start::Noted { _hold: self.hold_name(name)?, first: failed == 0 })
+        Ok(Start::Noted { _hold: hold, first: failed == 0 })
     }
 
     /// Whether the last start of `name` came up.
@@ -666,6 +669,22 @@ mod tests {
         fn starts(&self, own: &str) -> Option<String> {
             self.versions.name_of(&self.versions.to_start(&own.parse().unwrap())?)
         }
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_held_has_not_started() {
+        let place = Place::new();
+        let name = place.add("0.3.0");
+        let folder = place.versions.root.join(&name);
+        // An unopenable lock even when run as root. The start counter is writable.
+        fs::create_dir(folder.join(IN_USE)).unwrap();
+        fs::write(folder.join(STARTING), b"").unwrap();
+        for _ in 0..2 {
+            assert!(matches!(place.versions.begin(&name), Err(Error::Io(_))));
+            assert!(place.versions.is_up(&name));
+        }
+        fs::remove_dir(folder.join(IN_USE)).unwrap();
+        assert!(matches!(place.versions.begin(&name), Ok(Start::Noted { first: true, .. })));
     }
 
     #[test]

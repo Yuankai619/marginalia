@@ -1003,9 +1003,15 @@ fragments committed to disk count towards a recoverable prefix. The last fragmen
 and any queued but uncommitted data can be lost in a crash. The timer counts written
 100 ms media intervals. Report audio overruns and clock gaps of at least one second
 without backfilling a suspended interval. Request idle sleep inhibition while capturing.
-Allow five seconds for a lost final source to return. Terminate a stuck encoder after
-eight seconds without input progress or five seconds after stop, and finalize the
-complete prefix through the normal writer protocol.
+Retry disconnected audio inputs once per second. On Linux, check the default output
+once per second and accept system audio only from its monitor. If the route changes,
+clear that input's backlog and mix silence until it reconnects. Keep the media clock
+running. Allow five seconds for a lost final source to return.
+Terminate a stuck encoder after eight seconds without input progress
+or five seconds after stop. While a complete fragment is waiting for room in the disk
+queue, use a separate 30-second deadline and report a storage timeout if it expires.
+Announce the stop as soon as the encoder exits on timeout, even if the disk write
+is still pending. Finish the complete prefix through the normal writer protocol.
 
 The web client uses a Web Audio compressor and opens IndexedDB `marginalia-recordings` v2. It waits for the strict
 read-write transaction adding the writer under the recording id in `writers` to commit

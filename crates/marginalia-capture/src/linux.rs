@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -22,7 +22,10 @@ use x11rb::{
     },
 };
 
-use crate::{Bus, HEIGHT, Source, WIDTH, inputs::MIC};
+use crate::{
+    Bus, HEIGHT, Source, WIDTH,
+    inputs::{MIC, SYSTEM},
+};
 
 fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -225,51 +228,121 @@ async fn portal(source: Source, bus: Arc<Bus>, stop: &AtomicBool) -> Result<()> 
     .await
 }
 
-fn audio(source: usize, bus: Arc<Bus>) -> Result<Process> {
+fn default_monitor() -> Option<String> {
+    let sink = tool("pactl").arg("get-default-sink").output().ok()?;
+    let name = std::str::from_utf8(&sink.stdout).ok()?.trim();
+    (sink.status.success() && !name.is_empty()).then(|| format!("{name}.monitor"))
+}
+
+fn output_changed(device: &str, current: Option<&str>) -> bool {
+    current.is_some_and(|name| name != device)
+}
+
+fn audio(source: usize) -> Result<(Process, String)> {
+    let mut command = tool("parec");
     let device = if source == MIC {
         "@DEFAULT_SOURCE@".to_string()
     } else {
-        let sink = tool("pactl").arg("get-default-sink").output()?;
-        ensure!(sink.status.success(), "cannot find monitor");
-        format!("{}.monitor", String::from_utf8(sink.stdout)?.trim())
+        // Ask this exact stream for its actual device, including moves by the server.
+        command.env("LC_ALL", "C").arg("--verbose").stderr(Stdio::piped());
+        default_monitor().ok_or_else(|| anyhow::anyhow!("cannot find monitor"))?
     };
-    let mut child = Process(
-        tool("parec")
-            .args([
-                "--raw",
-                "--format=s16le",
-                "--channels=1",
-                "--rate=48000",
-                "--latency-msec=40",
-                "--client-name=Marginalia",
-                "--device",
-                &device,
-            ])
-            .spawn()?,
-    );
+    let child = command
+        .args([
+            "--raw",
+            "--format=s16le",
+            "--channels=1",
+            "--rate=48000",
+            "--latency-msec=40",
+            "--client-name=Marginalia",
+            "--device",
+            &device,
+        ])
+        .spawn()?;
+    Ok((Process(child), device))
+}
+
+/// Returns true on a move away from a previously confirmed monitor.
+fn monitor_reports(input: impl Read, device: &str, connected: &AtomicBool) -> bool {
+    // PulseAudio may move a running stream to the microphone. The C-locale
+    // connection and move reports name the device. Clock updates end in CR.
+    let mut line = Vec::new();
+    for byte in std::io::BufReader::new(input).bytes().map_while(Result::ok) {
+        if !matches!(byte, b'\r' | b'\n') {
+            if line.len() < 512 {
+                line.push(byte);
+            }
+            continue;
+        }
+        let actual =
+            line.strip_prefix(b"Connected to device ").or_else(|| line.strip_prefix(b"Stream moved to device "));
+        if let Some(actual) = actual {
+            if actual.split(|&b| b == b' ').next() != Some(device.as_bytes()) {
+                return connected.swap(false, Ordering::AcqRel);
+            }
+            connected.store(true, Ordering::Release);
+        }
+        line.clear();
+    }
+    false
+}
+
+fn read_audio(mut child: Process, device: &str, source: usize, bus: &Bus, stop: &AtomicBool) -> bool {
     let mut pcm = child.0.stdout.take().unwrap();
-    thread::spawn(move || {
-        let mut buf = [0; 1920];
-        while pcm.read_exact(&mut buf).is_ok() {
-            bus.samples(
-                source,
-                buf.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.),
-            );
+    let connected = AtomicBool::new(source == MIC);
+    thread::scope(|scope| {
+        let reports = child.0.stderr.take().map(|input| scope.spawn(|| monitor_reports(input, device, &connected)));
+        let reader = scope.spawn(|| {
+            let mut buf = [0; 1920];
+            while pcm.read_exact(&mut buf).is_ok() {
+                if connected.load(Ordering::Acquire) {
+                    bus.samples(
+                        source,
+                        buf.as_chunks::<2>().0.iter().copied().map(|s| i16::from_le_bytes(s) as f32 / 32768.),
+                    );
+                }
+            }
+        });
+        let mut checked = Instant::now();
+        let mut changed = false;
+        while !reader.is_finished() && !stop.load(Ordering::Acquire) {
+            if let Some(reports) = &reports {
+                if reports.is_finished() {
+                    break;
+                }
+                if checked.elapsed() >= Duration::from_secs(1) {
+                    changed = output_changed(device, default_monitor().as_deref());
+                    if changed || !connected.load(Ordering::Acquire) {
+                        break;
+                    }
+                    checked = Instant::now();
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Close both pipes and join before clearing the old samples.
+        drop(child);
+        changed || reports.is_some_and(|task| task.join().unwrap())
+    })
+}
+
+fn listen_audio(source: usize, bus: &Bus, stop: &AtomicBool, mut open: impl FnMut() -> Result<(Process, String)>) {
+    while !stop.load(Ordering::Acquire) {
+        let changed = open().is_ok_and(|(child, device)| read_audio(child, &device, source, bus, stop));
+        if stop.load(Ordering::Acquire) {
+            return;
         }
         bus.lost(source);
-    });
-    Ok(child)
+        // Let the new route settle briefly. Back off for a full second on EOF or failure.
+        thread::sleep(if changed { Duration::from_millis(200) } else { Duration::from_secs(1) });
+    }
 }
 
 pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
-    let mut devices = Vec::new();
-    for channel in 0..=usize::from(source.is_some()) {
-        match audio(channel, bus.clone()) {
-            Ok(device) => devices.push(device),
-            Err(_) => bus.lost(channel),
-        }
-    }
     if let Some(source) = source {
+        let system = bus.clone();
+        let done = stop.clone();
+        thread::spawn(move || listen_audio(SYSTEM, &system, &done, || audio(SYSTEM)));
         let screen = bus.clone();
         let done = stop.clone();
         thread::spawn(move || {
@@ -283,14 +356,79 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
             screen.screen_lost();
         });
     }
-    while !stop.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(50));
-    }
+    listen_audio(MIC, &bus, &stop, || audio(MIC));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_for(test: &dyn Fn() -> bool) {
+        for _ in 0..100 {
+            if test() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("capture did not reach expected state");
+    }
+
+    #[test]
+    fn a_running_monitor_follows_the_default_output_and_never_accepts_the_mic() {
+        let monitor = "headset.monitor";
+        assert!(!output_changed(monitor, None), "a failed query should not stop a good stream");
+        assert!(!output_changed(monitor, Some(monitor)));
+        assert!(output_changed(monitor, Some("speakers.monitor")));
+        // parec reports the actual device on connect and when the server moves a live stream.
+        let status = b"Connected to device headset.monitor (index: 2, suspended: no).\nTime: 0.0 sec\r";
+        let moved = b"Stream moved to device class_mic (3, not suspended).\x1b[K\n";
+        let live = AtomicBool::new(false);
+        assert!(!monitor_reports(status.as_slice(), "head.monitor", &live));
+        assert!(!live.load(Ordering::Acquire));
+        assert!(!monitor_reports(status.as_slice(), monitor, &live));
+        assert!(live.load(Ordering::Acquire));
+        assert!(monitor_reports(moved.as_slice(), monitor, &live), "reopen promptly on a move");
+        assert!(!live.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn audio_reconnects_after_eof_even_if_the_first_retry_fails() {
+        use crate::{Preview, State};
+        use std::{io::Write as _, sync::mpsc, time::Instant};
+
+        // Substitute a pipe for parec. Closing its input ends just this source.
+        let bus = Arc::new(Bus::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let preview = Preview { bus: bus.clone(), stop: stop.clone(), video: false };
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut attempts = 0;
+            listen_audio(MIC, &bus, &stop, || {
+                attempts += 1;
+                if attempts == 2 {
+                    anyhow::bail!("audio service still restarting");
+                }
+                let mut pipe = Process(tool("cat").stdin(Stdio::piped()).spawn()?);
+                tx.send(pipe.0.stdin.take().unwrap()).unwrap();
+                Ok((pipe, "mic".into()))
+            });
+            attempts
+        });
+        let connect = || {
+            let mut pipe = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            pipe.write_all(&[32; 1920]).unwrap();
+            wait_for(&|| preview.levels().mic == State::Live);
+            pipe
+        };
+        let first = connect();
+        let lost = Instant::now();
+        drop(first);
+        wait_for(&|| preview.levels().mic == State::Lost);
+        let _second = connect();
+        assert!(lost.elapsed() >= Duration::from_secs(2));
+        drop(preview);
+        assert_eq!(worker.join().unwrap(), 3);
+    }
 
     #[test]
     fn a_hidden_window_resumes_after_mapping_and_stops_on_destroy() {
@@ -335,15 +473,6 @@ mod tests {
         let bus = Arc::new(Bus::default());
         let receiver = bus.clone();
         let worker = thread::spawn(move || x11_on(conn, capture, &receiver, &AtomicBool::new(false)));
-        let wait_for = |test: &dyn Fn() -> bool| {
-            for _ in 0..100 {
-                if test() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            panic!("capture did not reach expected state");
-        };
         wait_for(&|| bus.frame().is_some_and(|frame| frame[0] == 0x33));
         ctrl.unmap_window(id).unwrap().check().unwrap();
         thread::sleep(Duration::from_millis(300));
