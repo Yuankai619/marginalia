@@ -49,7 +49,7 @@ def slugify(name: str) -> str:
 
 def read_json(path: Path, default: Any = None) -> Any:
     try:
-        return json.loads(path.read_text("utf-8"))
+        return json.loads(read_file(path).decode("utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         return default
 
@@ -143,6 +143,11 @@ def unlink_output(path: Path) -> None:
         pass
 
 
+def read_file(path: Path) -> bytes:
+    """The bytes of a file that may be replaced at any moment."""
+    return path.read_bytes()
+
+
 def read_pinned(path: Path) -> bytes | None:
     """The file's bytes, None when absent; refuses a symlink anywhere on the way."""
     try:
@@ -171,6 +176,7 @@ if os.name != "posix":  # Windows has no directory descriptors
     atomic_output = store_portable.atomic_output
     exclusive_output = store_portable.exclusive_output
     move_output = store_portable.move_output
+    read_file = store_portable.read_file
     read_pinned = store_portable.read_pinned
     unlink_output = store_portable.unlink_output
 

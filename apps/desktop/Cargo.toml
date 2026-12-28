@@ -1,0 +1,44 @@
+[package]
+name = "marginalia-desktop"
+description = "Marginalia for the desktop, drawn with GPUI"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "marginalia"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+# Pinned exactly: GPUI and its component library are young and rename APIs between minor versions.
+gpui-kit = { version = "=1.1.0", features = ["tree-sitter-markdown", "tree-sitter-markdown-inline", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-python", "tree-sitter-bash", "tree-sitter-java", "tree-sitter-javascript", "tree-sitter-rust", "tree-sitter-sql"] }
+# Only for its features: without a windowing backend GPUI on Linux silently runs without windows.
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+jiff = "1"
+log.workspace = true
+markdown = "=1.0.0"
+marginalia-backend = { path = "../../crates/marginalia-backend" }
+marginalia-client = { path = "../../crates/marginalia-client" }
+marginalia-core = { path = "../../crates/marginalia-core" }
+marginalia-media = { path = "../../crates/marginalia-media" }
+marginalia-update = { path = "../../crates/marginalia-update" }
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
+ratex-layout = "=0.1.16"
+ratex-parser = "=0.1.16"
+ratex-svg = { version = "=0.1.16", features = ["embed-fonts"] }
+ratex-types = "=0.1.16"
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+smallvec = "1"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }

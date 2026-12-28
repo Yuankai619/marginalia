@@ -1,8 +1,6 @@
 //! Images a note or handout may show (apps/web/src/lib/assets.ts): files of its own `assets/` folder and, in
 //! handouts, slides. Everything else is shown as its caption, so a note cannot make the app load anything remote.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use marginalia_client::encode_segment;
 use percent_encoding::percent_decode_str;
 
@@ -23,6 +21,12 @@ pub fn file_url(course: &str, parts: &[&str]) -> String {
         url.push_str(&encode_segment(part));
     }
     url
+}
+
+/// The course a [`file_url`] is about.
+pub fn course_of(url: &str) -> Option<String> {
+    let course = url.strip_prefix("/files/")?.split('/').next()?;
+    Some(percent_encoding::percent_decode_str(course).decode_utf8_lossy().into_owned())
 }
 
 pub fn image_url(source: &ImageSource, src: &str) -> Option<String> {
@@ -63,20 +67,6 @@ fn asset_name(src: &str) -> Option<String> {
 fn caption(name: &str) -> String {
     let special = |c: char| matches!(c, '[' | ']' | '(' | ')' | '\\' | '\r' | '\n');
     name.split(special).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ").trim().to_owned()
-}
-
-/// Stands in for an image while it uploads; unique, so two pastes of `image.png` never collide.
-pub fn upload_placeholder(name: &str) -> String {
-    static COUNT: AtomicU32 = AtomicU32::new(0);
-    format!("![上傳中：{} #{}]()", caption(name), COUNT.fetch_add(1, Ordering::Relaxed) + 1)
-}
-
-/// Whether an upload placeholder is left; such a note must not be saved.
-pub fn has_placeholder(markdown: &str) -> bool {
-    markdown
-        .split("![上傳中：")
-        .skip(1)
-        .any(|rest| rest.split_once(']').is_some_and(|(name, after)| !name.contains('\n') && after.starts_with("()")))
 }
 
 /// `![<file name>](<path>)` and the caption's range in it.
@@ -124,11 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn placeholders_are_unique_and_found() {
-        let (first, second) = (upload_placeholder("a[1].png"), upload_placeholder("a[1].png"));
-        assert_ne!(first, second);
-        assert!(has_placeholder(&format!("前文\n{first}\n後文")));
-        assert!(!has_placeholder("![上傳中：a](assets/a.png)"));
+    fn an_image_is_named_after_its_file() {
         assert_eq!(uploaded("架構 (1).png", "assets/x.png").0, "![架構  1](assets/x.png)");
         assert_eq!(uploaded(".png", "assets/x.png").0, "![圖片](assets/x.png)");
     }

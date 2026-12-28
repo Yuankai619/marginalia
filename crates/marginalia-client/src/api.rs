@@ -247,8 +247,14 @@ impl Client {
         self.get(&path!("/api/courses/{}", course)).await
     }
 
-    pub async fn rename_course(&self, course: &str, title: &str) -> Result<CourseInfo> {
-        self.call(Method::PUT, &path!("/api/courses/{}", course), &json!({ "title": title })).await
+    pub async fn rename_course(&self, course: &str, title: &str, subtitle: &str) -> Result<CourseInfo> {
+        let body = json!({ "title": title, "subtitle": subtitle });
+        self.call(Method::PUT, &path!("/api/courses/{}", course), &body).await
+    }
+
+    /// Which decks get no notes and are left out of the lecture: a syllabus and the like.
+    pub async fn set_hidden_decks(&self, course: &str, decks: &[String]) -> Result<CourseInfo> {
+        self.call(Method::PUT, &path!("/api/courses/{}", course), &json!({ "hiddenDecks": decks })).await
     }
 
     pub async fn set_video_urls(&self, course: &str, urls: &BTreeMap<String, String>) -> Result<CourseInfo> {
@@ -320,6 +326,24 @@ impl Client {
         Self::send(self.request(Method::DELETE, "/api/desktop/pause")).await.map(drop)
     }
 
+    /// Recordings of this computer and of other devices, whatever became of them.
+    pub async fn recordings(&self) -> Result<Vec<Recording>> {
+        self.get("/api/recordings").await
+    }
+
+    /// Ends a recording whose device is gone, with what has arrived. Refused with 409 while it still sends.
+    pub async fn finish_recording(&self, recording: &Recording) -> Result<()> {
+        let path = path!("/api/recordings/{}/finish?force=true", &recording.id);
+        let body = json!({ "chunks": recording.next_chunk });
+        Self::send(self.request(Method::POST, &path).json(&body)).await.map(drop)
+    }
+
+    /// Deletes an unfinished recording whose device is gone.
+    pub async fn discard_recording(&self, recording: &Recording) -> Result<()> {
+        let path = path!("/api/recordings/{}?force=true&pending=true", &recording.id);
+        Self::send(self.request(Method::DELETE, &path)).await.map(drop)
+    }
+
     pub async fn upload_materials(&self, course: &str, files: Vec<UploadFile>) -> Result<Uploaded> {
         self.upload(&path!("/api/courses/{}/upload", course), "files", files).await
     }
@@ -386,6 +410,17 @@ impl Client {
     pub async fn start_pipeline(&self, course: &str, decks: &[String], review: bool) -> Result<String> {
         let options = json!({ "review": review });
         self.create_job(course, json!({ "kind": "pipeline", "decks": decks, "options": options })).await
+    }
+
+    /// Asks for the same work again; what the first run finished is not redone. Returns the new job's id.
+    pub async fn repeat_job(&self, job: &Job) -> Result<String> {
+        let mut body = json!({ "kind": job.kind });
+        for part in ["decks", "videos", "slides", "options"] {
+            if let Some(value) = job.params.get(part).filter(|value| !value.is_null()) {
+                body[part] = value.clone();
+            }
+        }
+        self.create_job(&job.course, body).await
     }
 
     pub async fn jobs(&self) -> Result<Vec<Job>> {
@@ -472,6 +507,10 @@ impl Client {
     ) -> Result<ExamInfo> {
         let body = json!({ "scope": scope, "options": options });
         self.call(Method::PUT, &path!("/api/courses/{}/exams/{}", course, exam), &body).await
+    }
+
+    pub async fn rename_exam(&self, course: &str, exam: &str, title: &str) -> Result<ExamInfo> {
+        self.call(Method::PUT, &path!("/api/courses/{}/exams/{}", course, exam), &json!({ "title": title })).await
     }
 
     pub async fn upload_exam_files(&self, course: &str, exam: &str, files: Vec<UploadFile>) -> Result<Vec<ExamUpload>> {
