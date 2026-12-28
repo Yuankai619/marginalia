@@ -50,6 +50,7 @@ crates/marginalia-client/    HTTP API 與 SSE 的型別與呼叫
 crates/marginalia-core/      跟畫面無關的規則：筆記格式、檢查意見、批改、時間、字串
 crates/marginalia-media/     用 ffmpeg 解碼播放影音
 crates/marginalia-update/    檢查、下載、驗證、切換版本與復原；另有獨立程式 marginalia-updater
+vendor/                      修補過的第三方套件，各自的 README 寫明來源、改動與怎麼換回上游
 ```
 
 Rust 版本鎖在 `rust-toolchain.toml`，GPUI 與元件庫用 `=` 鎖定版本，`Cargo.lock` 進版控。

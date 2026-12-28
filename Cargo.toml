@@ -1,7 +1,7 @@
 # Rust side of the repo: the desktop app and its crates (docs/desktop.md).
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/desktop"]
+members = ["crates/*", "apps/desktop", "vendor/zed-xim-ctext"]
 
 [workspace.package]
 edition = "2024"
@@ -19,6 +19,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt"] }
+
+# The published version aborts the app on common Chinese characters (vendor/zed-xim-ctext/README.md).
+[patch.crates-io]
+zed-xim-ctext = { path = "vendor/zed-xim-ctext" }
 
 [profile.dev]
 debug = "line-tables-only"
