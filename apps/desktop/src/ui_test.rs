@@ -391,11 +391,13 @@ fn text_of_a_section_that_is_gone_becomes_the_last_one(cx: &mut TestAppContext) 
     driver.close();
 
     // Also after the app ended: the text is kept under its new number.
-    let (mut driver, _) = open(dir.path(), cx);
+    let (mut driver, shell) = open(dir.path(), cx);
     driver.act(|window, cx| go(handout(), window, cx));
     driver.until("the editor", |window, _| window.try_find("done-section"));
     driver.act(|window, cx| window.press("secondary-s", cx));
     driver.until("the new last section", |_, _| saved(2, "mine").then_some(()));
+    // 「完成」 can be pressed again once the page knows too.
+    driver.until("the page to know", |_, cx| (!shell.read(cx).exam()?.read(cx).unsaved(cx)).then_some(()));
     driver.act(|window, cx| window.click("done-section", cx));
 
     // And when it got shorter while the app was closed.

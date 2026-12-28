@@ -296,6 +296,8 @@ fn courses_move_out_of_the_programs_folder(cx: &mut TestAppContext) {
         session(cx).update(cx, |session, cx| session.connect(cx));
     });
     driver.until("the backend", |_, cx| crate::session::client(cx));
+    // On its way out it still covers the buttons below it.
+    driver.until("the reason to go", |window, cx| window.notifications(cx).is_empty().then_some(()));
     let quiz = open_quiz(&mut driver, &shell);
     driver.click("option-q1-1");
     assert_eq!(answers(&mut driver, &quiz), ["B"]);
