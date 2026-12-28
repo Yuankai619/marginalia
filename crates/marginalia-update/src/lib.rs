@@ -8,7 +8,7 @@
 //!    reports that it came up, makes it the one in use by replacing one small file. Otherwise the old one goes on.
 //!
 //! No installed file is ever changed, nothing outside the versions' own folder is written, and no version is deleted
-//! unless the user asks for it.
+//! unless the user asks for it, and then only the files that were in its archive.
 
 mod data;
 mod download;
@@ -18,7 +18,6 @@ mod manifest;
 mod private;
 mod versions;
 
-pub use data::{CopyError, copy_data};
 pub use download::Staged;
 pub use manifest::{Asset, Release};
 pub use versions::{Hold, Kept, Need, Versions};

@@ -13,7 +13,8 @@ use std::{
 use marginalia_update::{
     Versions,
     install::{
-        FAILED_VARIABLE, GAVE_UP_VARIABLE, Layout, READY_ID_VARIABLE, READY_VARIABLE, report_ready, start_newest,
+        FAILED_VARIABLE, GAVE_UP_VARIABLE, Instead, Layout, READY_ID_VARIABLE, READY_VARIABLE, report_ready,
+        start_newest,
     },
 };
 
@@ -28,9 +29,12 @@ fn play(program: &Path) {
     if act == "installed" {
         let app = Layout::of(&place.join("installed"));
         assert_eq!(app.app, program.canonicalize().unwrap());
-        let given_up = start_newest(&versions(&place), &version.parse().unwrap(), &place.join("installed"));
-        if let Some(given_up) = given_up {
-            fs::write(place.join("gave-up"), given_up.to_string()).unwrap();
+        match start_newest(&versions(&place), &version.parse().unwrap(), &place.join("installed")) {
+            Some(Instead::GaveUp(given_up)) => fs::write(place.join("gave-up"), given_up.to_string()).unwrap(),
+            Some(Instead::NotNoted(wanted, why)) => {
+                fs::write(place.join("not-noted"), format!("{wanted} {why}")).unwrap();
+            }
+            None => {}
         }
     }
     if let Some(given_up) = std::env::var_os(GAVE_UP_VARIABLE) {
@@ -41,11 +45,15 @@ fn play(program: &Path) {
     let real = program.canonicalize().unwrap();
     let downloaded = place.join("versions").canonicalize().is_ok_and(|versions| real.starts_with(versions));
     let app = downloaded.then(|| root_of(&real));
+    // One that takes long before it does anything.
+    if act == "slow" && std::env::var_os(READY_VARIABLE).is_none() {
+        thread::sleep(Duration::from_secs(2));
+    }
     let hold = app.as_ref().map(|app| versions(&place).hold(app).expect("it is one of the versions"));
     let failed = if std::env::var_os(FAILED_VARIABLE).is_some() { " again" } else { "" };
     fs::write(place.join("started").join(format!("{version}{failed}")), std::process::id().to_string()).unwrap();
     match act {
-        "works" => {
+        "works" | "slow" => {
             report_ready();
             versions(&place).came_up(app.as_ref().unwrap());
             thread::sleep(Duration::from_secs(1));
@@ -341,6 +349,93 @@ fn two_broken_versions_end_at_the_installed_one() {
     }
 }
 
+/// 0.3.0 no longer starts, and that cannot be noted: each time the installed version opens at once, and says why.
+fn a_start_that_cannot_be_noted_is_not_made() {
+    for problem in ["read-only", "full"] {
+        if problem == "full" && !cfg!(target_os = "linux") {
+            continue;
+        }
+        let place = Place::new();
+        let second = place.add("0.2.0", "works");
+        assert!(place.update(&second, &place.installed).wait().unwrap().success());
+        let third = place.add("0.3.0", "works once");
+        assert!(place.update(&third, &place.app_of(&second)).wait().unwrap().success());
+        thread::sleep(Duration::from_millis(3500));
+        let folder = place.path().join("versions").join(&third);
+        let undo = break_notes(&folder, problem);
+        for _ in 0..3 {
+            place.open("0.1.0");
+            assert!(!place.path().join("started/0.3.0").exists(), "{problem}");
+            let told = fs::read_to_string(place.path().join("not-noted")).unwrap();
+            assert!(told.starts_with("0.3.0 "), "{told}");
+        }
+        undo();
+        place.open_until("0.2.0", 3);
+    }
+}
+
+/// Makes it impossible to note a start in `folder`; the result takes that back.
+fn break_notes(folder: &Path, problem: &str) -> Box<dyn FnOnce()> {
+    let note = folder.join("starting");
+    #[cfg(unix)]
+    if problem == "full" {
+        // Opens like any file, and has no space for a single byte.
+        std::os::unix::fs::symlink("/dev/full", &note).unwrap();
+        return Box::new(move || fs::remove_file(note).unwrap());
+    }
+    // Windows has no folders that cannot be written to, only files.
+    let locked = if cfg!(unix) { folder.to_owned() } else { note };
+    if !locked.exists() {
+        fs::write(&locked, "").unwrap();
+    }
+    let before = fs::metadata(&locked).unwrap().permissions();
+    let mut read_only = before.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&locked, read_only).unwrap();
+    assert_eq!(problem, "read-only");
+    Box::new(move || fs::set_permissions(locked, before).unwrap())
+}
+
+/// Several clicks before the app shows anything are no failed starts.
+fn opening_a_slow_app_many_times_does_not_count() {
+    let place = Place::new();
+    let second = place.add("0.2.0", "works");
+    assert!(place.update(&second, &place.installed).wait().unwrap().success());
+    let third = place.add("0.3.0", "slow");
+    assert!(place.update(&third, &place.app_of(&second)).wait().unwrap().success());
+    thread::sleep(Duration::from_millis(1500));
+    let clicks: Vec<_> = (0..4)
+        .map(|_| {
+            thread::sleep(Duration::from_millis(200));
+            Command::new(Layout::of(&place.installed).app).spawn().unwrap()
+        })
+        .collect();
+    for mut click in clicks {
+        assert!(click.wait().unwrap().success());
+    }
+    thread::sleep(Duration::from_millis(3500));
+    assert!(!place.path().join("gave-up").exists());
+    place.open("0.3.0");
+}
+
+/// The version in use has lost its program: the one before is what is used, and what an update has to be newer than.
+fn what_starts_is_what_updates_compare_with() {
+    let place = Place::new();
+    let early = place.add("0.2.0", "works");
+    let mut old = place.installed.clone();
+    for version in ["0.3.0", "0.4.0"] {
+        let name = place.add(version, "works");
+        assert!(place.update(&name, &old).wait().unwrap().success());
+        old = place.app_of(&name);
+    }
+    thread::sleep(Duration::from_millis(1500));
+    fs::remove_file(Layout::of(&old).app).unwrap();
+    place.open("0.3.0");
+    assert_eq!(versions(&place.path()).newest(), Some("0.3.0".parse().unwrap()));
+    assert!(!place.update(&early, &place.installed).wait().unwrap().success());
+    place.open("0.3.0");
+}
+
 fn end(process: u32) {
     let process = process.to_string();
     let ended = if cfg!(windows) {
@@ -355,6 +450,10 @@ fn main() -> ExitCode {
     let program = std::env::current_exe().unwrap();
     if program.with_file_name("plays").is_file() {
         play(&program);
+        return ExitCode::SUCCESS;
+    }
+    // Started just before its test ended.
+    if program.file_name().is_some_and(|name| name.to_string_lossy().starts_with("marginalia")) {
         return ExitCode::SUCCESS;
     }
     // SAFETY: nothing else runs yet.
@@ -375,6 +474,9 @@ fn main() -> ExitCode {
         ),
         ("opening_a_running_app_again_does_not_count", opening_a_running_app_again_does_not_count),
         ("two_broken_versions_end_at_the_installed_one", two_broken_versions_end_at_the_installed_one),
+        ("a_start_that_cannot_be_noted_is_not_made", a_start_that_cannot_be_noted_is_not_made),
+        ("opening_a_slow_app_many_times_does_not_count", opening_a_slow_app_many_times_does_not_count),
+        ("what_starts_is_what_updates_compare_with", what_starts_is_what_updates_compare_with),
         ("an_updater_that_is_killed_leaves_the_old_version", an_updater_that_is_killed_leaves_the_old_version),
     ];
     let only = std::env::args().nth(1).unwrap_or_default();
