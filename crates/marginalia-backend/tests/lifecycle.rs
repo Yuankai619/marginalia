@@ -103,7 +103,7 @@ async fn nothing_is_lost_or_published_unasked() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(job.state, JobState::Done, "{:?}\n{}", job.error, backend.log_tail());
     let zip = dir.path().join("site.zip");
     client.download_export(&course, &id, &zip).await.unwrap();
     assert!(std::fs::read(&zip).unwrap().starts_with(b"PK"));
