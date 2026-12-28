@@ -84,8 +84,10 @@ impl Source {
     /// Stereo samples as little-endian floats at `rate`.
     pub(crate) fn samples(&self, start: f64, speed: f64, rate: u32) -> Command {
         let mut command = self.command(start);
+        // A single atempo filter only goes down to half speed.
+        let tempo = if speed < 0.5 { format!("atempo=0.5,atempo={}", speed * 2.) } else { format!("atempo={speed}") };
         command
-            .args(["-map", "0:a:0", "-vn", "-sn", "-af", &format!("atempo={speed}")])
+            .args(["-map", "0:a:0", "-vn", "-sn", "-af", &tempo])
             .args(["-ac", "2", "-ar", &rate.to_string(), "-f", "f32le", "-"])
             .stdout(Stdio::piped());
         command
@@ -103,7 +105,23 @@ fn seconds(text: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::seconds;
+    use super::{Source, seconds};
+    use std::{path::PathBuf, process::Command};
+
+    #[test]
+    fn quarter_speed_stretches_the_audio_too() {
+        let ffmpeg = std::env::var_os("MARGINALIA_TEST_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from);
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("tone.wav");
+        let status =
+            Command::new(&ffmpeg).args(["-v", "error", "-f", "lavfi", "-i", "sine=d=1"]).arg(&file).status().unwrap();
+        assert!(status.success());
+        let source = Source::open(&ffmpeg, &file).unwrap();
+        let output = source.samples(0., 0.25, 48000).output().unwrap();
+        assert!(output.status.success());
+        let seconds = output.stdout.len() as f64 / (48000. * 2. * 4.);
+        assert!((3.8..4.1).contains(&seconds), "{seconds}");
+    }
 
     #[test]
     fn durations() {

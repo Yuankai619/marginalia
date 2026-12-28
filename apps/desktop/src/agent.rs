@@ -1,5 +1,10 @@
 //! The assistant beside the reader (apps/web/src/components/agent).
 
+mod conversation;
+
+use conversation::Question;
+pub use conversation::SavedChat;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
 use gpui_kit::{
@@ -24,13 +29,15 @@ use crate::{
     clock,
     markdown::{Kind, Markdown},
     net,
-    session::{Working, client},
+    session::{Working, client, settings},
     theme::tokens,
     ui::{self, Look as _},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
+    #[serde(rename = "qa")]
     Questions,
     Interview,
     Review,
@@ -59,6 +66,14 @@ impl Mode {
         }
     }
 
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Questions => "問這門課的任何問題，助教會引用投影片和老師的講解回答",
+            Self::Interview => "助教一次問一題，等你回答再追問、給回饋",
+            Self::Review => "請助教找出這頁筆記的錯誤、缺漏和看不懂的地方",
+        }
+    }
+
     fn placeholder(self) -> &'static str {
         match self {
             Self::Questions => "問這一頁的任何問題…",
@@ -68,26 +83,24 @@ impl Mode {
     }
 }
 
-const QUICK: [(Mode, IconName, &str, &str, &str); 3] = [
+enum Ask {
+    Draft,
+    Quick(Mode, &'static str),
+    Retry,
+}
+
+const QUICK: [(Mode, IconName, &str, &str); 3] = [
     (
         Mode::Questions,
         IconName::MessageCircleQuestionMark,
         "這頁在講什麼？",
-        "用白話把這頁的重點講一遍",
         "用白話幫我整理這一頁在講什麼，重點是哪幾個？",
     ),
-    (
-        Mode::Interview,
-        IconName::GraduationCap,
-        "用口試考我這頁",
-        "一次問一題，答完會給回饋",
-        "用這一頁的內容考我，一次問一題。",
-    ),
+    (Mode::Interview, IconName::GraduationCap, "用口試考我這頁", "用這一頁的內容考我，一次問一題。"),
     (
         Mode::Review,
         IconName::ClipboardCheck,
         "檢查這頁筆記",
-        "找出錯誤、缺漏和看不懂的地方",
         "幫我檢查這一頁的筆記：有沒有錯、漏了什麼、哪裡寫得不好懂？",
     ),
 ];
@@ -119,6 +132,13 @@ enum Item {
     },
 }
 
+/// Remove the question together with its tools, partial answer and error.
+fn replace_failed_turn(items: &mut Vec<Item>) {
+    if let Some(index) = items.iter().rposition(|item| matches!(item, Item::User { .. })) {
+        items.truncate(index);
+    }
+}
+
 struct Turn {
     started: Instant,
     working: Working,
@@ -141,15 +161,17 @@ pub struct AgentPanel {
     page: String,
     context: ChatContext,
     mode: Mode,
-    chat: Option<String>,
+    key: Option<String>,
+    saved: SavedChat,
     items: Vec<Item>,
     turn: Option<Turn>,
-    history: Vec<ChatSummary>,
+    history: Option<Result<Vec<ChatSummary>, String>>,
     view: View,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
     copied: Option<usize>,
-    work: Option<Task<()>>,
+    opening: Option<Task<()>>,
+    list: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -158,6 +180,7 @@ impl EventEmitter<Close> for AgentPanel {}
 impl AgentPanel {
     pub fn new(
         course: String,
+        key: Option<String>,
         images: ImageSource,
         playable: Arc<HashSet<String>>,
         window: &mut Window,
@@ -169,16 +192,30 @@ impl AgentPanel {
                 .submit_on_enter(true)
                 .placeholder(Mode::Questions.placeholder())
         });
+        let saved = key.as_ref().and_then(|key| settings(cx).chats.get(key)).cloned().unwrap_or_default();
+        if !saved.draft.is_empty() {
+            input.update(cx, |input, cx| input.set_value(saved.draft.clone(), window, cx));
+        }
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |panel: &mut Self, input, event, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => {
-                    let text = input.read(cx).value().to_string();
-                    panel.send(text, None, window, cx);
+                InputEvent::PressEnter { shift: false, .. } => panel.send(Ask::Draft, window, cx),
+                InputEvent::Change => {
+                    panel.saved.draft = input.read(cx).value().to_string();
+                    panel.remember(cx);
+                    cx.notify();
                 }
-                InputEvent::Change => cx.notify(),
                 _ => {}
             }),
             cx.observe(&accounts(cx), |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |panel, window, cx| {
+                // Recheck on returning from the terminal, just while the login instructions are visible.
+                if window.is_window_active()
+                    && settings(cx).show_agent == Some(true)
+                    && (panel.view == View::Connect || chosen(cx).is_none())
+                {
+                    accounts(cx).update(cx, |accounts, cx| accounts.reload(cx));
+                }
+            }),
             cx.observe(&crate::session::session(cx), |_, _, cx| cx.notify()),
             cx.on_release(|panel, cx| {
                 if let Some(turn) = panel.turn.take() {
@@ -193,25 +230,34 @@ impl AgentPanel {
             page: String::new(),
             context: ChatContext::default(),
             mode: Mode::Questions,
-            chat: None,
+            key,
+            saved,
             items: Vec::new(),
             turn: None,
-            history: Vec::new(),
+            history: None,
             view: View::Chat,
             input,
             scroll: ScrollHandle::new(),
             copied: None,
-            work: None,
+            opening: None,
+            list: None,
             _subscriptions: subscriptions,
         };
         panel.load_history(window, cx);
+        if let Some(id) = panel.saved.id.clone() {
+            panel.open_chat(id, true, window, cx);
+        } else {
+            panel.show_pending(window, cx);
+        }
         panel
     }
 
     /// The page the reader is on; what was picked on the old one no longer applies.
-    pub fn set_page(&mut self, deck: &str, slide: u32, title: &str, cx: &mut Context<Self>) {
-        self.context = ChatContext { deck: deck.into(), slide, ..ChatContext::default() };
-        self.page = if title.is_empty() { format!("第 {slide} 頁") } else { format!("第 {slide} 頁：{title}") };
+    pub fn set_page(&mut self, deck: &str, slide: u32, label: String, cx: &mut Context<Self>) {
+        if self.context.deck != deck || self.context.slide != slide {
+            self.context = ChatContext { deck: deck.into(), slide, ..ChatContext::default() };
+        }
+        self.page = label;
         cx.notify();
     }
 
@@ -240,40 +286,6 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn load_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = client(cx) else { return };
-        let course = self.course.clone();
-        self.work =
-            Some(net::load(window, cx, async move { client.chats(&course).await }, |panel: &mut Self, chats, _, _| {
-                panel.history = chats.unwrap_or_default();
-            }));
-    }
-
-    fn open_chat(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = client(cx).filter(|_| self.turn.is_none()) else {
-            return;
-        };
-        let course = self.course.clone();
-        let request = async move { client.conversation(&course, &id).await };
-        self.work = Some(net::load(window, cx, request, |panel: &mut Self, chat, window, cx| match chat {
-            Ok(chat) => {
-                panel.chat = Some(chat.id);
-                panel.set_mode_now(Mode::parse(chat.mode.as_deref()), window, cx);
-                let items = chat.messages.into_iter().map(|message| {
-                    if message.role == "user" {
-                        Item::User { text: message.content, about: None }
-                    } else {
-                        panel.reply(message.content, cx)
-                    }
-                });
-                panel.items = items.collect();
-                panel.view = View::Chat;
-                panel.scroll.scroll_to_bottom();
-            }
-            Err(error) => ui::notify_error("無法開啟對話", error, window, cx),
-        }));
-    }
-
     fn reply(&self, text: String, cx: &mut Context<Self>) -> Item {
         let view = Markdown::new(Kind::Chat, text.clone()).images(self.images.clone()).playable(self.playable.clone());
         Item::Reply { text, view: cx.new(|_| view) }
@@ -281,7 +293,11 @@ impl AgentPanel {
 
     fn new_chat(&mut self, cx: &mut Context<Self>) {
         if self.turn.is_none() {
-            self.chat = None;
+            self.opening = None;
+            self.saved.id = None;
+            self.saved.pending = None;
+            self.remember(cx);
+            self.copied = None;
             self.items.clear();
             cx.notify();
         }
@@ -297,48 +313,69 @@ impl AgentPanel {
             return;
         }
         if !self.items.is_empty() {
-            ui::notify_done(format!("切換成「{}」，開始新的對話", mode.label()), window, cx);
+            ui::notify_done(
+                format!("已切換成「{}」並開始新的對話。剛才的對話在「對話紀錄」裡。", mode.label()),
+                window,
+                cx,
+            );
         }
         self.set_mode_now(mode, window, cx);
         self.new_chat(cx);
     }
 
-    fn send(&mut self, text: String, mode: Option<Mode>, window: &mut Window, cx: &mut Context<Self>) {
-        let message = text.trim().to_owned();
-        let (Some(client), Some(now)) = (client(cx), chosen(cx)) else {
+    fn question(&mut self, text: String) -> Question {
+        let question = Question::new(text, self.context.clone(), &self.page, self.mode);
+        self.context.selection = None;
+        self.context.region = None;
+        question
+    }
+
+    fn send(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Some(now)) = (client(cx), chosen(cx)) else { return };
+        if self.turn.is_some() || self.opening.is_some() {
             return;
+        }
+        let question = match ask {
+            Ask::Retry => {
+                let Some(question) = self.saved.pending.clone() else { return };
+                if !matches!(self.items.last(), Some(Item::Error(_))) {
+                    return;
+                }
+                replace_failed_turn(&mut self.items);
+                question
+            }
+            Ask::Draft => {
+                let text = self.input.read(cx).value().trim().to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                // set_value does not emit InputEvent::Change.
+                self.saved.draft.clear();
+                self.input.update(cx, |input, cx| input.set_value("", window, cx));
+                self.question(text)
+            }
+            Ask::Quick(mode, prompt) => {
+                if mode != self.mode {
+                    self.set_mode_now(mode, window, cx);
+                    self.new_chat(cx);
+                }
+                self.question(prompt.to_owned())
+            }
         };
-        if message.is_empty() || self.turn.is_some() {
-            return;
-        }
-        // A chat keeps the mode it started with.
-        if let Some(mode) = mode.filter(|mode| *mode != self.mode) {
-            self.set_mode_now(mode, window, cx);
-            self.new_chat(cx);
-        }
-        let about = [
-            Some(self.page.clone()),
-            self.context.selection.as_ref().map(|selection| match selection.source {
-                SelectionSource::Note => "選取的筆記".into(),
-                SelectionSource::Transcript => "選取的逐字稿".into(),
-            }),
-            self.context.region.map(|_| "投影片框選範圍".into()),
-        ];
-        let about = about.into_iter().flatten().collect::<Vec<String>>().join("、");
         let request = ChatRequest {
             course: self.course.clone(),
-            chat_id: self.chat.clone(),
-            mode: self.mode.id().into(),
+            chat_id: self.saved.id.clone(),
+            mode: question.mode.id().into(),
             account: now.account.id,
             model: now.model.id,
             effort: now.effort,
-            context: self.context.clone(),
-            message: message.clone(),
+            context: question.context.clone(),
+            message: question.text.clone(),
         };
-        self.context.selection = None;
-        self.context.region = None;
-        self.items.push(Item::User { text: message, about: Some(about) });
-        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.items.push(question.item());
+        self.copied = None;
+        self.saved.pending = Some(question);
+        self.remember(cx);
         self.scroll.scroll_to_bottom();
 
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -376,7 +413,15 @@ impl AgentPanel {
         // Follow the reply only while the reader is at the end of it.
         let at_end = self.at_end();
         match event {
-            ChatEvent::Start { chat_id } | ChatEvent::Done { chat_id } => self.chat = chat_id.or(self.chat.take()),
+            ChatEvent::Start { chat_id } => {
+                self.saved.id = chat_id.or(self.saved.id.take());
+                self.remember(cx);
+            }
+            ChatEvent::Done { chat_id } => {
+                self.saved.id = chat_id.or(self.saved.id.take());
+                self.saved.pending = None;
+                self.remember(cx);
+            }
             ChatEvent::Text { delta } if !delta.is_empty() => {
                 if let Some(Item::Reply { text, view }) = self.items.last_mut() {
                     text.push_str(&delta);
@@ -416,7 +461,7 @@ impl AgentPanel {
     fn end_turn(&mut self, stopped: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Dropping the turn closes the connection, and with it the agent.
         let Some(turn) = self.turn.take() else { return };
-        let seconds = turn.started.elapsed().as_secs().max(1);
+        let seconds = (turn.started.elapsed().as_secs_f64().round() as u64).max(1);
         turn.working.finish(cx);
         let at_end = self.at_end();
         if stopped || !matches!(self.items.last(), Some(Item::Error(_))) {
@@ -516,7 +561,6 @@ impl AgentPanel {
                                 ui::tool("new-chat", IconName::Plus, "新對話").disabled(self.turn.is_some()).on_click(
                                     cx.listener(|panel, _, window, cx| {
                                         panel.new_chat(cx);
-                                        panel.input.update(cx, |input, cx| input.set_value("", window, cx));
                                         panel.focus(window, cx);
                                     }),
                                 ),
@@ -541,34 +585,55 @@ impl AgentPanel {
             .px_4()
             .py_5()
             .child(div().font_px(15.).strong().child("有什麼想問的？"))
-            .child(div().mt_1().font_px(12.5).line_height(relative(1.6)).quiet(cx).child(
-                "助教讀得到整門課的投影片、筆記和老師的講解。在投影片上拖曳框選，或選取筆記、逐字稿裡的文字，就能針對那一塊發問。",
-            ))
-            .child(div().mt_4().flex().flex_col().gap_1p5().children(QUICK.into_iter().map(|(mode, icon, label, hint, prompt)| {
-                ui::pressable(label, label, cx, cx.listener(move |panel, _, window, cx| {
-                    panel.send(prompt.into(), Some(mode), window, cx);
-                }))
-                .card(cx)
-                .flex()
-                .gap_2p5()
-                .px_3()
-                .py_2p5()
-                .hover(|style| style.bg(t.muted))
-                .child(ui::icon(icon).mt(px(3.)).text_color(t.muted_foreground))
-                .child(
-                    div()
-                        .min_w_0()
-                        .child(div().font_px(13.).medium().child(label))
-                        .child(div().font_px(12.).quiet(cx).child(hint)),
-                )
-            })))
+            .child(
+                div()
+                    .mt_1()
+                    .font_px(12.5)
+                    .line_height(relative(1.6))
+                    .quiet(cx)
+                    .child("框選投影片的一塊，或選取筆記和逐字稿的文字，可以針對那裡發問。"),
+            )
+            .child(div().mt_4().flex().flex_col().gap_1p5().children(QUICK.into_iter().map(
+                |(mode, icon, label, prompt)| {
+                    ui::pressable(
+                        label,
+                        label,
+                        cx,
+                        cx.listener(move |panel, _, window, cx| {
+                            panel.send(Ask::Quick(mode, prompt), window, cx);
+                        }),
+                    )
+                    .card(cx)
+                    .flex()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2p5()
+                    .hover(|style| style.bg(t.muted))
+                    .items_center()
+                    .child(ui::icon(icon).text_color(t.muted_foreground))
+                    .child(div().min_w_0().font_px(13.).medium().child(label))
+                },
+            )))
     }
 
     fn history_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *tokens(cx);
-        if self.history.is_empty() {
+        let history = match &self.history {
+            None => return ui::loading("讀取對話紀錄", cx).into_any_element(),
+            Some(Err(error)) => {
+                return ui::Empty::failed("讀不到對話紀錄", error.clone())
+                    .action(
+                        ui::outline("retry-history", "再試一次")
+                            .on_click(cx.listener(|panel, _, window, cx| panel.load_history(window, cx))),
+                    )
+                    .render(cx)
+                    .into_any_element();
+            }
+            Some(Ok(history)) => history,
+        };
+        if history.is_empty() {
             return ui::Empty::new(IconName::MessageSquare, "還沒有對話紀錄")
-                .description("和助教的對話會存在這門課裡，之後可以回來接著問。")
+                .description("之後可以從這裡回來接著問。")
                 .render(cx)
                 .into_any_element();
         }
@@ -582,17 +647,17 @@ impl AgentPanel {
             .p_2()
             .gap(px(1.))
             .child(div().px_2().pt_1().pb_1p5().font_px(12.).medium().quiet(cx).child("這門課的對話"))
-            .children(self.history.iter().map(|chat| {
+            .children(history.iter().map(|chat| {
                 let id = chat.id.clone();
                 let title =
                     chat.title.clone().filter(|title| !title.is_empty()).unwrap_or_else(|| "未命名的對話".into());
-                let active = self.chat.as_ref() == Some(&chat.id);
+                let active = self.saved.id.as_ref() == Some(&chat.id);
                 ui::pressable(
                     SharedString::from(format!("chat-{id}")),
                     title.clone(),
                     cx,
                     cx.listener(move |panel, _, window, cx| {
-                        panel.open_chat(id.clone(), window, cx);
+                        panel.open_chat(id.clone(), false, window, cx);
                     }),
                 )
                 .rounded(px(6.))
@@ -652,6 +717,16 @@ impl AgentPanel {
                                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
                                 panel.copied = Some(index);
                                 cx.notify();
+                                cx.spawn(async move |panel, cx| {
+                                    cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                                    let _ = panel.update(cx, |panel, cx| {
+                                        if panel.copied == Some(index) {
+                                            panel.copied = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
                             },
                         )))
                     });
@@ -686,11 +761,21 @@ impl AgentPanel {
                             .child("助教沒有完成回覆"),
                     )
                     .child(div().mt_1().font_px(12.5).child(text.clone()))
+                    .when(index == last && self.turn.is_none() && self.saved.pending.is_some(), |error| {
+                        error.child(
+                            div().mt_2().child(
+                                ui::outline("retry-question", "再問一次")
+                                    .small()
+                                    .icon(Icon::new(IconName::RotateCw))
+                                    .on_click(cx.listener(|panel, _, window, cx| panel.send(Ask::Retry, window, cx))),
+                            ),
+                        )
+                    })
                     .into_any_element(),
                 Item::Finished { stopped, seconds } => div()
                     .font_px(12.)
                     .quiet(cx)
-                    .child(format!("{}，花了 {seconds} 秒", if *stopped { "已停止" } else { "完成" }))
+                    .child(format!("{}，{seconds} 秒", if *stopped { "已停止" } else { "完成" }))
                     .into_any_element(),
             });
         }
@@ -773,7 +858,11 @@ impl AgentPanel {
     fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = *tokens(cx);
         let chip = |id: &'static str, text: String, remove: Option<fn(&mut ChatContext)>, cx: &mut Context<Self>| {
-            let full = SharedString::from(text.clone());
+            let full = if remove.is_none() {
+                SharedString::from("助教會以這一頁的投影片、筆記和老師的講解為主回答")
+            } else {
+                SharedString::from(text.clone())
+            };
             div()
                 .id(id)
                 .flex()
@@ -792,7 +881,7 @@ impl AgentPanel {
                 .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                 .child(div().min_w_0().truncate().child(text))
                 .children(remove.map(|remove| {
-                    ui::tool((id, 1usize), IconName::X, "移除").xsmall().on_click(cx.listener(
+                    ui::tool((id, 1usize), IconName::X, "移除這段內容").xsmall().on_click(cx.listener(
                         move |panel, _, _, cx| {
                             remove(&mut panel.context);
                             cx.notify();
@@ -809,17 +898,22 @@ impl AgentPanel {
         if self.context.region.is_some() {
             chips.push(chip("chip-region", "投影片框選範圍".into(), Some(|context| context.region = None), cx));
         }
-        let panel = cx.entity();
-        let modes = Mode::ALL.map(|mode| (mode, mode.label(), None));
         let running = self.turn.is_some();
+        let modes = Mode::ALL.map(|mode| {
+            ui::ghost(mode.id(), mode.label())
+                .xsmall()
+                .selected(self.mode == mode)
+                .tooltip(mode.hint())
+                .disabled(running)
+                .on_click(cx.listener(move |panel, _, window, cx| panel.set_mode(mode, window, cx)))
+        });
         let empty = self.input.read(cx).value().trim().is_empty();
         let service = chosen(cx).map_or("AI", |now| if now.account.provider == "codex" { "Codex" } else { "Claude" });
         let action = if running {
-            ui::outline("stop", "停止").small().on_click(cx.listener(|panel, _, window, cx| panel.stop(window, cx)))
+            ui::outline("stop", "停止回覆").small().on_click(cx.listener(|panel, _, window, cx| panel.stop(window, cx)))
         } else {
             ui::primary("send", "送出").small().disabled(empty).on_click(cx.listener(|panel, _, window, cx| {
-                let text = panel.input.read(cx).value().to_string();
-                panel.send(text, None, window, cx);
+                panel.send(Ask::Draft, window, cx);
             }))
         };
         div()
@@ -843,9 +937,7 @@ impl AgentPanel {
                             .gap_2()
                             .px_2()
                             .pb_2()
-                            .child(ui::segmented("mode", &modes, self.mode, cx, move |mode, window, cx| {
-                                panel.update(cx, |panel, cx| panel.set_mode(mode, window, cx));
-                            }))
+                            .child(div().flex().items_center().gap(px(2.)).children(modes))
                             .child(action),
                     ),
             )
@@ -899,6 +991,9 @@ impl Render for AgentPanel {
             .flex_col()
             .bg(t.background)
             .child(self.header(connected, connecting, cx));
+        if self.opening.is_some() {
+            return panel.child(ui::loading("讀取上次的對話", cx));
+        }
         if loading {
             return panel.child(ui::loading("檢查 AI 帳號", cx));
         }
@@ -921,6 +1016,21 @@ impl Render for AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_replaces_only_the_failed_turn_including_its_tools() {
+        let user = |text: &str| Item::User { text: text.into(), about: None };
+        let mut items = vec![user("first"), Item::Finished { stopped: false, seconds: 1 }];
+        for _ in 0..2 {
+            items.extend([
+                user("again"),
+                Item::Tools { tools: vec![describe("Read", "002.md")], open: true },
+                Item::Error("offline".into()),
+            ]);
+            replace_failed_turn(&mut items);
+            assert!(matches!(&items[..], [Item::User{text,..}, Item::Finished{..}] if text == "first"));
+        }
+    }
 
     #[test]
     fn tools_read_in_course_terms() {

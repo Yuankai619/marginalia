@@ -4,7 +4,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use gpui_kit::{
     Context, EventEmitter, IntoElement, ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _,
-    Window, assets::IconName, base::text::TextView, component::ActiveTheme as _, div, prelude::*, px, relative,
+    Window, base::text::TextView, component::ActiveTheme as _, div, prelude::*, px, relative,
 };
 use marginalia_client::Line;
 use marginalia_core::time::{VideoTime, format_time};
@@ -12,7 +12,7 @@ use marginalia_core::time::{VideoTime, format_time};
 use crate::{
     markdown::{Play, Selected},
     theme::tokens,
-    ui::{self, Empty, Look as _},
+    ui::{self, Look as _},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,17 +65,11 @@ impl Render for TranscriptList {
         let t = *tokens(cx);
         let parts = match &self.parts {
             None => return ui::loading("讀取逐字稿", cx),
-            Some(parts) if parts.is_empty() => {
-                return Empty::new(IconName::Captions, "這頁沒有逐字稿")
-                    .description("錄影還沒轉成文字，或老師沒有在這頁停留。")
-                    .render(cx)
-                    .into_any_element();
-            }
             Some(parts) => parts,
         };
         let mono = cx.theme().mono_font_family.clone();
         let size = if self.compact { 13. } else { 13.5 };
-        let last = parts.len() - 1;
+        let last = parts.len().saturating_sub(1);
         let rows = parts.iter().enumerate().map(|(index, (part, text))| {
             let at = VideoTime { video: part.video.clone(), time: part.line.start };
             let label = format_time(part.line.start);
