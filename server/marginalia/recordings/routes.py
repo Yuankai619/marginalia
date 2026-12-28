@@ -135,13 +135,15 @@ def router(jobs) -> APIRouter:
         if not data:
             raise HTTPException(422, "錄製分段不能是空的")
         try:
-            return await asyncio.to_thread(
-                store.append,
-                rid,
-                index,
-                data,
-                request.headers.get("X-Recording-Writer"),
-            )
+            # Not under its course's name: deleting that course has its own check for recordings.
+            with activity.hold(".recordings", activity.RECORD):
+                return await asyncio.to_thread(
+                    store.append,
+                    rid,
+                    index,
+                    data,
+                    request.headers.get("X-Recording-Writer"),
+                )
         except OSError as exc:
             raise HTTPException(507, "分段寫入失敗，請檢查磁碟空間") from exc
 
