@@ -38,12 +38,13 @@ fn a_wide_window_opens_the_assistant_unless_it_was_closed(cx: &mut TestAppContex
     let (mut driver, _) = open(dir.path(), cx);
     driver.cx.simulate_window_resize(driver.window.into(), size(px(1680.), px(1000.)));
     driver.act(|window, cx| go(reader_page(1), window, cx));
-    driver.until("assistant", |window, _| window.try_find("history"));
+    // The assistant also opens when signed out, without the history button.
+    driver.until("assistant", |window, _| window.try_find("close"));
     driver.click("pane-agent");
     driver.act(|window, cx| {
         window.render_frame(cx);
         assert_eq!(crate::session::settings(cx).show_agent, Some(false));
-        assert!(window.try_find("history").is_none());
+        assert!(window.try_find("close").is_none());
     });
     driver.close();
 }
