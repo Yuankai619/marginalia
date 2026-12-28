@@ -11,11 +11,9 @@ function open() {
         db.createObjectStore("parts", { keyPath: ["id", "index"] });
       db.createObjectStore("writers");
     };
-    connection.onsuccess = () => {
-      const db = connection.result;
-      db.onversionchange = () => db.close();
-      resolve(db);
-    };
+    // Only the owner closes the database. A pending upgrade must wait for
+    // spool.close() so an active recorder can still commit its final parts.
+    connection.onsuccess = () => resolve(connection.result);
     connection.onblocked = () => {
       connection.onsuccess = () => connection.result.close();
       reject(new Error("請先關閉舊版錄製分頁，再重試。"));

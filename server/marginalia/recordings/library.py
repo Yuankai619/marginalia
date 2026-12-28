@@ -14,8 +14,8 @@ from . import store
 from .models import ENCODER, unit
 
 lock = RLock()
-MIN_MATCH = 0.85
-CAUTIOUS_MATCH = 0.90
+MIN_MATCH = 0.80
+CAUTIOUS_MATCH = 0.82
 CHANNEL_STABILITY = 0.90
 SUGGEST = 0.72
 MARGIN = 0.12
@@ -76,6 +76,7 @@ def enroll(
     *,
     add_to: str | None = None,
     channel: np.ndarray | None = None,
+    confirmation: str | None = None,
 ) -> str:
     with lock:
         entries = read()
@@ -93,6 +94,14 @@ def enroll(
                 "createdAt": store.now(),
                 "vectors": [],
             }
+        if confirmation:
+            if add_to is None or channel is None:
+                raise ValueError("A confirmation requires an entry and both vectors")
+            # Legacy samples may lack a channel, so the two offsets can differ.
+            entry.setdefault("confirmations", {})[confirmation] = [
+                len(entry["vectors"]),
+                len(entry.get("channels", [])),
+            ]
         entry["vectors"].append(unit(vector).tolist())
         if channel is not None:
             entry.setdefault("channels", []).append(unit(channel).tolist())
@@ -111,11 +120,38 @@ def update(pid: str, *, name: str | None = None, source: str | None = None) -> d
             if source == pid:
                 raise HTTPException(422, "不能合併同一筆聲紋")
             other = find(entries, source)
+            for token, (v, c) in other.get("confirmations", {}).items():
+                entry.setdefault("confirmations", {})[token] = [
+                    v + len(entry["vectors"]),
+                    c + len(entry.get("channels", [])),
+                ]
             entry["vectors"].extend(other["vectors"])
             entry.setdefault("channels", []).extend(other.get("channels", []))
             del entries[source]
         write(entries)
         return public(entry)
+
+
+def remove_confirmation(token: str) -> None:
+    with lock:
+        entries = read()
+        for entry in entries.values():
+            marks = entry.get("confirmations", {})
+            if token not in marks:
+                continue
+            indices = marks.pop(token)
+            for i, key in enumerate(("vectors", "channels")):
+                del entry[key][indices[i]]
+                if not entry[key]:
+                    del entry[key]
+                for pair in marks.values():
+                    if pair[i] > indices[i]:
+                        pair[i] -= 1
+            if not marks:
+                del entry["confirmations"]
+            write(entries)
+            return
+        # The user may have already deleted the entire voiceprint.
 
 
 def delete(pid: str) -> None:

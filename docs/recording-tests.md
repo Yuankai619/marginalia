@@ -61,9 +61,11 @@ before validation on another 192. A further 160 unseen voices in the speakerphon
 test exercise both decision thresholds. Each split changes all four sentences and the
 simulator. For each channel, identify against the full gallery, remove the true speaker
 and repeat, then count single-entry impostor accepts. The script prints aggregate
-counts and peak impostor scores. It checks for correct automatic matches and rejects
-any false automatic name under the production rule. It never saves audio, embeddings
-or a library.
+counts and peak impostor scores. Each split must have correct automatic matches
+and fewer than 0.1% false accepts on one-to-one impostor comparisons. Report wrong
+automatic names and wrong suggestions in the multi-person searches separately.
+This guard cannot establish a population error bound. The benchmark never saves
+audio, embeddings or a library.
 
 The duration test generates three hours of low-bitrate blank video with a silent track,
 submits the bytes in 5,400 parts through the actual storage code, reloads the cursor, retries
@@ -97,7 +99,9 @@ a strict commit before encoder start, crashes **its own disposable Chromium** af
 three seconds and reopens the profile. It also loses a writer with one acknowledged
 chunk and a local tail. After the shorter timeout, recovery must finalize the prefix
 without another PUT, allow export of the tail and distinguish deleted links from
-damaged recordings. It removes both recordings before the next test.
+damaged recordings. It also requests a future IndexedDB upgrade while a writer
+is active and checks that the final part survives. It removes both recordings
+before the next test.
 The full test tries to finish and discard from another browser profile, drops
 connectivity, closes the tab, exports the remaining bytes, restores from IndexedDB
 and finishes the first capture. It verifies timestamp playback, enrollment,
@@ -126,6 +130,8 @@ for at least 3,660 seconds of wall time. It waits for full speaker analysis and
 transcription, checks the published video and last transcript timestamp reach one
 hour, and reports elapsed time and peak sampled MiB. It samples RSS and proportional
 set size (PSS) every five seconds during capture and every two seconds after stop.
+It also reports averages of the first and last 12 capture samples. Failure to
+read PSS due to insufficient permissions fails the run.
 The totals cover the Chromium and backend process trees, including child FFmpeg
 processes. Shared memory can appear multiple times in summed RSS. Samples exclude
 Vite, the test runner and GPU memory. Short-lived peaks between samples can be missed.
@@ -149,6 +155,11 @@ end-to-end processing and time coverage. It does not measure text or speaker acc
 | --- | ---: | ---: | ---: | ---: |
 | Capture | 1,461 | 722 | 137 | 131 |
 | Processing | 929 | 567 | 1,218 | 1,147 |
+
+These historical peaks apply to `small`, a fake display and no shared audio.
+They do not estimate memory for the default `large-v3-turbo` model. This run
+predates the first/last minute averages and the stricter PSS permission check,
+so no trend can be inferred from the peaks.
 
 A separate one-second sample of the backend PID with `nvidia-smi` peaked at
 566 MiB of GPU memory. Memory use, file size and speed depend on the screen,

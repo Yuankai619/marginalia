@@ -156,6 +156,39 @@ async function recover(page, id, force) {
   await page.getByText("找不到錄製紀錄", { exact: true }).waitFor();
 }
 
+// Run last. Upgrading this disposable profile makes it unreadable by v2.
+async function upgradeDuringCapture(page) {
+  await page.goto(url + "/src/recordings/api.ts");
+  const stored = await page.evaluate(async () => {
+    const { spool } = await import("/src/recordings/spool.ts");
+    const id = "c".repeat(32);
+    const queue = await spool(id, { writer: "d".repeat(32) });
+    const next = indexedDB.open("marginalia-recordings", 3);
+    try {
+      await new Promise((resolve, reject) => {
+        next.onblocked = resolve;
+        next.onupgradeneeded = () => reject(new Error("Closed an active writer"));
+        next.onerror = () => reject(next.error);
+      });
+      await queue.add(0, new Blob(["after upgrade request"]));
+    } finally {
+      queue.close();
+    }
+    return new Promise((resolve, reject) => {
+      next.onerror = () => reject(next.error);
+      next.onsuccess = () => {
+        const db = next.result;
+        const read = db.transaction("parts").objectStore("parts").get([id, 0]);
+        read.onsuccess = () => resolve(read.result.blob.text());
+        read.onerror = () => reject(read.error);
+        db.close();
+      };
+    });
+  });
+  assert.equal(stored, "after upgrade request");
+  console.log("Deferred IndexedDB upgrade until the active writer closed");
+}
+
 async function main() {
   assert.ok(["127.0.0.1", "localhost"].includes(new URL(url).hostname));
   for (const name of ["courses", "recordings"]) {
@@ -225,6 +258,7 @@ async function main() {
     console.log(
       "Forced recovery saved only the prefix and kept the local tail for export",
     );
+    await upgradeDuringCapture(page);
   } finally {
     await context.close();
     fs.rmSync(profile, { recursive: true, force: true });

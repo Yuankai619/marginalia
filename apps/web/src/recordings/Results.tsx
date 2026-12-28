@@ -15,7 +15,7 @@ import {
   request,
   sessionPath,
 } from "./api";
-import { EditRecording, EditSpeaker } from "./Edits";
+import { EditRecording, EditSpeaker, Suggestion } from "./Edits";
 
 const reasons = {
   overlap: "同時說話",
@@ -123,17 +123,20 @@ function Report({
                       聲紋自動辨識
                     </p>
                   )}
-                  {s.match === "uncertain" && (
-                    <p className="mt-1 break-words text-[0.8125rem]">
-                      {s.suggestion
-                        ? `可能是「${s.suggestion}」，請確認`
-                        : "聲紋比對不確定"}
-                    </p>
+                  {s.match === "uncertain" && !s.suggestion && (
+                    <p className="mt-1 text-[0.8125rem]">聲紋比對不確定</p>
                   )}
                   {s.match === "manual" && s.voiceprint && (
                     <p className="mt-1 text-[0.8125rem] text-brand">
                       已儲存聲紋
                     </p>
+                  )}
+                  {(s.suggestion || s.undoConfirmation) && (
+                    <Suggestion
+                      recording={recording.id}
+                      speaker={s}
+                      update={update}
+                    />
                   )}
                 </div>
                 <EditSpeaker

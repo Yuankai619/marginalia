@@ -41,10 +41,19 @@ function memory(root) {
       const data = fs.readFileSync(`/proc/${pid}/smaps_rollup`, "utf8");
       pss += Number(data.match(/^Pss:\s+(\d+)/m)[1]);
     } catch (err) {
-      if (!["ENOENT", "ESRCH", "EACCES"].includes(err.code)) throw err;
+      if (!["ENOENT", "ESRCH"].includes(err.code)) throw err;
     }
   }
   return { rssMiB: Math.round(rss / 1024), pssMiB: Math.round(pss / 1024) };
+}
+
+function mean(samples) {
+  return Object.fromEntries(
+    Object.keys(samples[0]).map((key) => [
+      key,
+      Math.round(samples.reduce((sum, row) => sum + row[key], 0) / samples.length),
+    ]),
+  );
 }
 
 async function main() {
@@ -64,6 +73,8 @@ async function main() {
     ],
   });
   const peaks = {};
+  const firstMinute = [];
+  const lastMinute = [];
   function sample(phase) {
     const browser = memory(server.process().pid);
     const backend = memory(serverPid);
@@ -73,6 +84,12 @@ async function main() {
       backendRSS: backend.rssMiB,
       backendPSS: backend.pssMiB,
     };
+    if (phase === "capture") {
+      // Keep one minute at each end, sampled every five seconds.
+      if (firstMinute.length < 12) firstMinute.push(current);
+      lastMinute.push(current);
+      if (lastMinute.length > 12) lastMinute.shift();
+    }
     const peak = (peaks[phase] ??= {});
     for (const [key, value] of Object.entries(current))
       peak[key] = Math.max(value, peak[key] || 0);
@@ -158,6 +175,8 @@ async function main() {
             speakers: result.speakers.length,
             latest,
             peaks,
+            captureFirstMinute: mean(firstMinute),
+            captureLastMinute: mean(lastMinute),
           }),
         );
         assert.ok(video.duration >= 3600 && latest >= 3600);
