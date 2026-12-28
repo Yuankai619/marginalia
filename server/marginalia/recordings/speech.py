@@ -54,7 +54,7 @@ def _converter():
 
 # OpenCC can interpret surnames as common words and 只影 as a classifier.
 _PRESERVE = re.compile(
-    r"(?<=姓).|.(?=教授|老[师師]|同[学學]|先生|女士|主任|博士|助教)"
+    r"(?<=姓).|[余于范干岳云游朴郁涂咸](?=教授|老[师師]|同[学學]|先生|女士|主任|博士|助教|[医醫][生師师])"
     r"|后里(?!面|边|头)|只(?=影响)"
 )
 

@@ -371,6 +371,9 @@ def test_traditional_text_is_unchanged(text):
         ("课本里面有很多不同的例子", "課本裡面有很多不同的例子"),
         ("然后里面有两个例子。", "然後裡面有兩個例子。"),
         ("CPU是怎么工作的", "CPU是怎麼工作的"),
+        ("然后老师问，这里同学多吗？", "然後老師問，這裡同學多嗎？"),
+        ("余先生和范医生在后面说话。", "余先生和范醫生在後面說話。"),
+        ("之后同学们会请岳老师来。", "之後同學們會請岳老師來。"),
     ],
 )
 def test_only_simplified_parts_are_converted(source, expected):
