@@ -367,6 +367,8 @@ what is explicitly listed there and nothing else, titles and metadata included.
 - A finished ZIP is offered and downloadable only while the course would still publish the same content (410 after).
 - Recordings: the published video entry has its title, date and pages like any other. Media, sessions, speakers and
   voiceprints are never read by the export.
+- A recording with a published transcript links from the course page to `/c/<c>/v/<v>`, a page of the exported site that
+  shows all of it: what no slide matches would be readable nowhere else.
 
 ### Files
 

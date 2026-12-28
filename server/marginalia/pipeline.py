@@ -73,6 +73,9 @@ def process(course: Course, decks: list[str] | None = None, progress: Progress =
         step = _step(transcription_progress, index / len(to_transcribe), 1 / len(to_transcribe), titles[video])
         try:
             transcribe.transcribe_video(course, video, step)
+        except JobError as exc:
+            # Already says what to do, such as making room on the disk.
+            raise JobError(f"「{titles[video]}」沒有轉成文字。{exc}") from exc
         except Exception as exc:
             raise JobError(
                 f"「{titles[video]}」沒辦法轉成文字，檔案可能壞了，或第一次使用時沒有網路可以下載語音模型"

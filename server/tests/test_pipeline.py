@@ -1,8 +1,11 @@
 import os
+import re
 
 import pytest
 
 from marginalia import pipeline
+from marginalia.errors import JobError
+from marginalia.speech_model import PROBLEMS
 from marginalia.store import write_json
 
 
@@ -90,6 +93,23 @@ def test_process_retranscribes_replaced_sources_with_real_scan(monkeypatch, cour
 
     assert transcribed == ["recording"]
     assert result["transcribed"] == ["recording"]
+
+
+@pytest.mark.parametrize("problem, shown", [
+    (JobError(PROBLEMS["space"]), "「錄音」沒有轉成文字。磁碟空間不足，無法下載語音模型。請清出空間後重試"),
+    (ValueError("bad frame"), "「錄音」沒辦法轉成文字，檔案可能壞了，或第一次使用時沒有網路可以下載語音模型"),
+])
+def test_process_keeps_the_reason_a_recording_was_not_transcribed(monkeypatch, course, problem, shown):
+    register(course, [], [{"id": "recording", "kind": "audio", "title": "錄音"}])
+    monkeypatch.setattr(pipeline.ingest, "scan", lambda _: course.manifest())
+    monkeypatch.setattr(pipeline.align, "align_course", lambda *_: {"segments": []})
+
+    def fail(*_):
+        raise problem
+
+    monkeypatch.setattr(pipeline.transcribe, "transcribe_video", fail)
+    with pytest.raises(JobError, match=f"^{re.escape(shown)}$"):
+        pipeline.process(course)
 
 
 @pytest.mark.parametrize("missing", [("slides", "002.webp"), ("thumbs", "001.webp"), None])

@@ -874,3 +874,5 @@ def test_export_lists_what_it_publishes_and_leaves_out_what_is_excluded(client, 
     exclude = {"transcripts": True, "edited": True, "speakerNotes": True, "exams": ["e"]}
     text = archive_text(client, "demo", export_site("demo", exclude=exclude)["id"])
     assert not any(t in text for t in private) and "期中考" not in text
+    # The site links to a transcript only when it has one.
+    assert '"transcriptStatus": "done"' in everything and '"transcriptStatus": "done"' not in text
