@@ -261,9 +261,12 @@ def _add_pause(app: FastAPI, jobs: JobRunner) -> None:
     @app.post("/api/desktop/pause", status_code=204)
     async def pause():
         activity.pause()  # first, so that nothing slips in between the checks
-        if work := jobs.busy() or recording_store.under_way():
+        try:
+            if work := jobs.busy() or recording_store.under_way():
+                raise activity.Busy(f"{work}，完成後才能更新")
+        except BaseException:
             activity.resume()
-            raise activity.Busy(f"{work}，完成後才能更新")
+            raise
 
     @app.delete("/api/desktop/pause", status_code=204)
     async def resume():

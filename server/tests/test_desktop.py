@@ -242,6 +242,17 @@ def test_nothing_starts_once_an_update_has_the_backend_to_itself(tmp_path, monke
     assert client.post("/api/recordings", json=recording, headers=writer).status_code == 200
 
 
+def test_a_check_that_fails_does_not_leave_the_backend_paused(tmp_path, monkeypatch):
+    demo_course(tmp_path, monkeypatch)
+    runner = JobRunner()
+    client = TestClient(create_app(runner, token=TOKEN), headers={"Authorization": f"Bearer {TOKEN}"})
+    monkeypatch.setattr(runner, "busy", lambda: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        client.post("/api/desktop/pause")
+    with activity.hold("demo"):
+        pass
+
+
 def test_the_web_app_cannot_be_paused():
     assert TestClient(create_app(JobRunner())).post("/api/desktop/pause").status_code == 404
 

@@ -123,7 +123,8 @@ def under_way() -> str | None:
     """Says so when any device is recording."""
     for path in private().glob("*/session.json"):
         try:
-            if load(path.parent.name)["state"] == "recording" and active(path.parent.name):
+            record = load(path.parent.name)
+            if record["state"] == "recording" and active(record):
                 return "還有錄製在進行"
         except (HTTPException, OSError):  # damaged or just discarded: nobody is writing to it
             continue
