@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -44,6 +44,8 @@ fn make_course(courses: &Path) {
 struct Driver<'a> {
     cx: &'a mut TestAppContext,
     window: WindowHandle<Root>,
+    /// The backend's log, shown when a wait fails.
+    log: PathBuf,
 }
 
 impl Driver<'_> {
@@ -67,7 +69,9 @@ impl Driver<'_> {
             if let Some(result) = result {
                 return result;
             }
-            assert!(Instant::now() < deadline, "waited too long for {what}");
+            if Instant::now() >= deadline {
+                panic!("waited too long for {what}\n{}", fs::read_to_string(&self.log).unwrap_or_default());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -80,6 +84,7 @@ fn open<'a>(dir: &Path, cx: &'a mut TestAppContext) -> (Driver<'a>, Entity<Shell
     cx.executor().allow_parking();
     let settings = Settings { welcomed: true, check_updates: false, courses: Some(courses), ..Settings::default() };
     let paths = Paths { data: dir.join("data"), install: None };
+    let log = paths.log("backend.log");
     cx.update(|cx| crate::start(paths, settings, cx));
     let mut made = None;
     let window = cx.add_window(|window, cx| {
@@ -89,7 +94,7 @@ fn open<'a>(dir: &Path, cx: &'a mut TestAppContext) -> (Driver<'a>, Entity<Shell
     });
     // Tall enough to need no scrolling.
     cx.simulate_window_resize(window.into(), size(px(1280.), px(2000.)));
-    let mut driver = Driver { cx, window };
+    let mut driver = Driver { cx, window, log };
     driver.until("the backend", |_, cx| crate::session::client(cx));
     (driver, made.unwrap())
 }
