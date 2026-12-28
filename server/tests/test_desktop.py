@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 
@@ -75,6 +76,19 @@ def test_portable_output_matches_the_posix_rules(tmp_path):
     store_portable.unlink_output(root / "a" / "b.txt")
     store_portable.unlink_output(root / "a" / "b.txt")
     assert store_portable.read_pinned(root / "a" / "b.txt") is None
+
+
+def test_portable_output_waits_for_a_reader(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"one")
+    (tmp_path / "other.txt").write_bytes(b"other")
+    reader = (tmp_path / "a.txt").open("rb")
+    if os.name == "nt":
+        with pytest.raises(PermissionError):
+            os.replace(tmp_path / "other.txt", tmp_path / "a.txt")
+    threading.Timer(0.3, reader.close).start()
+    with store_portable.atomic_output(tmp_path / "a.txt") as output:
+        output.write(b"two")
+    assert (tmp_path / "a.txt").read_bytes() == b"two"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="needs symlinks")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -38,6 +39,16 @@ def _destination(path: Path, root: Path | None) -> Path:
     return destination
 
 
+def _replace(source: Path, destination: Path) -> None:
+    """Windows refuses to replace a file while anything has it open: a reader, a virus scanner, a sync program."""
+    for wait in (0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            return os.replace(source, destination)
+        except PermissionError:
+            time.sleep(wait)
+    os.replace(source, destination)
+
+
 @contextmanager
 def atomic_output(path: Path, *, root: Path | None = None) -> Iterator[BinaryIO]:
     if _is_link(path):
@@ -49,7 +60,7 @@ def atomic_output(path: Path, *, root: Path | None = None) -> Iterator[BinaryIO]
         # Opened by path so that `output.name` can be handed to another program, which has no /dev/fd here.
         with open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
             yield output
-        os.replace(temporary, destination)
+        _replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 
