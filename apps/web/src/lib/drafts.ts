@@ -188,6 +188,7 @@ export type Target<S extends Text> = {
   write: (
     markdown: string,
     version: string | null,
+    requireOpen: () => void,
   ) => Promise<{ saved: S } | { conflict: S | null }>;
   /** Shows what is saved now. */
   show: (saved: S | null) => void;
@@ -207,7 +208,7 @@ export type DraftState<S extends Text> = {
   /** What someone else saved meanwhile (null: it was deleted); undefined: nothing to decide. */
   conflict: S | null | undefined;
 };
-/** A save found that its place is gone; the text is now open as something new, and the user has been told. */
+/** A draft moved or was replaced while saving. The old request no longer applies to the editor. */
 export class Moved extends Error {}
 /** Text the user gave up, for a while. */
 export type GivenUp = { parts: Parts; draft: Draft };
@@ -320,9 +321,14 @@ export class DraftSession<S extends Text> {
       const { markdown } = open;
       if (UPLOAD_PLACEHOLDER.test(markdown)) return "image";
       if (markdown === open.base) return "same";
-      const outcome = await target.write(markdown, open.version);
+      // Reopening even the same section starts another edit. Typing in this one keeps its target.
+      const requireOpen = () => {
+        if (this.state.open?.target !== target) throw new Moved();
+      };
+      const outcome = await target.write(markdown, open.version, requireOpen);
       if ("conflict" in outcome) {
-        if (this.isOpen(target.parts)) this.set({ conflict: outcome.conflict });
+        requireOpen();
+        this.set({ conflict: outcome.conflict });
         return "conflict";
       }
       const { saved } = outcome;

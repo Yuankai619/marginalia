@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from threading import RLock
-from uuid import uuid4
+from uuid import NAMESPACE_OID, uuid4, uuid5
 
 import numpy as np
 from fastapi import HTTPException
@@ -21,6 +21,33 @@ SUGGEST = 0.72
 MARGIN = 0.12
 
 
+def _legacy_samples(entry: dict) -> list[dict]:
+    # Old libraries only identified confirmed samples. Stable fallback ids
+    # survive repeated reads, then get persisted on the first mutation.
+    confirmed = {
+        i: (token, channel)
+        for token, (i, channel) in entry.pop("confirmations", {}).items()
+    }
+    count = len(entry["vectors"])
+    channels = len(entry.get("channels", []))
+    rows = []
+    for i in range(count):
+        row = {
+            "id": uuid5(NAMESPACE_OID, f"{entry['id']}/{i}").hex,
+            "source": None,
+            "addedAt": entry["createdAt"] if i == 0 else None,
+        }
+        if i in confirmed:
+            row["id"], row["channel"] = confirmed[i]
+        elif channels == count:
+            row["channel"] = i
+        elif not channels:
+            row["channel"] = None
+        # In partial arrays the original pairing may have been lost on merge.
+        rows.append(row)
+    return rows
+
+
 def read() -> dict:
     path = store.private("voiceprints.json")
     if not path.exists():
@@ -28,6 +55,9 @@ def read() -> dict:
     data = read_json(path)
     if not data or data.get("model") != ENCODER:
         raise HTTPException(409, "聲紋庫版本不相容")
+    for entry in data["entries"].values():
+        if "sampleInfo" not in entry:
+            entry["sampleInfo"] = _legacy_samples(entry)
     return data["entries"]
 
 
@@ -63,6 +93,18 @@ def find(entries: dict, pid: str) -> dict:
     return entries[pid]
 
 
+def samples(pid: str) -> list[dict]:
+    entry = find(read(), pid)
+    return [
+        {key: row[key] for key in ("id", "addedAt", "source")}
+        for row in entry["sampleInfo"]
+    ]
+
+
+def has_sample(entry: dict, token: str) -> bool:
+    return any(row["id"] == token for row in entry["sampleInfo"])
+
+
 def check_name(entries: dict, name: str, pid: str | None) -> None:
     if any(k != pid and e["name"] == name for k, e in entries.items()):
         raise HTTPException(
@@ -76,7 +118,8 @@ def enroll(
     *,
     add_to: str | None = None,
     channel: np.ndarray | None = None,
-    confirmation: str | None = None,
+    sample_id: str | None = None,
+    source: dict | None = None,
 ) -> str:
     with lock:
         entries = read()
@@ -93,15 +136,18 @@ def enroll(
                 "name": name,
                 "createdAt": store.now(),
                 "vectors": [],
+                "sampleInfo": [],
             }
-        if confirmation:
-            if add_to is None or channel is None:
-                raise ValueError("A confirmation requires an entry and both vectors")
-            # Legacy samples may lack a channel, so the two offsets can differ.
-            entry.setdefault("confirmations", {})[confirmation] = [
-                len(entry["vectors"]),
-                len(entry.get("channels", [])),
-            ]
+        entry["sampleInfo"].append(
+            {
+                "id": sample_id or uuid4().hex,
+                "addedAt": store.now(),
+                "source": source,
+                "channel": len(entry.get("channels", []))
+                if channel is not None
+                else None,
+            }
+        )
         entry["vectors"].append(unit(vector).tolist())
         if channel is not None:
             entry.setdefault("channels", []).append(unit(channel).tolist())
@@ -120,11 +166,10 @@ def update(pid: str, *, name: str | None = None, source: str | None = None) -> d
             if source == pid:
                 raise HTTPException(422, "不能合併同一筆聲紋")
             other = find(entries, source)
-            for token, (v, c) in other.get("confirmations", {}).items():
-                entry.setdefault("confirmations", {})[token] = [
-                    v + len(entry["vectors"]),
-                    c + len(entry.get("channels", [])),
-                ]
+            for sample in other["sampleInfo"]:
+                if sample.get("channel") is not None:
+                    sample["channel"] += len(entry.get("channels", []))
+            entry["sampleInfo"].extend(other["sampleInfo"])
             entry["vectors"].extend(other["vectors"])
             entry.setdefault("channels", []).extend(other.get("channels", []))
             del entries[source]
@@ -132,26 +177,48 @@ def update(pid: str, *, name: str | None = None, source: str | None = None) -> d
         return public(entry)
 
 
+def _remove(entries: dict, entry: dict, token: str) -> None:
+    rows = entry["sampleInfo"]
+    index = next((i for i, row in enumerate(rows) if row["id"] == token), None)
+    if index is None:
+        raise HTTPException(404, "找不到聲紋樣本")
+    removed = rows.pop(index)
+    del entry["vectors"][index]
+    if not rows:
+        del entries[entry["id"]]
+    elif entry.get("channels"):
+        channels = entry["channels"]
+        if "channel" in removed:
+            keep = [i for i in range(len(channels)) if i != removed["channel"]]
+        else:
+            # Never retain a possibly deleted variant from a partial legacy
+            # library. Only keep variants still linked to a specific sample.
+            keep = sorted(r["channel"] for r in rows if r.get("channel") is not None)
+        positions = {old: new for new, old in enumerate(keep)}
+        for row in rows:
+            if row.get("channel") is not None:
+                row["channel"] = positions[row["channel"]]
+        if keep:
+            entry["channels"] = [channels[i] for i in keep]
+        else:
+            del entry["channels"]
+    write(entries)
+
+
+def remove_sample(pid: str, token: str) -> None:
+    with lock:
+        entries = read()
+        _remove(entries, find(entries, pid), token)
+
+
 def remove_confirmation(token: str) -> None:
     with lock:
         entries = read()
         for entry in entries.values():
-            marks = entry.get("confirmations", {})
-            if token not in marks:
-                continue
-            indices = marks.pop(token)
-            for i, key in enumerate(("vectors", "channels")):
-                del entry[key][indices[i]]
-                if not entry[key]:
-                    del entry[key]
-                for pair in marks.values():
-                    if pair[i] > indices[i]:
-                        pair[i] -= 1
-            if not marks:
-                del entry["confirmations"]
-            write(entries)
-            return
-        # The user may have already deleted the entire voiceprint.
+            if has_sample(entry, token):
+                _remove(entries, entry, token)
+                return
+        # The sample or entire voiceprint may already have been deleted.
 
 
 def delete(pid: str) -> None:

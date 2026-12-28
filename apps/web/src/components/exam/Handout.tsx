@@ -86,7 +86,7 @@ export function Handout({
   /** One section, for the editor. */
   const target = (section: number): Target<SavedSection> => ({
     parts: ["handout", examKey, section],
-    write: async (markdown, base) => {
+    write: async (markdown, base, requireOpen) => {
       try {
         const outcome = await answered(
           data
@@ -94,11 +94,11 @@ export function Handout({
             .then((saved) => ({ ...saved, markdown })),
         );
         if ("conflict" in outcome && !outcome.conflict && base !== null)
-          await moveToEnd(section);
+          await moveToEnd(section, requireOpen);
         return outcome;
       } catch (reason) {
         if (reason instanceof HttpError && reason.status === 404)
-          await moveToEnd(section);
+          await moveToEnd(section, requireOpen);
         throw reason;
       }
     },
@@ -110,8 +110,10 @@ export function Handout({
     return moved;
   };
   /** After a save was refused: when the handout got shorter and `section` is gone, its text becomes a new last one. */
-  const moveToEnd = async (section: number) => {
+  const moveToEnd = async (section: number, requireOpen: () => void) => {
+    requireOpen();
     const now = await data.handout(courseId, examId).catch(() => null);
+    requireOpen();
     if (!now || now.some((s) => s.section === section)) return;
     setSections(now);
     if (append((now.at(-1)?.section ?? 0) + 1)) throw new Moved();
