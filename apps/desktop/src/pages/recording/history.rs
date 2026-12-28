@@ -188,16 +188,20 @@ impl RecordingPage {
             return;
         }
         let course = self.library.course(&record.course);
+        let title = limited(&record.title, 120, window, cx);
+        let course_name = limited(&course, 200, window, cx);
+        title.read(cx).focus_handle(cx).focus(window, cx);
         self.form = Some(Form::Move {
-            title: limited(&record.title, 120, window, cx),
+            _changes: [self.form_field(&title, window, cx), self.form_field(&course_name, window, cx)],
+            title,
             course: record.course.clone(),
-            course_name: limited(&course, 200, window, cx),
+            course_name,
         });
         cx.notify();
     }
 
     pub(super) fn move_form(&self, record: &Recording, cx: &Context<Self>) -> Option<gpui_kit::Div> {
-        let Some(Form::Move { title, course, course_name }) = &self.form else { return None };
+        let Some(Form::Move { title, course, course_name, .. }) = &self.form else { return None };
         let courses = &self.library.courses;
         let mut options: Vec<_> = courses.iter().map(|c| (c.id.clone(), c.title.clone())).collect();
         if let Some(old) = &record.original_course
@@ -261,13 +265,16 @@ impl RecordingPage {
         )
     }
 
-    fn apply_move(&mut self, record: &Recording, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(client), Some(Form::Move { title, course, course_name })) = (client(cx), &self.form) else {
+    pub(super) fn apply_move(&mut self, record: &Recording, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(client), Some(Form::Move { title, course, course_name, .. })) = (client(cx), &self.form) else {
             return;
         };
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
         let (id, title, course, name) = (record.id.clone(), read(title), course.clone(), read(course_name));
         let moving = course != record.course;
+        if title.is_empty() || (!moving && name.is_empty()) {
+            return;
+        }
         let to = self.library.courses.iter().find(|c| c.id == course).map(|c| c.title.clone());
         let rename = !moving && to.as_ref() != Some(&name);
         let done = to.filter(|_| moving).map_or_else(|| "已儲存".into(), |to| format!("已移到「{to}」"));

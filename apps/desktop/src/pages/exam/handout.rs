@@ -596,11 +596,13 @@ impl Render for Handout {
             }
             Some(Ok(_)) => {}
         }
-        let contents = window.viewport_size().width >= px(CONTENTS) && !self.sections().is_empty();
+        let empty = self.sections().is_empty();
+        let contents = window.viewport_size().width >= px(CONTENTS) && !empty;
         let rows = cx.processor(|handout: &mut Self, index: usize, _: &mut Window, cx: &mut Context<Self>| {
             handout.row(index, cx)
         });
-        page.when(contents, |page| page.child(self.contents(cx)))
-            .child(list(self.list.clone(), rows).flex_1().min_w_0().h_full().pt_2())
+        page.when(contents, |page| page.child(self.contents(cx))).when(empty, |page| page.justify_center()).child(
+            list(self.list.clone(), rows).flex_1().min_w_0().when(empty, |list| list.max_w(px(860.))).h_full().pt_2(),
+        )
     }
 }

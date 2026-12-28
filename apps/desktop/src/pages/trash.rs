@@ -17,7 +17,7 @@ use crate::{
     clock,
     conflict::offer_undo,
     net,
-    session::{client, strings},
+    session::client,
     theme::tokens,
     ui::{self, Look as _},
 };
@@ -53,8 +53,7 @@ fn restore(token: String, title: String, changed: Changed, window: &mut Window, 
 
 /// Says what was deleted and offers to put it back.
 pub fn deleted(title: String, token: String, changed: Changed, window: &mut Window, cx: &mut App) {
-    let undo = strings(cx).undo;
-    offer_undo(format!("已刪除「{title}」"), undo, false, window, cx, move |window, cx| {
+    offer_undo(format!("已刪除「{title}」"), "復原", false, window, cx, move |window, cx| {
         restore(token.clone(), title.clone(), changed.clone(), window, cx);
     });
 }

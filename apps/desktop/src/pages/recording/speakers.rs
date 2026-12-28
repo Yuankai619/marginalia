@@ -1,4 +1,4 @@
-use gpui_kit::{Focusable as _, component::checkbox::Checkbox};
+use gpui_kit::component::checkbox::Checkbox;
 use marginalia_client::{Correction, Speaker, Utterance};
 use marginalia_core::time::VideoTime;
 
@@ -12,7 +12,7 @@ pub(super) struct Edit {
     name: Entity<InputState>,
     role: Entity<InputState>,
     pub(super) enroll: bool,
-    _changes: Subscription,
+    _changes: [Subscription; 2],
 }
 
 fn correction(speaker: &Speaker, name: String, role: String, enroll: bool, profiles: &[Voiceprint]) -> Correction {
@@ -125,7 +125,10 @@ impl RecordingPage {
         });
     }
 
-    fn save_speaker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_speaker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
         let Some(Form::Speaker(edit)) = &mut self.form else { return };
         let name = edit.name.read(cx).value().trim().to_owned();
         let role = edit.role.read(cx).value().trim().to_owned();
@@ -233,7 +236,12 @@ impl RecordingPage {
         let mut bar = row()
             .child(div().medium().child(person.name.clone()))
             .child(div().font_px(13.).child(role))
-            .child(div().font_px(13.).text_color(tokens(cx).brand).child(matched))
+            .child(
+                div()
+                    .font_px(13.)
+                    .when(person.identification != "uncertain", |text| text.text_color(tokens(cx).brand))
+                    .child(matched),
+            )
             .child(div().flex_1());
         if let Some(handle) = person.undo_confirmation.clone() {
             let id = person.id.clone();
@@ -250,7 +258,7 @@ impl RecordingPage {
                     role.update(cx, |input, cx| input.set_placeholder("例如：老師", window, cx));
                     name.read(cx).focus_handle(cx).focus(window, cx);
                     page.form = Some(Form::Speaker(Edit {
-                        _changes: cx.observe(&name, |_, _, cx| cx.notify()),
+                        _changes: [page.form_field(&name, window, cx), page.form_field(&role, window, cx)],
                         speaker: item.clone(),
                         name,
                         role,

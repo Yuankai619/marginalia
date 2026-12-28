@@ -220,7 +220,7 @@ pub fn open(course: String, window: &mut Window, cx: &mut App) {
             offer: None,
             loading: None,
             without: BTreeSet::new(),
-            subscriptions: vec![redraw_on_change(&base, cx)],
+            subscriptions: vec![follow(&base, window, cx)],
             base,
             urls: Vec::new(),
             starting: None,
@@ -232,11 +232,11 @@ pub fn open(course: String, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, _| ui::asking(dialog).title("匯出網站").w(px(520.)).child(form.clone()));
 }
 
-fn redraw_on_change(input: &Entity<InputState>, cx: &mut Context<Form>) -> Subscription {
-    cx.subscribe(input, |_, _, event, cx| {
-        if let InputEvent::Change = event {
-            cx.notify();
-        }
+fn follow(input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Form>) -> Subscription {
+    cx.subscribe_in(input, window, |form, _, event, window, cx| match event {
+        InputEvent::Change => cx.notify(),
+        InputEvent::PressEnter { .. } => form.start(window, cx),
+        _ => {}
     })
 }
 
@@ -276,7 +276,7 @@ impl Form {
             let input = known.unwrap_or_else(|| {
                 let address = saved.get(&video.id).cloned().unwrap_or_default();
                 let input = cx.new(|cx| InputState::new(window, cx).placeholder("https://").default_value(address));
-                self.subscriptions.push(redraw_on_change(&input, cx));
+                self.subscriptions.push(follow(&input, window, cx));
                 input
             });
             self.urls.push((video.id.clone(), video.title.clone().into(), input));

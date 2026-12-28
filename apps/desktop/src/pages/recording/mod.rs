@@ -10,13 +10,13 @@ use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Styled as _, Subscription, Task, Window,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, IntoElement, KeyDownEvent, ParentElement as _,
+    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Task, Window,
     assets::IconName,
     component::{
         Disableable as _, Sizable as _,
         button::Button,
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
     },
     div,
@@ -119,7 +119,7 @@ enum Change {
 }
 
 enum Form {
-    Move { title: Entity<InputState>, course: String, course_name: Entity<InputState> },
+    Move { title: Entity<InputState>, course: String, course_name: Entity<InputState>, _changes: [Subscription; 2] },
     Speaker(speakers::Edit),
 }
 
@@ -421,9 +421,8 @@ impl RecordingPage {
         self.working = Some(Working::start("錄製紀錄的變更", cx));
         self.request = Some(net::load(window, cx, work, |page, result, window, cx| {
             page.end_work(cx);
-            if page.form.is_some() && result.is_ok() {
-                page.focus.focus(window, cx);
-                page.form = None;
+            if page.form.is_some() && !matches!(&result, Err(_) | Ok(Change::Saved(_))) {
+                page.close_form(window, cx);
             }
             match result {
                 Ok(Change::Refresh(text)) => {
@@ -471,10 +470,34 @@ impl RecordingPage {
 
     fn cancel(&self, cx: &Context<Self>) -> Button {
         ui::ghost("cancel-edit", "取消").disabled(self.busy()).on_click(cx.listener(|page, _, window, cx| {
-            page.form = None;
-            page.focus.focus(window, cx);
-            cx.notify();
+            page.close_form(window, cx);
         }))
+    }
+
+    fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Redraws the form as this field changes; Enter saves it.
+    fn form_field(&self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe_in(input, window, |page, _, event, window, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => page.save_form(window, cx),
+            _ => {}
+        })
+    }
+
+    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match (&self.form, &self.view) {
+            (Some(Form::Speaker(_)), _) => self.save_speaker(window, cx),
+            (Some(Form::Move { .. }), View::Result(record, _)) => {
+                let record = record.clone();
+                self.apply_move(&record, window, cx);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -587,6 +610,11 @@ impl Render for RecordingPage {
         };
         div()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|page, key: &KeyDownEvent, window, cx| {
+                if key.keystroke.key == "escape" && page.form.is_some() && !page.busy() {
+                    page.close_form(window, cx);
+                }
+            }))
             .relative()
             .flex()
             .flex_col()

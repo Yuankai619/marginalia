@@ -105,11 +105,17 @@ fn a_result_leads_to_its_course_and_back(cx: &mut TestAppContext) {
         window.click("course-name", cx);
         window.press("secondary-a", cx);
         window.input("作業系統", cx);
+        window.press("enter", cx);
     });
-    driver.click("apply-move");
     driver.until("the form closed", |window, _| window.try_find("apply-move").is_none().then_some(()));
     let course = fs::read_to_string(dir.path().join("courses/demo/course.json")).unwrap();
     assert!(course.contains("作業系統"), "{course}");
+
+    // The name is ready to be typed over, and Escape leaves the form.
+    driver.click("move");
+    driver.until("the form again", |window, _| window.try_find("course-name"));
+    driver.act(|window, cx| window.press("escape", cx));
+    driver.until("the form left", |window, _| window.try_find("apply-move").is_none().then_some(()));
 
     // A result that is not there says so, and can be asked for again.
     driver.act(|window, cx| go(Route::Result("d".repeat(32)), window, cx));
