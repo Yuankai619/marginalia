@@ -12,8 +12,8 @@ use marginalia_client::{CourseDetail, ExamDetail};
 
 use self::{handout::Handout, quiz::QuizView, setup::Setup};
 use crate::{
-    net,
-    session::{self, client, configure, session, strings},
+    images, net,
+    session::{self, Owner, client, configure, session, strings},
     shell::{self, Crumb, Route},
     theme::tokens,
     ui::{self, Empty, Look as _},
@@ -43,6 +43,7 @@ pub struct ExamPage {
     course_id: String,
     exam_id: String,
     tab: Option<Tab>,
+    owner: Option<Owner>,
     course: Option<CourseDetail>,
     detail: Option<Result<ExamDetail, String>>,
     pub setup: Option<Entity<Setup>>,
@@ -76,6 +77,7 @@ impl ExamPage {
             course_id,
             exam_id,
             tab,
+            owner: None,
             course: None,
             detail: None,
             setup: None,
@@ -91,31 +93,34 @@ impl ExamPage {
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = client(cx) else { return };
         let (course, exam) = (self.course_id.clone(), self.exam_id.clone());
+        let folder = session(cx).read(cx).folder().to_owned();
         let work = async move { tokio::join!(client.course(&course), client.exam(&course, &exam)) };
-        self.loading = Some(net::load(window, cx, work, |page: &mut Self, (course, detail): Loaded, window, cx| {
-            match course.and_then(|course| detail.map(|detail| (course, detail))) {
-                Ok((course, detail)) => {
-                    session(cx).update(cx, |session, _| session.met(&course.info));
-                    let first = page.course.is_none();
-                    let tab = page.tab.unwrap_or(if detail.handout.is_empty() { Tab::Setup } else { Tab::Handout });
-                    if let Some(setup) = &page.setup {
-                        setup.update(cx, |setup, cx| setup.refresh(detail.clone(), cx));
+        self.loading =
+            Some(net::load(window, cx, work, move |page: &mut Self, (course, detail): Loaded, window, cx| {
+                match course.and_then(|course| detail.map(|detail| (course, detail))) {
+                    Ok((course, detail)) => {
+                        images::loaded(&course.info, cx);
+                        page.owner = Owner::new(folder, detail.exam.uid.clone());
+                        let first = page.course.is_none();
+                        let tab = page.tab.unwrap_or(if detail.handout.is_empty() { Tab::Setup } else { Tab::Handout });
+                        if let Some(setup) = &page.setup {
+                            setup.update(cx, |setup, cx| setup.refresh(detail.clone(), cx));
+                        }
+                        if let Some(handout) = &page.handout {
+                            handout.update(cx, |handout, cx| handout.refresh(window, cx));
+                        }
+                        page.course = Some(course);
+                        page.detail = Some(Ok(detail));
+                        page.take_settings(cx);
+                        if first {
+                            page.open(tab, window, cx);
+                        }
                     }
-                    if let Some(handout) = &page.handout {
-                        handout.update(cx, |handout, cx| handout.refresh(window, cx));
-                    }
-                    page.course = Some(course);
-                    page.detail = Some(Ok(detail));
-                    page.take_settings(cx);
-                    if first {
-                        page.open(tab, window, cx);
-                    }
+                    // What is on screen stays usable when only a refresh failed.
+                    Err(error) if page.course.is_none() => page.detail = Some(Err(error.to_string())),
+                    Err(error) => log::warn!("could not reload the exam: {error}"),
                 }
-                // What is on screen stays usable when only a refresh failed.
-                Err(error) if page.course.is_none() => page.detail = Some(Err(error.to_string())),
-                Err(error) => log::warn!("could not reload the exam: {error}"),
-            }
-        }));
+            }));
     }
 
     /// The time limit changes in the setup, saved or not, and shows in the mock exam.
@@ -137,7 +142,7 @@ impl ExamPage {
         let (Some(course), Some(Ok(detail))) = (self.course.clone(), self.detail.clone()) else {
             return;
         };
-        let id = self.course_id.clone();
+        let (id, owner) = (self.course_id.clone(), self.owner.clone());
         self.tab = Some(tab);
         match tab {
             Tab::Setup if self.setup.is_none() => {
@@ -146,11 +151,11 @@ impl ExamPage {
                 self.setup = Some(setup);
             }
             Tab::Handout if self.handout.is_none() => {
-                self.handout = Some(cx.new(|cx| Handout::new(id, course, detail, window, cx)));
+                self.handout = Some(cx.new(|cx| Handout::new(id, owner, course, detail, window, cx)));
             }
             // The answers so far are kept in the settings, so this only picks up regenerated questions.
             Tab::Quiz if self.quiz.as_ref().is_some_and(|quiz| quiz.read(cx).submitting()) => {}
-            Tab::Quiz => self.quiz = Some(cx.new(|cx| QuizView::new(id, detail, window, cx))),
+            Tab::Quiz => self.quiz = Some(cx.new(|cx| QuizView::new(id, owner, detail, window, cx))),
             _ => {}
         }
         cx.notify();

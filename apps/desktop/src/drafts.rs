@@ -53,8 +53,10 @@ fn keep(folder: &Path, draft: &Draft) -> bool {
     write(folder, draft).inspect_err(|error| log::error!("could not keep unsaved text: {error}")).is_ok()
 }
 
-fn forget(folder: &Path, key: &str) {
-    let _ = std::fs::remove_file(file(folder, key));
+fn forget(folder: &Path, key: Option<&str>) {
+    if let Some(key) = key {
+        let _ = std::fs::remove_file(file(folder, key));
+    }
 }
 
 /// Every draft whose key starts with `prefix`.
@@ -62,16 +64,6 @@ pub fn under(folder: &Path, prefix: &str) -> Vec<Draft> {
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let drafts = files.filter_map(|file| serde_json::from_slice::<Draft>(&std::fs::read(file.path()).ok()?).ok());
     drafts.filter(|draft| draft.key.starts_with(prefix)).collect()
-}
-
-/// Drafts under `old` go on under `new`, except where that has one already.
-pub fn rename(folder: &Path, old: &str, new: &str) {
-    for draft in under(folder, old) {
-        let key = format!("{new}{}", &draft.key[old.len()..]);
-        if read(folder, &key).is_none() && keep(folder, &Draft { key, ..draft.clone() }) {
-            forget(folder, &draft.key);
-        }
-    }
 }
 
 // ---- one editor -------------------------------------------------------------------------------------------------------
@@ -86,7 +78,8 @@ pub struct Text {
 struct Open {
     /// Another one for each edit: opening the same thing again is not the same edit.
     id: u64,
-    key: String,
+    /// `None`: nobody can say whose text it is, so it cannot be stored.
+    key: Option<String>,
     markdown: String,
     base: String,
     version: Option<String>,
@@ -106,7 +99,7 @@ pub enum Claim {
     Yes,
     /// Another save of this edit is under way.
     Busy,
-    /// This edit has ended.
+    /// This edit has ended, or its last save was refused: the user decides how it goes on.
     Gone,
 }
 
@@ -114,14 +107,18 @@ pub enum Claim {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Save {
     id: u64,
-    key: String,
+    key: Option<String>,
     pub markdown: String,
     pub version: Option<String>,
 }
 
 /// Text the user gave up, for a while.
 #[derive(Clone, Debug)]
-pub struct GivenUp(Draft);
+pub struct GivenUp {
+    key: Option<String>,
+    markdown: String,
+    version: Option<String>,
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Back {
@@ -141,12 +138,13 @@ pub struct Drafts {
     conflict: Option<Option<Text>>,
     unkept: bool,
     opened: u64,
+    refusals: u64,
 }
 
 impl Drafts {
     /// `folder` is where the drafts are kept.
     pub fn new(folder: PathBuf) -> Self {
-        Self { folder, open: None, conflict: None, unkept: false, opened: 0 }
+        Self { folder, open: None, conflict: None, unkept: false, opened: 0, refusals: 0 }
     }
 
     /// Names the edit under way.
@@ -171,19 +169,23 @@ impl Drafts {
         self.unkept
     }
 
+    fn stored(&self, key: Option<&str>) -> Option<Draft> {
+        read(&self.folder, key?)
+    }
+
     /// The only way text gets on the screen or into storage.
     fn put(&mut self, open: Open) {
         self.unkept = if open.markdown == open.base {
-            forget(&self.folder, &open.key);
+            forget(&self.folder, open.key.as_deref());
             false
         } else {
             let (key, markdown, version) = (open.key.clone(), open.markdown.clone(), open.version.clone());
-            !keep(&self.folder, &Draft { key, markdown, version })
+            !key.is_some_and(|key| keep(&self.folder, &Draft { key, markdown, version }))
         };
         self.open = Some(open);
     }
 
-    fn put_new(&mut self, key: String, markdown: String, base: String, version: Option<String>) {
+    fn put_new(&mut self, key: Option<String>, markdown: String, base: String, version: Option<String>) {
         self.opened += 1;
         self.conflict = None;
         self.put(Open { id: self.opened, key, markdown, base, version, saving: false });
@@ -191,7 +193,7 @@ impl Drafts {
 
     /// Starts editing. Text still open for something else is given up; the page asks before that. Text kept for this
     /// one from before comes back rather than being replaced. `text`: what a new one starts with, instead of `saved`.
-    pub fn start(&mut self, key: String, saved: &Text, text: Option<String>) -> Option<Restored> {
+    pub fn start(&mut self, key: Option<String>, saved: &Text, text: Option<String>) -> Option<Restored> {
         self.discard();
         if let Some(restored) = self.restore(key.clone(), saved) {
             return Some(restored);
@@ -202,13 +204,13 @@ impl Drafts {
     }
 
     /// Reopens text that was never saved. Never in place of what is open.
-    pub fn restore(&mut self, key: String, saved: &Text) -> Option<Restored> {
+    pub fn restore(&mut self, key: Option<String>, saved: &Text) -> Option<Restored> {
         if self.open.is_some() {
             return None;
         }
-        let draft = read(&self.folder, &key)?;
+        let draft = read(&self.folder, key.as_deref()?)?;
         if draft.markdown == saved.markdown {
-            forget(&self.folder, &key);
+            forget(&self.folder, key.as_deref());
             return None;
         }
         let restored = if draft.version == saved.version { Restored::Same } else { Restored::Changed };
@@ -233,9 +235,9 @@ impl Drafts {
 
     /// Goes on with the open text as something new, because what it was written on no longer exists. `false`: nothing
     /// was typed, or the new place has unsaved text of its own.
-    pub fn move_to(&mut self, key: String) -> bool {
+    pub fn move_to(&mut self, key: Option<String>) -> bool {
         let stays = self.open.as_ref().is_some_and(|open| open.key == key);
-        if !self.dirty() || !stays && read(&self.folder, &key).is_some() {
+        if !self.dirty() || !stays && self.stored(key.as_deref()).is_some() {
             return false;
         }
         let Some(open) = self.open.take() else { return false };
@@ -243,12 +245,17 @@ impl Drafts {
         self.conflict = None;
         self.put(Open { key, base: String::new(), version: None, ..open });
         if !stays && !self.unkept {
-            forget(&self.folder, &old);
+            forget(&self.folder, old.as_deref());
         }
         true
     }
 
     // ---- saving: claim, begin, then one of saved, refused and release ----
+
+    /// How many saves were refused; one that waits for its turn must not go on after another.
+    pub fn refusals(&self) -> u64 {
+        self.refusals
+    }
 
     /// One save at a time.
     pub fn claim(&mut self, id: u64) -> Claim {
@@ -283,9 +290,9 @@ impl Drafts {
                 self.put(Open { base: save.markdown.clone(), version, ..open });
             }
         } else if self.open.as_ref().is_none_or(|open| open.key != save.key)
-            && read(&self.folder, &save.key).is_some_and(|draft| draft.markdown == save.markdown)
+            && self.stored(save.key.as_deref()).is_some_and(|draft| draft.markdown == save.markdown)
         {
-            forget(&self.folder, &save.key);
+            forget(&self.folder, save.key.as_deref());
         }
     }
 
@@ -295,6 +302,7 @@ impl Drafts {
         let open = self.id() == Some(save.id);
         if open {
             self.conflict = Some(current);
+            self.refusals += 1;
         }
         open
     }
@@ -304,7 +312,7 @@ impl Drafts {
     /// Stops editing and forgets the text.
     pub fn discard(&mut self) {
         if let Some(open) = &self.open {
-            forget(&self.folder, &open.key);
+            forget(&self.folder, open.key.as_deref());
             self.leave();
         }
     }
@@ -333,25 +341,28 @@ impl Drafts {
     pub fn take_theirs(&mut self) -> Option<GivenUp> {
         let theirs = self.conflict.take()?.unwrap_or_default();
         let open = self.open.as_ref()?;
-        let given = Draft { key: open.key.clone(), markdown: open.markdown.clone(), version: theirs.version };
+        let given = GivenUp { key: open.key.clone(), markdown: open.markdown.clone(), version: theirs.version };
         self.discard();
-        Some(GivenUp(given))
+        Some(given)
     }
 
-    pub fn bring_back(&mut self, GivenUp(draft): &GivenUp) -> Back {
-        if self.open.as_ref().is_some_and(|open| open.key == draft.key) {
+    pub fn bring_back(&mut self, given: &GivenUp) -> Back {
+        if self.open.as_ref().is_some_and(|open| open.key == given.key) {
             if self.dirty() {
                 return Back::Newer;
             }
             if let Some(open) = self.open.take() {
-                self.put(Open { markdown: draft.markdown.clone(), version: draft.version.clone(), ..open });
+                self.put(Open { markdown: given.markdown.clone(), version: given.version.clone(), ..open });
             }
-            return Back::Open(draft.markdown.clone());
+            return Back::Open(given.markdown.clone());
         }
-        if read(&self.folder, &draft.key).is_some() {
+        if self.stored(given.key.as_deref()).is_some() {
             return Back::Newer;
         }
-        keep(&self.folder, draft);
+        if let Some(key) = given.key.clone() {
+            let (markdown, version) = (given.markdown.clone(), given.version.clone());
+            keep(&self.folder, &Draft { key, markdown, version });
+        }
         Back::Kept
     }
 }
@@ -432,7 +443,7 @@ mod tests {
     fn text_is_kept_on_every_change_until_it_is_saved_typed_back_or_discarded() {
         let (dir, mut note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut drafts = open(&dir);
-        assert_eq!(drafts.start("a".into(), &note.text(), None), None);
+        assert_eq!(drafts.start(Some("a".into()), &note.text(), None), None);
         assert_eq!(drafts.kept("a"), None);
         assert!(drafts.change("新".into()));
         let kept = drafts.kept("a").unwrap();
@@ -457,11 +468,11 @@ mod tests {
         let (dir, note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut drafts = open(&dir);
         drafts.store("b", "舊", Some("v1"));
-        assert_eq!(drafts.restore("b".into(), &note.text()), None);
+        assert_eq!(drafts.restore(Some("b".into()), &note.text()), None);
         assert_eq!(drafts.kept("b"), None, "it says nothing new");
         drafts.store("b", "新", Some("v1"));
         std::fs::write(file(&drafts.folder, "b"), "{").unwrap();
-        assert_eq!(drafts.restore("b".into(), &note.text()), None);
+        assert_eq!(drafts.restore(Some("b".into()), &note.text()), None);
         assert!(under(&drafts.folder, "").is_empty());
     }
 
@@ -469,15 +480,15 @@ mod tests {
     fn a_restart_finds_the_draft_on_the_version_it_was_written_on() {
         let (dir, mut note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut before = open(&dir);
-        before.start("reload".into(), &note.text(), None);
+        before.start(Some("reload".into()), &note.text(), None);
         before.change("打到一半".into());
         drop(before);
         let mut after = open(&dir);
-        assert_eq!(after.restore("reload".into(), &note.text()), Some(Restored::Same));
+        assert_eq!(after.restore(Some("reload".into()), &note.text()), Some(Restored::Same));
         assert_eq!(after.markdown(), Some("打到一半"));
         after.leave();
         note.set("別人改的");
-        assert_eq!(after.restore("reload".into(), &note.text()), Some(Restored::Changed));
+        assert_eq!(after.restore(Some("reload".into()), &note.text()), Some(Restored::Changed));
         assert_eq!(note.save(&mut after), "conflict");
         assert_eq!(after.conflict, Some(note.now.clone()));
         assert_eq!(note.text().markdown, "別人改的");
@@ -494,8 +505,8 @@ mod tests {
         drafts.store("book/uid-2/9", "別本", None);
         assert_eq!(numbers(&drafts), ["book/uid/4"]);
         note.now = None;
-        drafts.restore("book/uid/4".into(), &Text::default());
-        assert!(drafts.move_to("book/uid/3".into()));
+        drafts.restore(Some("book/uid/4".into()), &Text::default());
+        assert!(drafts.move_to(Some("book/uid/3".into())));
         assert_eq!(numbers(&drafts), ["book/uid/3"]);
         assert_eq!(note.save(&mut drafts), "saved");
         assert_eq!(note.text().markdown, "第四節");
@@ -503,16 +514,16 @@ mod tests {
         // The same number can be free again: then only what it was written on is forgotten.
         note.now = None;
         let old = Text { markdown: "舊的".into(), version: Some("v7".into()) };
-        drafts.start("book/uid/3".into(), &old, None);
+        drafts.start(Some("book/uid/3".into()), &old, None);
         drafts.change("改過的".into());
-        assert!(drafts.move_to("book/uid/3".into()));
+        assert!(drafts.move_to(Some("book/uid/3".into())));
         assert_eq!(drafts.kept("book/uid/3").unwrap().version, None);
         assert_eq!(note.save(&mut drafts), "saved");
         // Never over other unsaved text.
-        drafts.start("book/uid/5".into(), &Text::default(), None);
+        drafts.start(Some("book/uid/5".into()), &Text::default(), None);
         drafts.change("第五節".into());
         drafts.store("book/uid/3", "先來的", None);
-        assert!(!drafts.move_to("book/uid/3".into()));
+        assert!(!drafts.move_to(Some("book/uid/3".into())));
         assert_eq!(drafts.kept("book/uid/3").unwrap().markdown, "先來的");
         assert_eq!(drafts.kept("book/uid/5").unwrap().markdown, "第五節");
     }
@@ -521,10 +532,10 @@ mod tests {
     fn a_draft_never_replaces_what_is_being_typed() {
         let (dir, note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut drafts = open(&dir);
-        drafts.start("typing".into(), &note.text(), None);
+        drafts.start(Some("typing".into()), &note.text(), None);
         drafts.change("正在打".into());
         drafts.store("other", "別的", Some("v1"));
-        assert_eq!(drafts.restore("other".into(), &note.text()), None);
+        assert_eq!(drafts.restore(Some("other".into()), &note.text()), None);
         assert_eq!(drafts.markdown(), Some("正在打"));
     }
 
@@ -534,23 +545,15 @@ mod tests {
         let mut drafts = open(&dir);
         drafts.store("/one|note/uid-1/l1/3", "x", None);
         for other in ["/one|note/uid-2/l1/3", "/two|note/uid-1/l1/3"] {
-            assert_eq!(drafts.restore(other.into(), &note.text()), None);
+            assert_eq!(drafts.restore(Some(other.into()), &note.text()), None);
         }
-        // Moving the courses takes them along, and replaces nothing.
-        rename(&drafts.folder, "/one|", "/three|");
-        assert_eq!(drafts.kept("/three|note/uid-1/l1/3").unwrap().markdown, "x");
-        assert_eq!(drafts.kept("/one|note/uid-1/l1/3"), None);
-        drafts.store("/one|note/uid-1/l1/3", "y", None);
-        rename(&drafts.folder, "/one|", "/three|");
-        assert_eq!(drafts.kept("/three|note/uid-1/l1/3").unwrap().markdown, "x");
-        assert_eq!(drafts.kept("/one|note/uid-1/l1/3").unwrap().markdown, "y");
     }
 
     #[test]
     fn what_is_typed_while_saving_stays_on_top_of_what_was_saved() {
         let (dir, mut note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut drafts = open(&dir);
-        drafts.start("during".into(), &note.text(), None);
+        drafts.start(Some("during".into()), &note.text(), None);
         drafts.change("一".into());
         let id = drafts.id().unwrap();
         assert_eq!(drafts.claim(id), Claim::Yes);
@@ -570,7 +573,7 @@ mod tests {
         let (dir, mut note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut drafts = open(&dir);
         for fails in [false, true] {
-            drafts.start("bye".into(), &note.text(), None);
+            drafts.start(Some("bye".into()), &note.text(), None);
             drafts.change(format!("離開{fails}"));
             let id = drafts.id().unwrap();
             drafts.claim(id);
@@ -591,13 +594,13 @@ mod tests {
     fn a_save_says_nothing_about_a_later_edit_of_the_same_text() {
         let (dir, mut note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut drafts = open(&dir);
-        drafts.start("again".into(), &note.text(), None);
+        drafts.start(Some("again".into()), &note.text(), None);
         drafts.change("一".into());
         let id = drafts.id().unwrap();
         drafts.claim(id);
         let save = drafts.begin(id).unwrap();
         drafts.discard();
-        drafts.start("again".into(), &note.text(), None);
+        drafts.start(Some("again".into()), &note.text(), None);
         drafts.change("二".into());
         assert_eq!(drafts.claim(id), Claim::Gone);
         assert_eq!(note.answer(&mut drafts, &save), "saved");
@@ -610,7 +613,7 @@ mod tests {
     /// An editor whose save was just refused.
     fn refused(dir: &tempfile::TempDir, theirs: Option<&str>) -> (Drafts, Server) {
         let (mut drafts, mut note) = (open(dir), Server::new());
-        drafts.start("refused".into(), &note.text(), None);
+        drafts.start(Some("refused".into()), &note.text(), None);
         drafts.change("我的".into());
         match theirs {
             Some(theirs) => note.set(theirs),
@@ -655,13 +658,13 @@ mod tests {
         let given = drafts.take_theirs().unwrap();
         assert_eq!((drafts.id(), drafts.kept("refused")), (None, None));
         // Opened again without typing: nothing is lost by bringing it back.
-        drafts.start("refused".into(), &note.text(), None);
+        drafts.start(Some("refused".into()), &note.text(), None);
         assert_eq!(drafts.bring_back(&given), Back::Open("我的".into()));
         assert_eq!(drafts.markdown(), Some("我的"));
         drafts.discard();
         // Closed: stored, and the page opens it.
         assert_eq!(drafts.bring_back(&given), Back::Kept);
-        assert_eq!(drafts.restore("refused".into(), &note.text()), Some(Restored::Same));
+        assert_eq!(drafts.restore(Some("refused".into()), &note.text()), Some(Restored::Same));
         assert_eq!(note.save(&mut drafts), "saved");
         assert_eq!(note.text().markdown, "我的");
     }
@@ -671,7 +674,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut drafts, note) = refused(&dir, Some("他們的"));
         let given = drafts.take_theirs().unwrap();
-        drafts.start("refused".into(), &note.text(), None);
+        drafts.start(Some("refused".into()), &note.text(), None);
         drafts.change("更新的".into());
         assert_eq!(drafts.bring_back(&given), Back::Newer);
         assert_eq!(drafts.markdown(), Some("更新的"));
@@ -686,15 +689,26 @@ mod tests {
         let (dir, note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut drafts = open(&dir);
         drafts.store("again", "留著的", Some("v1"));
-        assert_eq!(drafts.start("again".into(), &note.text(), None), Some(Restored::Same));
+        assert_eq!(drafts.start(Some("again".into()), &note.text(), None), Some(Restored::Same));
         assert_eq!(drafts.markdown(), Some("留著的"));
+    }
+
+    #[test]
+    fn without_a_name_nothing_is_stored_and_that_is_said() {
+        let (dir, mut note) = (tempfile::tempdir().unwrap(), Server::new());
+        let mut drafts = open(&dir);
+        assert_eq!(drafts.start(None, &note.text(), None), None);
+        drafts.change("新".into());
+        assert!(drafts.unkept() && under(&drafts.folder, "").is_empty());
+        assert_eq!(note.save(&mut drafts), "saved");
+        assert!(!drafts.unkept());
     }
 
     #[test]
     fn says_so_when_the_text_cannot_be_stored() {
         let (dir, note) = (tempfile::tempdir().unwrap(), Server::new());
         let mut drafts = open(&dir);
-        drafts.start("full".into(), &note.text(), None);
+        drafts.start(Some("full".into()), &note.text(), None);
         std::fs::write(&drafts.folder, "in the way").unwrap();
         drafts.change("大".into());
         assert!(drafts.unkept());

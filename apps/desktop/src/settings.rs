@@ -56,7 +56,7 @@ pub struct Settings {
     pub places: BTreeMap<String, u32>,
     /// The lecture player's sound is off.
     pub muted: bool,
-    /// By `<folder>|exam/<uid>`. Those named `<course>/<exam>` are from before, and may belong to any folder's exam.
+    /// By `<folder>|exam/<uid>`.
     pub drafts: BTreeMap<String, Draft>,
     /// The first-start check was read and closed.
     pub welcomed: bool,

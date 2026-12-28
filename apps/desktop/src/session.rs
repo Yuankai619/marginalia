@@ -1,17 +1,21 @@
 //! What every page shares: the backend process and its client, running jobs, and the settings.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Weak},
     time::Duration,
 };
 
-use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
+use gpui_kit::{App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global, Task};
 use marginalia_backend::{Backend, Launch, tools};
-use marginalia_client::{Client, CourseInfo, Job};
+use marginalia_client::{Attempt, Client, Job};
 use marginalia_core::strings::{EN, Strings, ZH};
 
-use crate::{net, paths::Paths, settings::Settings};
+use crate::{
+    net,
+    paths::Paths,
+    settings::{Draft, Settings},
+};
 
 pub enum State {
     Starting,
@@ -28,6 +32,33 @@ pub enum Event {
     /// A backend is up, for the first time or again.
     Connected,
     Job(Job),
+    /// The backend has taken the answers `sent` of the exam that `key` names, handed in on the page `from`.
+    HandedIn {
+        key: Option<String>,
+        from: EntityId,
+        sent: Draft,
+        attempt: Attempt,
+    },
+}
+
+/// Names a course or an exam in everything that is kept of it outside of its folder. A page makes it from what it has
+/// loaded and uses it for as long as that is on screen, whatever happens to the backend meanwhile.
+#[derive(Clone, Debug)]
+pub struct Owner {
+    folder: String,
+    uid: String,
+}
+
+impl Owner {
+    /// `folder`: the courses folder at the time of the request. `uid` is never used again by another course or exam;
+    /// for one that has none, nothing can be kept.
+    pub fn new(folder: String, uid: Option<String>) -> Option<Self> {
+        Some(Self { folder, uid: uid? })
+    }
+
+    pub fn key(&self, kind: &str, rest: &str) -> String {
+        format!("{}|{kind}{}{rest}", self.folder, self.uid)
+    }
 }
 
 pub struct Session {
@@ -35,8 +66,6 @@ pub struct Session {
     pub settings: Settings,
     pub state: State,
     folder: String,
-    /// The `uid`s of the courses seen in this folder, by id: another course may take over the name of a deleted one.
-    uids: HashMap<String, String>,
     /// The newest state of every job seen since the backend started.
     pub jobs: BTreeMap<String, Job>,
     /// Work outside the backend's job list that must not be cut off: agent replies, an export. Named for the user.
@@ -60,7 +89,6 @@ pub fn init(paths: Paths, settings: Settings, cx: &mut App) -> Entity<Session> {
         settings,
         state: State::Starting,
         folder: String::new(),
-        uids: HashMap::new(),
         jobs: BTreeMap::new(),
         working: Vec::new(),
         ffmpeg: None,
@@ -140,7 +168,6 @@ impl Session {
         self.jobs.clear();
         // It may be another folder now.
         self.folder = name_of(&self.courses());
-        self.uids.clear();
         cx.notify();
         self.path = tools::search_path();
         let launch = Launch {
@@ -269,23 +296,6 @@ impl Session {
     /// Names the courses folder of the backend in everything kept for a course outside of it.
     pub fn folder(&self) -> &str {
         &self.folder
-    }
-
-    /// Remembers which course has this name now.
-    pub fn met(&mut self, course: &CourseInfo) {
-        if let Some(uid) = &course.uid {
-            self.uids.insert(course.id.clone(), uid.clone());
-        }
-    }
-
-    /// Names a course for what is kept of it outside its folder.
-    pub fn course_key(&self, course: &str) -> String {
-        format!("{}|{}", self.folder, self.uid(course))
-    }
-
-    /// Never used again by another course; the name for one that has none.
-    pub fn uid<'a>(&'a self, course: &'a str) -> &'a str {
-        self.uids.get(course).map_or(course, String::as_str)
     }
 
     /// What quitting now would cut off, in the user's words.

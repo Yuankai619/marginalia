@@ -321,7 +321,9 @@ Mock exam answers and the exam setup form are also kept under the exam's `uid`.
 
 The desktop app follows the same rules in `apps/desktop/src/drafts.rs`, with one file per draft in the app's own data
 folder. There are no tabs, but there may be several courses folders, also copies of each other: every name starts with
-the courses folder's path. Change a rule in both places, and their tests, which have the same names.
+the courses folder's path. A page takes that name from the course it has loaded and keeps it while it is open. Handing in
+a mock exam removes the stored answers only while they are still the ones that were sent. Change a rule in both places,
+and their tests, which have the same names.
 
 Chat request:
 

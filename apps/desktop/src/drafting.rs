@@ -29,8 +29,8 @@ pub trait Page: Sized + 'static {
     fn editing(&self) -> &Editing<Self>;
     fn editing_mut(&mut self) -> &mut Editing<Self>;
     fn strings(cx: &App) -> &'static Strings;
-    /// Names the text of `place` among the drafts of its courses folder.
-    fn draft_name(&self, place: &Self::Place, cx: &App) -> String;
+    /// Names the text of `place` among the drafts; `None` when nobody can say whose it is.
+    fn draft_key(&self, place: &Self::Place) -> Option<String>;
     fn make_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<NoteEditor>;
     /// Saves on top of `version`.
     fn write(
@@ -118,18 +118,9 @@ impl<P: Page> Editing<P> {
     }
 }
 
-/// Where the drafts of one course are: names are unique within a courses folder only, as folders can be copied.
-pub fn key(name: &str, cx: &App) -> String {
-    format!("{}|{name}", session(cx).read(cx).folder())
-}
-
-/// Every draft of a page whose name starts with `prefix`: the rest of the name.
-pub fn names_under(prefix: &str, cx: &App) -> Vec<(String, Option<String>)> {
-    let folder = session(cx).read(cx).paths.drafts();
-    // From before drafts knew their folder.
-    drafts::rename(&folder, prefix, &key(prefix, cx));
-    let prefix = key(prefix, cx);
-    let drafts = drafts::under(&folder, &prefix);
+/// Every draft whose key starts with `prefix`: the rest of the key, and the version it was written on.
+pub fn kept_under(prefix: &str, cx: &App) -> Vec<(String, Option<String>)> {
+    let drafts = drafts::under(&session(cx).read(cx).paths.drafts(), prefix);
     drafts.into_iter().map(|draft| (draft.key[prefix.len()..].to_owned(), draft.version)).collect()
 }
 
@@ -146,7 +137,7 @@ pub fn start<P: Page>(
     window: &mut Window,
     cx: &mut Context<P>,
 ) {
-    let key = key(&page.draft_name(&place, cx), cx);
+    let key = page.draft_key(&place);
     let restored = page.editing_mut().drafts.start(key, saved, text);
     open(page, place, window, cx);
     tell::<P>(restored, window, cx);
@@ -154,13 +145,7 @@ pub fn start<P: Page>(
 
 /// Reopens text of `place` that was never saved. `false`: there is none, or something else is being edited.
 pub fn restore<P: Page>(page: &mut P, place: P::Place, saved: &Text, window: &mut Window, cx: &mut Context<P>) -> bool {
-    let name = page.draft_name(&place, cx);
-    let folder = session(cx).read(cx).paths.drafts();
-    let key = key(&name, cx);
-    // From before drafts knew their folder.
-    if drafts::read(&folder, &name).is_some() {
-        drafts::rename(&folder, &name, &key);
-    }
+    let key = page.draft_key(&place);
     let restored = page.editing_mut().drafts.restore(key, saved);
     if restored.is_some() {
         open(page, place, window, cx);
@@ -215,8 +200,8 @@ fn changed<P: Page>(page: &mut P, editor: &Entity<NoteEditor>, window: &mut Wind
 }
 
 /// The open text goes on at `place`, because its own no longer exists. See [`Drafts::move_to`].
-pub fn move_to<P: Page>(page: &mut P, place: P::Place, cx: &mut Context<P>) -> bool {
-    let key = key(&page.draft_name(&place, cx), cx);
+pub fn move_to<P: Page>(page: &mut P, place: P::Place) -> bool {
+    let key = page.draft_key(&place);
     let editing = page.editing_mut();
     let moved = editing.drafts.move_to(key);
     if moved && let Some(open) = &mut editing.open {
@@ -252,6 +237,7 @@ pub fn save<P: Page>(page: &mut P, window: &mut Window, cx: &mut Context<P>) -> 
     };
     // Now rather than in the task: the page shows it, and no second one begins.
     let mut claim = editing.drafts.claim(id);
+    let refusals = editing.drafts.refusals();
     let failures = editor.read(cx).failed_uploads();
     cx.notify();
     let page = cx.entity();
@@ -260,10 +246,16 @@ pub fn save<P: Page>(page: &mut P, window: &mut Window, cx: &mut Context<P>) -> 
         // Behind the one under way, for what was typed since.
         while claim == Claim::Busy {
             cx.background_executor().timer(Duration::from_millis(50)).await;
-            claim = page.update(cx, |page, _| page.editing_mut().drafts.claim(id));
+            claim = page.update(cx, |page, _| {
+                let drafts = &mut page.editing_mut().drafts;
+                if drafts.refusals() == refusals { drafts.claim(id) } else { Claim::Gone }
+            });
+        }
+        if claim == Claim::Gone {
+            return false;
         }
         // An image is in the text only when its upload has finished.
-        while claim == Claim::Yes && editor.read_with(cx, |editor, _| editor.uploading()) {
+        while editor.read_with(cx, |editor, _| editor.uploading()) {
             cx.background_executor().timer(Duration::from_millis(50)).await;
         }
         let request = page.update_in(cx, |page, window, cx| {

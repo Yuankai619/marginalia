@@ -28,7 +28,7 @@ use super::{
 use crate::{
     clock, export, images, net,
     player::{self, PlayerView},
-    session::{self, client, session},
+    session::{self, Owner, client, session},
     shell::{self, Route},
     theme::tokens,
     ui::{self, Action, Empty, Look as _},
@@ -36,6 +36,7 @@ use crate::{
 
 pub struct CoursePage {
     id: String,
+    owner: Option<Owner>,
     course: Option<Result<CourseDetail, String>>,
     alignment: Entity<AlignmentView>,
     import: Entity<Import>,
@@ -70,6 +71,7 @@ impl CoursePage {
             alignment: cx.new(|_| AlignmentView::new(id.clone())),
             import: cx.new(|_| Import::new(id.clone(), this)),
             id,
+            owner: None,
             course: None,
             deleted: Vec::new(),
             exams: Vec::new(),
@@ -99,12 +101,13 @@ impl CoursePage {
         (course, alignment.unwrap_or_default(), exams.unwrap_or_default(), trash)
     }
 
-    fn show(&mut self, (course, alignment, exams, trash): Loaded, cx: &mut Context<Self>) {
+    fn show(&mut self, folder: String, (course, alignment, exams, trash): Loaded, cx: &mut Context<Self>) {
         let (decks, videos) =
             course.as_ref().map(|course| (course.decks.clone(), course.videos.clone())).unwrap_or_default();
         self.alignment.update(cx, |view, cx| view.show(alignment, decks, videos, cx));
         if let Ok(course) = &course {
-            session(cx).update(cx, |session, _| session.met(&course.info));
+            images::loaded(&course.info, cx);
+            self.owner = Owner::new(folder, course.info.uid.clone());
         }
         self.course = Some(course.map_err(|error| error.to_string()));
         self.exams = exams;
@@ -130,9 +133,10 @@ impl CoursePage {
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = client(cx) else { return };
+        let folder = session(cx).read(cx).folder().to_owned();
         self.refreshing =
-            Some(net::load(window, cx, Self::fetch(client, self.id.clone()), |page: &mut Self, loaded, _, cx| {
-                page.show(loaded, cx)
+            Some(net::load(window, cx, Self::fetch(client, self.id.clone()), move |page: &mut Self, loaded, _, cx| {
+                page.show(folder, loaded, cx)
             }));
     }
 
@@ -186,8 +190,8 @@ impl CoursePage {
                 .into_any_element()
         };
         let place = {
-            let course = session(cx).read(cx).course_key(&self.id);
-            session::settings(cx).places.get(&format!("{course}/{}", deck.id)).copied()
+            let place = self.owner.as_ref().map(|course| course.key("", &format!("/{}", deck.id)));
+            place.and_then(|place| session::settings(cx).places.get(&place).copied())
         };
         let last = place.filter(|slide| (2..=deck.slide_count.unwrap_or(0)).contains(slide));
         let route = Route::Reader { course: self.id.clone(), deck: deck.id.clone(), slide: last.unwrap_or(1) };

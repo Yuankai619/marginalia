@@ -2,7 +2,7 @@
 //! any moment, so nobody else can.
 
 use gpui_kit::{
-    App, AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window,
+    App, AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Subscription, Task, Window,
     component::{Disableable as _, Sizable as _, WindowExt as _},
     div,
     prelude::*,
@@ -12,7 +12,7 @@ use marginalia_client::Recording;
 
 use crate::{
     clock, net,
-    session::client,
+    session::{client, session},
     shell,
     theme::tokens,
     ui::{self, Look as _},
@@ -30,9 +30,13 @@ pub fn ask(why: String, window: &mut Window, cx: &mut App) {
                 if unfinished.is_empty() {
                     return ui::notify_error("還不能更新", why, window, cx);
                 }
-                let list = cx.new(|_| List { unfinished, working: None });
-                window.open_dialog(cx, move |dialog, _, _| {
-                    ui::asking(dialog).title("還有錄製沒有結束").w(px(520.)).child(list.clone())
+                let list = cx.new(|cx| {
+                    // What is still under way decides whether an update can go on.
+                    let watching = cx.observe(&session(cx), |_, _, cx| cx.notify());
+                    List { unfinished, working: None, _watching: watching }
+                });
+                window.open_dialog(cx, move |dialog, _, cx| {
+                    ui::asking(dialog).title(list.read(cx).title()).w(px(520.)).child(list.clone())
                 });
             });
         })
@@ -42,9 +46,14 @@ pub fn ask(why: String, window: &mut Window, cx: &mut App) {
 struct List {
     unfinished: Vec<Recording>,
     working: Option<Task<()>>,
+    _watching: Subscription,
 }
 
 impl List {
+    fn title(&self) -> &'static str {
+        if self.unfinished.is_empty() { "沒有未結束的錄製了" } else { "還有錄製沒有結束" }
+    }
+
     /// Keeps what has arrived of `recording`, or deletes it.
     fn end(&mut self, recording: Recording, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = client(cx).filter(|_| self.working.is_none()) else {
@@ -77,8 +86,12 @@ impl Render for List {
         let t = *tokens(cx);
         let page = div().flex().flex_col().gap_3().font_px(13.);
         if self.unfinished.is_empty() {
-            return page.child("錄製都處理好了。").child(div().flex().justify_end().child(
-                ui::primary("update-now", "重新啟動並更新").on_click(|_, window, cx| {
+            let work = session(cx).read(cx).busy();
+            let text = work
+                .as_ref()
+                .map_or("現在可以更新了。".into(), |work| format!("{work}還在進行，完成後就能更新。"));
+            return page.child(text).child(div().flex().justify_end().child(
+                ui::primary("update-now", "重新啟動並更新").disabled(work.is_some()).on_click(|_, window, cx| {
                     window.close_dialog(cx);
                     shell::restart_to_update(window, cx);
                 }),
