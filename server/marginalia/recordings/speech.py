@@ -57,6 +57,15 @@ _PRESERVE = re.compile(
     r"(?<=姓).|[余于范干岳云游朴郁涂咸](?=教授|老[师師]|同[学學]|先生|女士|主任|博士|助教|[医醫][生師师])"
     r"|后里(?!面|边|头)|只(?=影响)"
 )
+# Words ending in one of those surnames, as in 对于老师 and 示范同学. When in
+# doubt they win: 学校对于老师 is more common than 校对 + 于老师. A lookbehind
+# keeps the surname only after a character that nearly always takes the first
+# one into its own word, as in 比对于老师, 展示范同学 and 作业余老师.
+_NOT_SURNAME = re.compile(
+    r"(?<![比核反针針])[对對]于|[由至基关關属屬]于|(?<![最始])[终終]于"
+    r"|(?<![表显顯提指展演暗])示范|[规規]范|(?<![规規])模范"
+    r"|(?<!尤)其余|剩余|(?<![作毕畢专專企])[业業]余"
+)
 
 
 def traditional(text: str) -> str:
@@ -80,9 +89,14 @@ def traditional(text: str) -> str:
             for end in range(start + 2, min(start + longest, len(text)) + 1):
                 if offsets := phrases.get(text[start:end]):
                     change.update(start + i for i in offsets)
+    common = {m.end() - 1 for m in _NOT_SURNAME.finditer(text)}
     for match in _PRESERVE.finditer(text):
         for i in range(*match.span()):
-            if text[i] not in simplified:
+            if i in common:
+                # In a mixed line, a simplified title is the local evidence.
+                if not simplified.isdisjoint(text[i + 1 : i + 3]):
+                    change.add(i)
+            elif text[i] not in simplified:
                 change.discard(i)
     return "".join(
         converted[i] if i in change and (c, converted[i]) != ("台", "臺") else c

@@ -101,7 +101,7 @@ def samples(pid: str) -> list[dict]:
     ]
 
 
-def has_sample(entry: dict, token: str) -> bool:
+def has_sample(entry: dict, token: str | None) -> bool:
     return any(row["id"] == token for row in entry["sampleInfo"])
 
 
