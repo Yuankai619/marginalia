@@ -184,6 +184,8 @@ impl Render for CoursesPage {
                                     .child("投影片、上課錄影和逐頁筆記放在一起讀；每句筆記都能跳回老師講到的那一秒。"),
                             ),
                         )
+                        .child(div().flex_1())
+                        .child(super::recording::button(None))
                         .child(
                             ui::primary("create", "新增課程")
                                 .icon(IconName::Plus)

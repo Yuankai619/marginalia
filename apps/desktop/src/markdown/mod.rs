@@ -1,6 +1,7 @@
 //! Notes, handouts and chat replies, drawn natively: the web reader's `Markdown.tsx` in GPUI.
 
 mod drawings;
+mod numbering;
 mod plugins;
 mod style;
 
@@ -135,9 +136,15 @@ impl Markdown {
         }
     }
 
-    fn text(&self, id: SharedString, text: SharedString, cx: &Context<Self>) -> AnyElement {
-        let extensions = plugins::register(MarkdownExtensions::default(), self.images.clone(), self.playable.clone());
-        let view = cx.weak_entity();
+    fn text(
+        &self,
+        id: SharedString,
+        text: SharedString,
+        view: gpui_kit::WeakEntity<Self>,
+        cx: &gpui_kit::App,
+    ) -> AnyElement {
+        let extensions = plugins::register(MarkdownExtensions::default(), self.images.clone(), self.playable.clone())
+            .plugin(numbering::Numbering(view.clone()));
         TextView::markdown(id, text)
             .style(style::prose(self.kind, cx))
             .markdown_extensions(extensions)
@@ -157,7 +164,7 @@ impl Markdown {
             let path: Vec<usize> = path.iter().copied().chain([index]).collect();
             let id = SharedString::from(format!("markdown-{}-{path:?}", self.revision));
             out.push(match block {
-                Shown::Text(text) => self.text(id, text.clone(), cx),
+                Shown::Text(text) => self.text(id, text.clone(), cx.weak_entity(), cx),
                 Shown::Details { summary, open, body } => {
                     let toggle = path.clone();
                     let arrow = if *open { IconName::ChevronDown } else { IconName::ChevronRight };

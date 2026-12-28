@@ -56,6 +56,7 @@ pub struct Settings {
     pub places: BTreeMap<String, u32>,
     /// The lecture player's sound is off.
     pub muted: bool,
+    pub volume: u8,
     /// By `<folder>|exam/<uid>`.
     pub drafts: BTreeMap<String, Draft>,
     /// The first-start check was read and closed.
@@ -80,6 +81,7 @@ impl Default for Settings {
             review_after: false,
             places: BTreeMap::new(),
             muted: false,
+            volume: 100,
             drafts: BTreeMap::new(),
             welcomed: false,
             check_updates: true,

@@ -628,14 +628,16 @@ impl CoursePage {
                                 .child(format!("{} 部錄影", course.videos.len())),
                         ),
                     )
+                    .child(div().flex_1())
                     .when(!course.decks.is_empty(), |header| {
-                        header.child(div().flex_1()).child(
+                        header.child(
                             ui::primary("generate", "產生筆記")
                                 .icon(IconName::Sparkles)
                                 .disabled(running)
                                 .on_click(cx.listener(|page, _, window, cx| page.ask_what_to_generate(window, cx))),
                         )
                     })
+                    .child(super::recording::button(Some(self.id.clone())))
                     .child(menu),
             )
             .children(job.map(|job| self.job_card(&job, cx)))
