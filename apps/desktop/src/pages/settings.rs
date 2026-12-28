@@ -1,9 +1,6 @@
 //! Settings, and the check of this computer that a first start opens with.
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, IntoElement, ParentElement as _, PathPromptOptions, Render,
@@ -15,11 +12,11 @@ use gpui_kit::{
     px, relative,
 };
 use marginalia_backend::tools::{self, Tool};
-use marginalia_update::{CopyError, Need as Kept, copy_data};
+use marginalia_update::Need as Kept;
 
 use crate::{
-    accounts, drafts, net,
-    session::{Working, client, configure, name_of, session, settings},
+    accounts,
+    session::{configure, session, settings},
     shell::{self, Route},
     theme::tokens,
     ui::{self, Look as _},
@@ -247,22 +244,14 @@ impl SettingsPage {
         let shown = folder.clone();
         let fixed = std::env::var_os("MARGINALIA_COURSES").is_some();
         let own = settings(cx).courses.is_some();
-        let trapped = courses_in_the_way(cx).map(|programs| {
-            let why =
-                format!("這個資料夾和程式的資料夾 {} 重疊，更新或移除程式時，課程可能跟著消失。", programs.display());
+        let trapped = updates::courses_in_the_way(cx).map(|programs| {
             let how = if fixed {
-                "它是由環境變數 MARGINALIA_COURSES 指定的，請自己搬到別的地方，再改掉這個變數。"
+                "它是由環境變數 MARGINALIA_COURSES 指定的，請自己移到別的地方，再改掉這個變數。"
             } else {
-                "選一個新的位置，課程會複製過去，逐檔核對內容後才改用新的。原本的資料夾不會更動。"
+                "請自己把資料夾移到別的地方，再按「換資料夾」選擇新的位置。"
             };
-            ui::notice(cx).child(div().flex_1().min_w_0().child(why).child(div().mt_1().child(how))).when(
-                !fixed,
-                |row| {
-                    row.child(ui::primary("move-courses", "搬出來").small().on_click(
-                        cx.listener(|_, _, window, cx| Self::pick_folder("搬到這裡", move_courses, window, cx)),
-                    ))
-                },
-            )
+            let why = format!("這個資料夾和程式的資料夾 {} 重疊。課程可以照常使用，但是不能更新。", programs.display());
+            ui::notice(cx).child(div().flex_1().min_w_0().child(why).child(div().mt_1().child(how)))
         });
         section("課程資料", Some("教材、錄影、逐字稿、筆記和作答紀錄都存在這個資料夾。只有產生筆記、考前複習和問助教時，相關內容會送到你選的 AI 服務。"), cx)
             .children(trapped)
@@ -334,21 +323,34 @@ impl SettingsPage {
             State::Ready(staged) => Some(staged.name.as_str()),
             _ => None,
         };
+        let downloading = match &news.state {
+            State::Downloading(release, _) => Some(release.version.clone()),
+            _ => None,
+        };
         let removing = news.removing.clone();
         let rows = kept.iter().enumerate().map(|(n, version)| {
             let status = match version.need {
                 _ if waiting == Some(version.name.as_str()) => Some("等著更新"),
+                Some(Kept::Running) if downloading.as_ref() == Some(&version.version) => Some("下載中"),
                 Some(Kept::Current) => Some("使用中"),
                 Some(Kept::Previous) => Some("可以回復"),
                 Some(Kept::Running) => Some("正在執行"),
+                Some(Kept::Unfinished) => Some("沒有下載完"),
                 None => None,
             };
             let refused = news.refused.as_ref().filter(|(name, ..)| *name == version.name).map(|(_, why, file)| {
                 let folder = file.as_ref().and_then(|file| file.parent()).map(Path::to_owned);
+                (div().text_color(t.danger).child(format!("沒有完全移除：{why}。")), file.clone(), folder)
+            });
+            let unfinished = (version.need == Some(Kept::Unfinished)).then(|| {
+                let folder = Some(version.folder.clone());
+                (div().child("這次下載中途停了，留下的檔案要自己刪除。"), folder.clone(), folder)
+            });
+            let note = unfinished.or(refused).map(|(why, file, folder)| {
                 div()
                     .mt_1()
                     .font_px(12.5)
-                    .child(div().text_color(t.danger).child(format!("沒有移除：{why}。")))
+                    .child(why)
                     .children(file.as_ref().map(|file| div().child(file.display().to_string())))
                     .children(folder.map(|folder| {
                         div().mt_1().flex().child(
@@ -372,7 +374,7 @@ impl SettingsPage {
                         .font_px(13.)
                         .child(div().flex_1().min_w_0().child(format!("{number} 版")))
                         .child(div().quiet(cx).child(file_size(version.size)))
-                        .child(div().w(px(72.)).flex().justify_end().map(|cell| {
+                        .child(div().w(px(80.)).flex().justify_end().map(|cell| {
                             match status {
                                 Some(status) => cell.child(status),
                                 None => cell.child(
@@ -386,7 +388,7 @@ impl SettingsPage {
                             }
                         })),
                 )
-                .children(refused)
+                .children(note)
         });
         Some(
             div()
@@ -515,108 +517,6 @@ fn refuse(programs: &Path, window: &mut Window, cx: &mut App) {
         programs.display()
     );
     ui::notify_error("這個資料夾不能放課程", why, window, cx);
-}
-
-/// The programs' folder that the courses folder in use overlaps with, from before that was refused.
-pub fn courses_in_the_way(cx: &App) -> Option<PathBuf> {
-    let session = session(cx).read(cx);
-    session.paths.in_the_way(&session.courses())
-}
-
-/// Copies the courses to `chosen` and uses that once the copy is known to be the same. The original stays as it is.
-pub fn move_courses(chosen: PathBuf, window: &mut Window, cx: &mut App) {
-    const FAILED: &str = "課程沒有搬動";
-    let shared = session(cx);
-    let (from, paths) = (shared.read(cx).courses(), shared.read(cx).paths.clone());
-    if let Some(work) = shared.read(cx).busy() {
-        return ui::notify_error(FAILED, format!("{work}還在進行，請等它完成。"), window, cx);
-    }
-    if let Some(programs) = paths.in_the_way(&chosen) {
-        return refuse(&programs, window, cx);
-    }
-    let client = client(cx);
-    let working = Working::start("課程資料的搬移", cx);
-    shared.update(cx, |session, cx| {
-        session.moving = true;
-        cx.notify();
-    });
-    window
-        .spawn(cx, async move |cx| {
-            // From here on the backend begins nothing that would write to the folder.
-            let paused = match client.clone() {
-                Some(client) => net::send(async move { client.pause().await }).await.map_err(|error| error.to_string()),
-                None => Ok(()),
-            };
-            let result = match &paused {
-                Ok(()) => {
-                    let from = from.clone();
-                    cx.background_spawn(async move { copy_data(&from, &chosen) }).await.map_err(|error| {
-                        log::error!("could not copy the courses: {error}");
-                        match error {
-                            CopyError::Overlap(_) => "新的位置在原本的資料夾裡，請選別的地方。",
-                            CopyError::Differs => "核對時發現內容不一致，可能有別的程式正在改動。請再試一次。",
-                            CopyError::Io(_) => "檔案複製到一半失敗，請確認新位置可以寫入，而且空間足夠。",
-                        }
-                        .to_owned()
-                    })
-                }
-                Err(why) => Err(why.clone()),
-            };
-            if result.is_err()
-                && paused.is_ok()
-                && let Some(client) = client
-                && let Err(error) = net::send(async move { client.resume().await }).await
-            {
-                log::error!("the backend stays paused: {error}");
-            }
-            let _ = cx.update(|window, cx| {
-                working.finish(cx);
-                let shared = session(cx);
-                shared.update(cx, |session, cx| {
-                    session.moving = false;
-                    cx.notify();
-                });
-                match result {
-                    Ok(to) => {
-                        let name = |folder: &Path| format!("{}|", name_of(folder));
-                        follow(&name(&from), &name(&to), cx);
-                        configure(cx, |settings| settings.courses = Some(to.clone()));
-                        shared.update(cx, |session, cx| session.connect(cx));
-                        let text = format!(
-                            "課程已經複製到 {}，內容核對過了。原本的資料夾還在 {}，確定不需要後可以自己刪除。",
-                            to.display(),
-                            from.display()
-                        );
-                        ui::confirm_or(
-                            "搬好了",
-                            text,
-                            "打開新的資料夾",
-                            "關閉",
-                            window,
-                            cx,
-                            move |_, cx| cx.open_with_system(&to),
-                        );
-                    }
-                    Err(why) => ui::notify_error(FAILED, format!("{why}原本的資料夾沒有更動。"), window, cx),
-                }
-            });
-        })
-        .detach();
-}
-
-/// Unsaved text, answers and places of the courses go on in their new folder.
-fn follow(from: &str, to: &str, cx: &mut App) {
-    drafts::rename(&session(cx).read(cx).paths.drafts(), from, to);
-    fn moved<T: Clone>(map: &mut BTreeMap<String, T>, from: &str, to: &str) {
-        let of_folder: Vec<_> = map.iter().filter(|(key, _)| key.starts_with(from)).collect();
-        let new: Vec<_> =
-            of_folder.into_iter().map(|(key, value)| (format!("{to}{}", &key[from.len()..]), value.clone())).collect();
-        map.extend(new);
-    }
-    configure(cx, |settings| {
-        moved(&mut settings.drafts, from, to);
-        moved(&mut settings.places, from, to);
-    });
 }
 
 fn section(title: &'static str, hint: Option<&'static str>, cx: &App) -> gpui_kit::Div {

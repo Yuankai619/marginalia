@@ -19,7 +19,7 @@ use crate::{
     editor::{NoteEditor, SlidePick},
     markdown::{Kind, Markdown},
     net,
-    session::{client, session, strings},
+    session::{Owner, client, session, strings},
     shell::Route,
     theme::tokens,
     ui::{self, Empty, Look as _},
@@ -43,8 +43,8 @@ pub struct Handout {
     editing: Editing<Self>,
     /// 「完成」 was pressed: close the editor once everything is saved.
     closing: bool,
-    /// Names the exam for its drafts; never used again by another one.
-    uid: String,
+    /// The exam, for its drafts.
+    owner: Option<Owner>,
     list: ListState,
     loading: Option<Task<()>>,
     loading_slides: Option<Task<()>>,
@@ -54,6 +54,7 @@ pub struct Handout {
 impl Handout {
     pub fn new(
         course_id: String,
+        owner: Option<Owner>,
         course: CourseDetail,
         detail: ExamDetail,
         window: &mut Window,
@@ -62,7 +63,7 @@ impl Handout {
         let scope = detail.exam.scope.decks;
         let mut handout = Self {
             course_id,
-            uid: detail.exam.uid.unwrap_or_else(|| detail.exam.id.clone()),
+            owner,
             exam_id: detail.exam.id,
             decks: if scope.is_empty() { course.decks.iter().map(|deck| deck.id.clone()).collect() } else { scope },
             slides: Vec::new(),
@@ -155,16 +156,13 @@ impl Handout {
         drafting::start(self, section, &saved, text, window, cx);
     }
 
-    fn draft_names(&self) -> String {
-        format!("section/{}/", self.uid)
-    }
-
     /// Reopens text that was never saved.
     pub fn reopen_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.editor().is_some() || !matches!(self.sections, Some(Ok(_))) {
             return;
         }
-        let kept = drafting::names_under(&self.draft_names(), cx);
+        let Some(owner) = &self.owner else { return };
+        let kept = drafting::kept_under(&owner.key("section/", "/"), cx);
         let mut kept: Vec<_> =
             kept.into_iter().filter_map(|(name, version)| Some((name.parse::<u32>().ok()?, version))).collect();
         kept.sort_by_key(|(number, _)| *number);
@@ -185,7 +183,7 @@ impl Handout {
 
     /// The section being edited is gone: its text goes on as a new last one, unless that has unsaved text of its own.
     fn move_to_end(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let moved = drafting::move_to(self, self.next_section(), cx);
+        let moved = drafting::move_to(self, self.next_section());
         if moved {
             self.list.remeasure();
             self.reveal();
@@ -469,8 +467,8 @@ impl drafting::Page for Handout {
         strings(cx)
     }
 
-    fn draft_name(&self, section: &u32, _: &App) -> String {
-        format!("{}{section}", self.draft_names())
+    fn draft_key(&self, section: &u32) -> Option<String> {
+        Some(self.owner.as_ref()?.key("section/", &format!("/{section}")))
     }
 
     fn make_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<NoteEditor> {

@@ -1,4 +1,4 @@
-//! What a folder holds, so that exactly that can be deleted or copied, and nothing somebody else put there.
+//! What a folder of ours consists of, so that exactly that can be deleted, and nothing somebody else put there.
 
 use std::{
     collections::BTreeMap,
@@ -38,79 +38,35 @@ impl Files {
         Ok(files)
     }
 
-    /// The first thing below `root` that is not in this list or differs from it. What is missing does not matter.
-    pub fn stranger(&self, root: &Path) -> io::Result<Option<PathBuf>> {
-        let mut stranger = None;
-        walk(root, Path::new(""), &mut |path, full, meta| {
-            if stranger.is_none() && !self.0.get(&path).is_some_and(|known| same(known, full, meta)) {
-                stranger = Some(full.to_owned());
-            }
-            Ok(())
-        })?;
-        Ok(stranger)
-    }
-
-    /// Deletes what is listed, and never a folder that still has something else in it.
-    pub fn remove(&self, root: &Path) -> io::Result<()> {
-        for (path, kind) in self.0.iter().rev() {
-            // A folder that is a link by now leads to somebody else's files.
-            let parents = path.ancestors().skip(1).filter(|above| !above.as_os_str().is_empty());
-            for above in parents.map(|above| root.join(above)) {
-                if above.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
-                    return Err(io::Error::other(format!("{} is no folder any more", above.display())));
-                }
-            }
-            let path = root.join(path);
-            let meta = match path.symlink_metadata() {
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                meta => meta?,
-            };
-            match kind {
-                Kind::Folder => fs::remove_dir(&path)?,
-                // Once more, right before: someone may have used the folder meanwhile.
-                _ if !same(kind, &path, &meta) => {
-                    return Err(io::Error::other(format!("{} has changed", path.display())));
-                }
-                _ => fs::remove_file(&path)?,
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Files {
     /// Deletes what is listed and unchanged, wherever something else is, and returns what is left.
-    pub fn clear(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
-        let mut folders = Vec::new();
-        for (path, _) in self.0.iter().filter(|(_, kind)| **kind == Kind::Folder) {
-            // What is in a folder that is a link by now is not ours.
-            let real = path.ancestors().filter(|path| !path.as_os_str().is_empty());
-            if real.into_iter().all(|path| root.join(path).symlink_metadata().is_ok_and(|meta| meta.is_dir())) {
-                folders.push(path.as_path());
-            }
+    pub fn remove(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+        // What is in a folder that is a link by now is not ours.
+        if root.is_symlink() {
+            return Ok(vec![root.to_owned()]);
         }
-        for (path, kind) in self.0.iter().filter(|(_, kind)| **kind != Kind::Folder) {
-            let parent = path.parent().unwrap_or(Path::new(""));
+        let real = |path: &Path| root.join(path).symlink_metadata().is_ok_and(|meta| meta.is_dir());
+        let within = |path: &Path| path.ancestors().skip(1).all(|above| above.as_os_str().is_empty() || real(above));
+        for (path, known) in self.0.iter().rev().filter(|(path, _)| within(path)) {
             let full = root.join(path);
-            if (parent.as_os_str().is_empty() || folders.contains(&parent)) && is(kind, &full) {
-                fs::remove_file(full)?;
-            }
-        }
-        for folder in folders.iter().rev() {
-            match fs::remove_dir(root.join(folder)) {
-                Err(error) if error.kind() != ErrorKind::DirectoryNotEmpty => return Err(error),
+            match known {
+                Kind::Folder if real(path) => match fs::remove_dir(full) {
+                    Err(error) if error.kind() != ErrorKind::DirectoryNotEmpty => return Err(error),
+                    _ => {}
+                },
+                known if is(known, &full) => fs::remove_file(full)?,
                 _ => {}
             }
         }
         self.others(root, |known, path| *known == Kind::Folder && is(known, path))
     }
 
-    /// Everything below `root` that is not listed or has changed; of a folder that is not listed, only itself.
+    /// Everything below `root` that is not listed or has changed.
+    #[cfg(target_os = "linux")]
     pub fn strangers(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
         self.others(root, is)
     }
 
+    /// Everything below `root` that is not `ours`; of a folder that is not, only itself.
     fn others(&self, root: &Path, ours: impl Fn(&Kind, &Path) -> bool) -> io::Result<Vec<PathBuf>> {
         let mut others: Vec<PathBuf> = Vec::new();
         walk(root, Path::new(""), &mut |path, full, _| {
@@ -125,38 +81,37 @@ impl Files {
 }
 
 /// Whether what is at `path` is still `known`.
-#[cfg(target_os = "linux")]
 pub(crate) fn is(known: &Kind, path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| same(known, path, &meta))
 }
 
-/// What an operation has made so far, to take exactly that back when it fails.
-#[derive(Default)]
-pub(crate) struct Made(Vec<PathBuf>);
+/// A new file, and what has been written to it so far.
+pub(crate) struct NewFile {
+    pub file: File,
+    size: u64,
+    hash: Sha256,
+}
 
-impl Made {
-    pub fn add(&mut self, path: impl Into<PathBuf>) {
-        self.0.push(path.into());
+impl NewFile {
+    pub fn create(path: &Path) -> io::Result<Self> {
+        Ok(Self { file: File::create_new(path)?, size: 0, hash: Sha256::new() })
     }
 
-    /// Makes `path` and the missing folders above it, up to `root`, which exists.
-    pub fn folder(&mut self, root: &Path, path: &Path) -> io::Result<()> {
-        if path == root || path.is_dir() {
-            return Ok(());
-        }
-        self.folder(root, path.parent().ok_or(ErrorKind::NotFound)?)?;
-        fs::create_dir(path)?;
-        self.add(path);
-        Ok(())
+    pub fn kind(&self) -> Kind {
+        Kind::File { size: self.size, sha256: hex(&self.hash.clone().finalize()) }
+    }
+}
+
+impl io::Write for NewFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        self.size += written as u64;
+        Ok(written)
     }
 
-    pub fn undo(self) {
-        for path in self.0.iter().rev() {
-            let folder = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
-            if let Err(error) = if folder { fs::remove_dir(path) } else { fs::remove_file(path) } {
-                log::warn!("leaving {} behind: {error}", path.display());
-            }
-        }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -238,24 +193,22 @@ mod tests {
         make("bin/run", "program");
         make("lib/a/b", "library");
         let listed = Files::of(&root).unwrap();
-        assert_eq!(listed.stranger(&root).unwrap(), None);
         assert_eq!(size(&root).unwrap(), 14);
 
         make("lib/a/note.md", "使用者的筆記");
-        assert_eq!(listed.stranger(&root).unwrap(), Some(root.join("lib/a/note.md")));
-        assert!(listed.remove(&root).is_err(), "even when nobody looked first");
-        assert_eq!(fs::read_to_string(root.join("lib/a/note.md")).unwrap(), "使用者的筆記");
-        fs::remove_file(root.join("lib/a/note.md")).unwrap();
-
         make("bin/run", "PROGRAM");
-        assert_eq!(listed.stranger(&root).unwrap(), Some(root.join("bin/run")));
-        assert!(listed.remove(&root).is_err());
-        assert!(root.join("bin/run").exists());
+        let mut left = listed.remove(&root).unwrap();
+        left.sort();
+        assert_eq!(left, [root.join("bin/run"), root.join("lib/a/note.md")]);
+        assert_eq!(fs::read_to_string(root.join("lib/a/note.md")).unwrap(), "使用者的筆記");
+        assert_eq!(fs::read_to_string(root.join("bin/run")).unwrap(), "PROGRAM");
+        assert!(!root.join("lib/a/b").exists());
+
+        fs::remove_file(root.join("lib/a/note.md")).unwrap();
         make("bin/run", "program");
-        listed.remove(&root).unwrap();
+        assert_eq!(listed.remove(&root).unwrap(), [""; 0].map(PathBuf::from));
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-        listed.remove(&root).unwrap();
-        assert_eq!(listed.stranger(&dir.path().join("nothing")).unwrap(), None);
+        assert_eq!(listed.remove(&dir.path().join("nothing")).unwrap(), [""; 0].map(PathBuf::from));
     }
 
     #[cfg(unix)]
@@ -270,8 +223,12 @@ mod tests {
         let listed = Files::of(&root).unwrap();
         fs::remove_dir_all(root.join("courses")).unwrap();
         std::os::unix::fs::symlink(dir.path().join("courses"), root.join("courses")).unwrap();
-        assert_eq!(listed.stranger(&root).unwrap(), Some(root.join("courses")));
-        assert!(listed.remove(&root).is_err());
+        assert_eq!(listed.remove(&root).unwrap(), [root.join("courses")]);
+        assert!(dir.path().join("courses/note.md").exists());
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("courses"), &link).unwrap();
+        assert_eq!(Files::of(&dir.path().join("courses")).unwrap().remove(&link).unwrap(), [link]);
         assert!(dir.path().join("courses/note.md").exists());
     }
 }

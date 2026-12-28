@@ -7,8 +7,8 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityId, Global, RenderImage, SharedString, Size, Task, Window, size,
 };
 use image::Frame;
-use marginalia_client::Client;
-use marginalia_core::images::course_of;
+use marginalia_client::{Client, CourseInfo};
+use marginalia_core::images::file_url;
 
 use crate::{net, session};
 
@@ -34,22 +34,22 @@ struct Entry {
     task: Option<Task<()>>,
 }
 
-/// The same address means another picture in another courses folder, and in a course that took over a name.
+/// The same address means another picture in another courses folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
-    /// `<folder>|<course uid>`
-    course: SharedString,
+    folder: SharedString,
     url: SharedString,
 }
 
 fn key(url: &SharedString, cx: &App) -> Key {
-    let course = course_of(url).unwrap_or_default();
-    Key { course: session::session(cx).read(cx).course_key(&course).into(), url: url.clone() }
+    Key { folder: session::session(cx).read(cx).folder().to_owned().into(), url: url.clone() }
 }
 
 #[derive(Default)]
 pub struct Images {
     entries: HashMap<Key, Entry>,
+    /// The `uid`s of the courses whose pictures these are, by id.
+    courses: HashMap<String, Option<String>>,
     clock: u64,
 }
 
@@ -65,9 +65,9 @@ pub fn init(cx: &mut App) {
 /// another folder go.
 pub fn reconnect(cx: &mut App) {
     let store = cx.global::<Store>().0.clone();
-    let folder = format!("{}|", session::session(cx).read(cx).folder());
+    let folder = session::session(cx).read(cx).folder().to_owned();
     store.update(cx, |images, cx| {
-        images.drop_where(|key, entry| !key.course.starts_with(&folder) || !matches!(entry.state, Loaded::Ready(_)), cx)
+        images.drop_where(|key, entry| key.folder != folder || !matches!(entry.state, Loaded::Ready(_)), cx)
     });
 }
 
@@ -92,6 +92,15 @@ pub fn get(url: &SharedString, window: &Window, cx: &mut App) -> Loaded {
         images.load_next(cx);
         Loaded::Pending
     })
+}
+
+/// Forgets the pictures of another course that had the name of this one before.
+pub fn loaded(course: &CourseInfo, cx: &mut App) {
+    let store = cx.global::<Store>().0.clone();
+    let before = store.update(cx, |images, _| images.courses.insert(course.id.clone(), course.uid.clone()));
+    if before.is_some_and(|before| before != course.uid) {
+        forget(&format!("{}/", file_url(&course.id, &[])), cx);
+    }
 }
 
 /// Forgets everything under `prefix`, after its files changed.

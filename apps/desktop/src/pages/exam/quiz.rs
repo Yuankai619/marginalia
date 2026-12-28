@@ -27,7 +27,7 @@ use crate::{
     accounts, clock,
     markdown::{Kind, Markdown},
     net,
-    session::{Working, client, configure, session, settings, strings},
+    session::{self, Owner, Working, client, configure, session, settings, strings},
     settings::Draft,
     theme::tokens,
     ui::{self, Empty, Look as _},
@@ -52,10 +52,8 @@ pub struct QuizView {
     exam_id: String,
     /// Seconds.
     limit: i64,
-    /// Names the exam for its answers; never used again by another one.
-    uid: String,
-    /// Answers from before they were kept by folder and exam. The user says whether they belong here.
-    unclaimed: Option<Draft>,
+    /// Names the exam for its answers; `None`: they cannot be kept.
+    key: Option<String>,
     /// The inner `None` is an exam without questions.
     quiz: Option<Result<Option<Quiz>, String>>,
     draft: Draft,
@@ -68,6 +66,9 @@ pub struct QuizView {
     outdated: bool,
     grading: HashMap<String, Task<()>>,
     submitting: bool,
+    /// Lets a test decide when the answer to a submission arrives.
+    #[cfg(test)]
+    pub answer_after: Option<tokio::sync::oneshot::Receiver<()>>,
     loading: Option<Task<()>>,
     ticking: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -76,13 +77,18 @@ pub struct QuizView {
 type Loaded = (marginalia_client::Result<Option<Quiz>>, marginalia_client::Result<Vec<AttemptSummary>>);
 
 impl QuizView {
-    pub fn new(course_id: String, detail: ExamDetail, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        course_id: String,
+        owner: Option<Owner>,
+        detail: ExamDetail,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self {
             course_id,
-            uid: detail.exam.uid.unwrap_or_else(|| detail.exam.id.clone()),
+            key: owner.map(|exam| exam.key("exam/", "")),
             exam_id: detail.exam.id,
             limit: seconds(detail.exam.options.minutes),
-            unclaimed: None,
             quiz: None,
             draft: Draft::default(),
             attempt: None,
@@ -93,24 +99,25 @@ impl QuizView {
             outdated: false,
             grading: HashMap::new(),
             submitting: false,
+            #[cfg(test)]
+            answer_after: None,
             loading: None,
             ticking: None,
             _subscriptions: vec![
                 cx.observe(&session(cx), |_, _, cx| cx.notify()),
+                cx.subscribe_in(&session(cx), window, |view, _, event, window, cx| {
+                    if let session::Event::HandedIn { key, from, sent, attempt } = event {
+                        let own = *from == cx.entity_id();
+                        if own || key.is_some() && *key == view.key {
+                            view.handed_in(own, sent, attempt, window, cx);
+                        }
+                    }
+                }),
                 cx.observe(&accounts::accounts(cx), |_, _, cx| cx.notify()),
             ],
         };
         view.load(window, cx);
         view
-    }
-
-    fn key(&self, cx: &App) -> String {
-        format!("{}|exam/{}", session(cx).read(cx).folder(), self.uid)
-    }
-
-    /// What answers were kept under when the same names in another folder shared them.
-    fn old_key(&self) -> String {
-        format!("{}/{}", self.course_id, self.exam_id)
     }
 
     pub fn submitting(&self) -> bool {
@@ -125,6 +132,11 @@ impl QuizView {
     }
 
     #[cfg(test)]
+    pub fn attempts(&self) -> usize {
+        self.history.len()
+    }
+
+    #[cfg(test)]
     pub fn paper(&self) -> (&Draft, i64) {
         (&self.draft, self.limit)
     }
@@ -132,20 +144,6 @@ impl QuizView {
     /// An empty paper.
     fn fresh(quiz: &str) -> Draft {
         Draft { quiz: quiz.to_owned(), started_at: clock::now_iso(), ..Draft::default() }
-    }
-
-    /// Goes on with answers from before, or drops them.
-    fn claim(&mut self, mine: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = self.unclaimed.take() else { return };
-        let old = self.old_key();
-        configure(cx, |settings| drop(settings.drafts.remove(&old)));
-        if mine {
-            self.draft = draft;
-            self.keep_draft(cx);
-            self.deal(window, cx);
-            self.tick(cx);
-        }
-        cx.notify();
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -158,10 +156,9 @@ impl QuizView {
         self.loading = Some(net::load(window, cx, work, |view: &mut Self, (quiz, history): Loaded, window, cx| {
             view.history = history.unwrap_or_default();
             if let Ok(Some(quiz)) = &quiz {
-                let kept = |key: &str| settings(cx).drafts.get(key).filter(|draft| draft.quiz == quiz.hash).cloned();
-                let own = kept(&view.key(cx));
-                view.unclaimed = kept(&view.old_key()).filter(|_| own.is_none());
-                view.draft = own.unwrap_or_else(|| Self::fresh(&quiz.hash));
+                let kept = view.key.as_ref().and_then(|key| settings(cx).drafts.get(key));
+                let kept = kept.filter(|draft| draft.quiz == quiz.hash).cloned();
+                view.draft = kept.unwrap_or_else(|| Self::fresh(&quiz.hash));
             }
             view.quiz = Some(quiz.map_err(|error| error.to_string()));
             view.deal(window, cx);
@@ -292,8 +289,9 @@ impl QuizView {
     }
 
     fn keep_draft(&self, cx: &mut Context<Self>) {
-        let (key, draft) = (self.key(cx), self.draft.clone());
-        configure(cx, |settings| drop(settings.drafts.insert(key, draft)));
+        if let Some(key) = self.key.clone() {
+            configure(cx, |settings| drop(settings.drafts.insert(key, self.draft.clone())));
+        }
         cx.notify();
     }
 
@@ -335,37 +333,62 @@ impl QuizView {
         // Leaving the page keeps the request going: the backend may have taken the answers already.
         let request = net::send(async move { client.submit_attempt(&course, &exam, &submission).await });
         self.submitting = true;
-        let key = self.key(cx);
-        let answer = move |view: &mut Self,
-                           result: marginalia_client::Result<Attempt>,
-                           window: &mut Window,
-                           cx: &mut Context<Self>| {
-            view.submitting = false;
-            match result {
-                Ok(attempt) => {
-                    // Handed in: the next try starts from an empty paper, without a clock.
-                    view.draft = Self::fresh(&view.draft.quiz);
-                    view.tick(cx);
-                    view.history.retain(|item| item.id != attempt.id);
-                    view.history.insert(0, AttemptSummary::from(&attempt));
-                    view.review(attempt, window, cx);
+        let (key, from, sent) = (self.key.clone(), cx.entity_id(), self.draft.clone());
+        let refused =
+            |view: &mut Self, error: marginalia_client::Error, window: &mut Window, cx: &mut Context<Self>| {
+                view.submitting = false;
+                match error {
+                    error if error.status() == Some(409) => {
+                        view.outdated = true;
+                        view.list.scroll_to(Default::default());
+                    }
+                    error => ui::notify_error(strings(cx).save_failed, error, window, cx),
                 }
-                Err(error) if error.status() == Some(409) => {
-                    view.outdated = true;
-                    view.list.scroll_to(Default::default());
-                }
-                Err(error) => ui::notify_error(strings(cx).save_failed, error, window, cx),
-            }
-            cx.notify();
-        };
+                cx.notify();
+            };
+        #[cfg(test)]
+        let wait = self.answer_after.take();
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
-            if result.is_ok() {
-                let _ = cx.update(|_, cx| configure(cx, |settings| drop(settings.drafts.remove(&key))));
+            #[cfg(test)]
+            if let Some(wait) = wait {
+                let _ = wait.await;
             }
-            let _ = view.update_in(cx, |view, window, cx| answer(view, result, window, cx));
+            let _ = match result {
+                Ok(attempt) => cx.update(|_, cx| {
+                    configure(cx, |settings| {
+                        // Only what was handed in: something else may have been answered since.
+                        settings.drafts.retain(|name, draft| Some(name) != key.as_ref() || !same_paper(draft, &sent));
+                    });
+                    session(cx).update(cx, |_, cx| cx.emit(session::Event::HandedIn { key, from, sent, attempt }));
+                }),
+                Err(error) => view.update_in(cx, |view, window, cx| refused(view, error, window, cx)),
+            };
         })
         .detach();
+        cx.notify();
+    }
+
+    /// `own`: on this page, and not on one of the same exam that was left since.
+    fn handed_in(&mut self, own: bool, sent: &Draft, attempt: &Attempt, window: &mut Window, cx: &mut Context<Self>) {
+        self.submitting &= !own;
+        self.history.retain(|item| item.id != attempt.id);
+        self.history.insert(0, AttemptSummary::from(attempt));
+        if same_paper(&self.draft, sent) {
+            // The next try starts from an empty paper, without a clock.
+            self.draft = Self::fresh(&self.draft.quiz);
+            self.tick(cx);
+            if own {
+                self.review(attempt.clone(), window, cx);
+            } else if self.attempt.is_none() {
+                self.deal(window, cx);
+            }
+        } else if self.answered() > 0 {
+            // Answered on since: that is the next try, from now on.
+            self.draft.started_at = clock::now_iso();
+            self.keep_draft(cx);
+            ui::notify_done(strings(cx).answers_stay, window, cx);
+        }
         cx.notify();
     }
 
@@ -486,22 +509,8 @@ impl QuizView {
                 .child(s.questions(questions.len()))
                 .child(s.points(points));
             let row = row.child(div().flex_1()).when(!self.history.is_empty(), |row| row.child(self.past(cx)));
-            let unclaimed = self.unclaimed.as_ref().map(|draft| {
-                let count = draft.answers.values().filter(|answer| !answer.is_blank()).count();
-                ui::notice(cx)
-                    .child(div().flex_1().min_w_0().child(s.old_answers(count)))
-                    .child(
-                        ui::outline("drop-answers", s.drop_answers)
-                            .small()
-                            .on_click(cx.listener(|view, _, window, cx| view.claim(false, window, cx))),
-                    )
-                    .child(
-                        ui::primary("use-answers", s.use_answers)
-                            .small()
-                            .on_click(cx.listener(|view, _, window, cx| view.claim(true, window, cx))),
-                    )
-            });
-            return div().children(outdated).children(unclaimed).child(row).into_any_element();
+            let unkept = self.key.is_none().then(|| ui::notice(cx).child(s.answers_unkept));
+            return div().children(outdated).children(unkept).child(row).into_any_element();
         };
         let count = |status| {
             questions
@@ -864,6 +873,11 @@ impl QuizView {
                 ),
         )
     }
+}
+
+/// Whether the answers are the ones of `sent`; the clock may have been shown or hidden since.
+fn same_paper(draft: &Draft, sent: &Draft) -> bool {
+    (&draft.quiz, &draft.answers, &draft.started_at) == (&sent.quiz, &sent.answers, &sent.started_at)
 }
 
 fn tone(status: ResultStatus, cx: &App) -> gpui_kit::Hsla {

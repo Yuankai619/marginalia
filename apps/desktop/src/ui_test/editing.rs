@@ -163,6 +163,31 @@ fn an_answer_to_a_conflict_is_about_the_newest_text(cx: &mut TestAppContext) {
     driver.close();
 }
 
+/// One save finds the conflict while another waits behind it.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn one_conflict_is_one_question(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let editor = type_into_note(&mut driver, &shell, "one ");
+    fs::write(dir.path().join("courses/demo/notes/ch1/001.md"), NOTE.replace("先到先做", "theirs")).unwrap();
+    let held = hold(&dir.path().join("courses/demo/notes/ch1"));
+    driver.act(|window, cx| window.press("secondary-s", cx));
+    driver.act(|window, cx| go(reader_page(2), window, cx));
+    driver.click("save-and-go");
+    settle(&mut driver);
+    drop(held);
+    driver.until("the question", |window, _| window.try_find("use-both"));
+    settle(&mut driver);
+    driver.click("use-both");
+    driver.until("both", |_, cx| editor.read(cx).text(cx).contains("theirs").then_some(()));
+    settle(&mut driver);
+    assert!(!driver.act(|window, cx| window.has_active_dialog(cx)), "it was answered");
+    assert_eq!(driver.act(|_, cx| page(&shell, cx)), Some(reader_page(1)));
+    assert!(!note(dir.path()).contains("one "), "nothing is saved until the user says so");
+    driver.close();
+}
+
 #[gpui_kit::test]
 fn text_given_up_comes_back_from_another_page(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

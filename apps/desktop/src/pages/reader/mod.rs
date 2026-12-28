@@ -49,7 +49,7 @@ use crate::{
     markdown::{Kind, Markdown, Play, Selected},
     net,
     player::{self, PlayerView},
-    session::{self, client, configure, session, settings},
+    session::{self, Owner, client, configure, session, settings},
     shell::{Crumb, Route},
     theme::tokens,
     ui::{self, Empty, Look as _},
@@ -102,6 +102,7 @@ pub struct ReaderPage {
     course_id: String,
     deck_id: String,
     slide: u32,
+    owner: Option<Owner>,
     pub course: Option<CourseDetail>,
     deck: Option<Result<DeckDetail, String>>,
     note: Option<Result<Note, String>>,
@@ -168,6 +169,7 @@ impl ReaderPage {
             course_id,
             deck_id,
             slide,
+            owner: None,
             course: None,
             deck: None,
             note: None,
@@ -206,32 +208,35 @@ impl ReaderPage {
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = client(cx) else { return };
         let (course, deck) = (self.course_id.clone(), self.deck_id.clone());
+        let folder = session(cx).read(cx).folder().to_owned();
         let work = async move { tokio::join!(client.course(&course), client.deck(&course, &deck)) };
-        self.loading_deck = Some(net::load(window, cx, work, |page: &mut Self, (course, deck): Loaded, window, cx| {
-            // Without the course nobody can say whose drafts and pictures these are.
-            let deck = course.and_then(|course| deck.map(|deck| (course, deck)));
-            match deck {
-                Ok((course, deck)) => {
-                    session(cx).update(cx, |session, _| session.met(&course.info));
-                    (page.course, page.deck) = (Some(course), Some(Ok(deck)));
+        self.loading_deck =
+            Some(net::load(window, cx, work, move |page: &mut Self, (course, deck): Loaded, window, cx| {
+                // Without the course nobody can say whose drafts and pictures these are.
+                let deck = course.and_then(|course| deck.map(|deck| (course, deck)));
+                match deck {
+                    Ok((course, deck)) => {
+                        images::loaded(&course.info, cx);
+                        page.owner = Owner::new(folder, course.info.uid.clone());
+                        (page.course, page.deck) = (Some(course), Some(Ok(deck)));
+                    }
+                    Err(error) => page.deck = Some(Err(error.to_string())),
                 }
-                Err(error) => page.deck = Some(Err(error.to_string())),
-            }
-            page.playable = Arc::new(
-                page.course
-                    .iter()
-                    .flat_map(|course| &course.videos)
-                    .filter(|video| playable(video))
-                    .map(|video| video.id.clone())
-                    .collect(),
-            );
-            let playable = page.playable.clone();
-            page.note_view.update(cx, |view, cx| view.set_playable(playable.clone(), cx));
-            if let Some(agent) = &page.agent {
-                agent.update(cx, |agent, cx| agent.set_playable(playable, cx));
-            }
-            page.show_slide(window, cx);
-        }));
+                page.playable = Arc::new(
+                    page.course
+                        .iter()
+                        .flat_map(|course| &course.videos)
+                        .filter(|video| playable(video))
+                        .map(|video| video.id.clone())
+                        .collect(),
+                );
+                let playable = page.playable.clone();
+                page.note_view.update(cx, |view, cx| view.set_playable(playable.clone(), cx));
+                if let Some(agent) = &page.agent {
+                    agent.update(cx, |agent, cx| agent.set_playable(playable, cx));
+                }
+                page.show_slide(window, cx);
+            }));
     }
 
     fn slides(&self) -> &[Slide] {
@@ -265,8 +270,8 @@ impl ReaderPage {
             return;
         };
         self.slide = slide.index;
-        let place = format!("{}/{}", session(cx).read(cx).course_key(&self.course_id), self.deck_id);
-        if session::settings(cx).places.get(&place) != Some(&slide.index) {
+        let place = self.owner.as_ref().map(|course| course.key("", &format!("/{}", self.deck_id)));
+        if let Some(place) = place.filter(|place| settings(cx).places.get(place) != Some(&slide.index)) {
             configure(cx, |settings| {
                 settings.places.insert(place, slide.index);
             });
@@ -1166,8 +1171,8 @@ impl drafting::Page for ReaderPage {
         &ZH
     }
 
-    fn draft_name(&self, slide: &u32, cx: &App) -> String {
-        format!("note/{}/{}/{slide}", session(cx).read(cx).uid(&self.course_id), self.deck_id)
+    fn draft_key(&self, slide: &u32) -> Option<String> {
+        Some(self.owner.as_ref()?.key("note/", &format!("/{}/{slide}", self.deck_id)))
     }
 
     fn make_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<NoteEditor> {

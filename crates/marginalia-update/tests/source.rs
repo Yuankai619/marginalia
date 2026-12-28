@@ -90,8 +90,13 @@ impl Releases {
 
 /// A packed app whose program prints `version`.
 fn archive(version: &str) -> Vec<u8> {
+    archive_that(version, "")
+}
+
+/// The same, whose program first does `more`, in its own folder.
+fn archive_that(version: &str, more: &str) -> Vec<u8> {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-    let script = format!("#!/bin/sh\necho {version}\n");
+    let script = format!("#!/bin/sh\ncd \"$(dirname \"$0\")\"\n{more}\necho {version}\n");
     let layout = Layout::of(Path::new("Marginalia"));
     for program in [layout.app, layout.updater] {
         let mut header = tar::Header::new_gnu();
@@ -162,7 +167,7 @@ async fn a_signed_release_is_downloaded_and_staged() {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let new = names(versions.root()).into_iter().find(|name| name.starts_with("0.2.0-")).unwrap();
         assert_eq!((mode(versions.root()), mode(&versions.root().join(&new))), (0o700, 0o700));
-        assert_eq!(names(&versions.root().join(new)), ["id"]);
+        assert_eq!(names(&versions.root().join(new)), ["id", "in-use"]);
     };
     let staged = download.download(&release, &versions, watch).await.unwrap();
     assert_eq!(seen, 1.0);
@@ -259,4 +264,61 @@ async fn courses_where_new_versions_go_stop_the_update() {
     let result = releases.source().download(&release, &versions, |_| {}).await;
     assert!(matches!(result, Err(Error::Overlap(_))), "{result:?}");
     assert_eq!(names(&courses), ["notes.md"]);
+}
+
+/// While the new program is tried out, a note is written beside it and one of its files is replaced.
+const MEANWHILE: &str = "mkdir courses; echo mine > courses/new.md; echo mine > marginalia-updater";
+
+fn app_of(versions: &Versions, name: &str) -> PathBuf {
+    let app = if cfg!(target_os = "macos") { "Marginalia.app" } else { "app" };
+    versions.root().join(name).join(app)
+}
+
+/// What a version holds that was not in the archive never counts as part of it.
+fn assert_mine_stays(versions: &Versions, name: &str) {
+    let layout = Layout::of(&app_of(versions, name));
+    let mine = [layout.app.with_file_name("courses").join("new.md"), layout.updater.clone()];
+    let is_mine = |path: &PathBuf| fs::read_to_string(path).is_ok_and(|text| text == "mine\n");
+    assert!(mine.iter().all(is_mine));
+    assert!(!layout.app.exists(), "what is unchanged goes");
+    assert!(matches!(versions.remove(name), Err(Error::Unfamiliar(_))));
+    assert!(mine.iter().all(is_mine));
+    // Once the user has taken them out, the rest can go.
+    fs::remove_dir_all(mine[0].parent().unwrap()).unwrap();
+    fs::remove_file(&mine[1]).unwrap();
+    versions.remove(name).unwrap();
+    assert!(!versions.root().join(name).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_written_during_the_trial_is_not_part_of_the_version() {
+    let releases = Releases::start();
+    let installed = Installed::new();
+    let versions = installed.versions();
+    let seen = installed.dir.path().join("seen");
+    let list = format!("{MEANWHILE}; cat '{}'/*/files.json > '{}'", versions.root().display(), seen.display());
+    releases.publish("0.2.0", &archive_that("0.2.0", &list));
+    let release = releases.source().check(&CURRENT).await.unwrap().unwrap();
+    let staged = releases.source().download(&release, &versions, |_| {}).await.unwrap();
+    let name = staged.name.clone();
+    drop(staged);
+    let listed = fs::read_to_string(versions.root().join(&name).join("files.json")).unwrap();
+    assert!(!listed.contains("new.md"));
+    assert_eq!(fs::read_to_string(seen).unwrap(), listed, "complete before anything runs");
+    assert!(matches!(versions.remove(&name), Err(Error::Unfamiliar(_))));
+    assert_mine_stays(&versions, &name);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_back_a_failed_download_leaves_what_is_not_from_it() {
+    let releases = Releases::start();
+    releases.publish("0.2.0", &archive_that("0.1.5", MEANWHILE));
+    let release = releases.source().check(&CURRENT).await.unwrap().unwrap();
+    let installed = Installed::new();
+    let versions = installed.versions();
+    let result = releases.source().download(&release, &versions, |_| {}).await;
+    assert!(matches!(result, Err(Error::Unusable(_))), "{result:?}");
+    let kept = versions.list().unwrap();
+    assert_eq!((kept.len(), kept[0].need), (1, None), "the user finds it in the list");
+    assert_mine_stays(&versions, &kept[0].name);
 }
