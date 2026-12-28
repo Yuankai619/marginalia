@@ -39,14 +39,15 @@ def _destination(path: Path, root: Path | None) -> Path:
     return destination
 
 
-def _patiently(move: Callable[[Path, Path], None], source: Path, destination: Path) -> None:
-    """Windows refuses to replace or move a file while anything has it open: a reader, a virus scanner, a sync program."""
+def _patiently[T](act: Callable[..., T], *paths: Path) -> T:
+    """Windows refuses to replace or move a file while anything has it open: a reader, a virus scanner, a sync program.
+    It also refuses to open one that is being replaced."""
     for wait in (0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.8):
         try:
-            return move(source, destination)
+            return act(*paths)
         except PermissionError:
             time.sleep(wait)
-    move(source, destination)
+    return act(*paths)
 
 
 @contextmanager
@@ -81,12 +82,16 @@ def exclusive_output(path: Path, *, root: Path) -> Iterator[BinaryIO]:
         raise
 
 
+def read_file(path: Path) -> bytes:
+    return _patiently(Path.read_bytes, path)
+
+
 def read_pinned(path: Path) -> bytes | None:
     try:
         _check_parents(path.parent.absolute(), create=False)
         if _is_link(path):
             raise OSError(f"路徑不能經過符號連結：{path}")
-        return path.read_bytes()
+        return read_file(path)
     except FileNotFoundError:
         return None
 

@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -325,6 +326,19 @@ def test_portable_output_waits_for_a_reader(tmp_path):
     with store_portable.atomic_output(tmp_path / "a.txt") as output:
         output.write(b"two")
     assert (tmp_path / "a.txt").read_bytes() == b"two"
+
+
+def test_a_file_that_is_being_replaced_is_read_a_little_later(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_bytes(b"new")
+    read, refusals = Path.read_bytes, [PermissionError(), PermissionError()]
+
+    def refused(path):
+        if refusals:
+            raise refusals.pop()
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", refused)
+    assert store_portable.read_file(tmp_path / "a.txt") == b"new"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="needs symlinks")
