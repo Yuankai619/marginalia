@@ -661,12 +661,12 @@ impl Render for NoteEditor {
                 }
             }))
             .on_action(cx.listener(|_, _: &Save, _, cx| cx.emit(Event::Save)))
-            .on_prepaint(move |bounds, _, cx| {
+            .on_prepaint(move |bounds, window, cx| {
                 let wide = bounds.size.width >= px(WIDE);
                 let _ = measured.update(cx, |editor, cx| {
                     if editor.wide != wide {
                         editor.wide = wide;
-                        cx.notify();
+                        cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 });
             })

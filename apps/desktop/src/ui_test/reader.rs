@@ -1,6 +1,48 @@
 //! Use the real local API but never start a model.
 
 use super::*;
+use crate::session::{self, configure};
+use gpui_kit::{Bounds, Pixels, PlatformInput};
+
+#[gpui_kit::test]
+fn the_slide_fits_as_soon_as_its_pane_appears_or_changes_size(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| {
+        configure(cx, |settings| settings.show_slides = false);
+        go(Route::Course("demo".into()), window, cx);
+    });
+    driver.click("deck-ch1");
+    driver.until("the note", |window, _| window.try_find("edit"));
+
+    // Let GPUI draw only the frames the app requests. Driver::until would force a redraw.
+    driver.act(|_, cx| {
+        configure(cx, |settings| {
+            settings.show_slides = true;
+            settings.show_notes = false;
+        })
+    });
+    let width = driver.act(|window, _| window.find("slide").bounds().size.width);
+    assert!(width > px(1000.), "slide alone: {width:?}");
+    driver.act(|_, cx| configure(cx, |settings| settings.show_notes = true));
+    let narrower = driver.act(|window, _| window.find("slide").bounds().size.width);
+    assert!(narrower > px(600.) && narrower < width, "next to notes: {narrower:?}");
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn the_editor_switches_layout_when_its_width_crosses_the_split_threshold(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.click("edit");
+    driver.until("the split editor", |window, _| window.try_find_by_label("並排"));
+    driver.act(|_, cx| configure(cx, |settings| settings.edit_width = 480.));
+    assert!(driver.act(|window, _| window.try_find_by_label("並排").is_none()));
+    driver.act(|_, cx| configure(cx, |settings| settings.edit_width = 760.));
+    assert!(driver.act(|window, _| window.try_find_by_label("並排").is_some()));
+    driver.close();
+}
 
 #[gpui_kit::test]
 fn the_picker_updates_the_page_actions_and_respects_an_unsaved_edit(cx: &mut TestAppContext) {
@@ -103,7 +145,7 @@ fn the_splitter_and_tabs_handle_arrows_before_page_navigation(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn an_image_can_be_dropped_directly_after_typing(cx: &mut TestAppContext) {
-    use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput};
+    use gpui_kit::{ExternalPaths, FileDropEvent};
 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("square.svg");
@@ -151,10 +193,114 @@ fn a_narrow_player_leaves_the_assistant_room(cx: &mut TestAppContext) {
     driver.close();
 }
 
+fn finish_render(driver: &mut Driver) {
+    use marginalia_client::{Job, JobState};
+
+    driver.act(|_, cx| {
+        let job = Job { course: "demo".into(), kind: "render".into(), state: JobState::Done, ..Default::default() };
+        session::session(cx).update(cx, |_, cx| cx.emit(session::Event::Job(job)));
+    });
+}
+
+/// Removing the note lets us tell when the job's reload has finished.
+fn refresh_without_note(driver: &mut Driver, dir: &Path) {
+    fs::remove_file(dir.join("courses/demo/notes/ch1/001.md")).unwrap();
+    finish_render(driver);
+    driver.until("the refreshed page", |window, _| window.try_find("generate-page"));
+}
+
+fn begin_slide_drag(window: &mut Window, cx: &mut App) -> (Bounds<Pixels>, PlatformInput) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
+
+    let position = window.find("slide").bounds().center();
+    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { position, ..Default::default() }), cx);
+    let position = position + point(px(70.), px(40.));
+    let preview = MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), ..Default::default() };
+    window.dispatch_event(PlatformInput::MouseMove(preview), cx);
+    window.render_frame(cx);
+    let position = position + point(px(20.), px(15.));
+    let release = PlatformInput::MouseUp(MouseUpEvent { position, ..Default::default() });
+    (window.find("slide-region").bounds(), release)
+}
+
+#[gpui_kit::test]
+fn a_slide_drag_survives_a_job_but_not_a_page_turn(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(reader_page(2), window, cx));
+    driver.until("the second page", |window, _| window.try_find("generate-page"));
+
+    // There is no earlier selection for the assistant to clear.
+    let (_, release) = driver.act(begin_slide_drag);
+    driver.act(|window, cx| {
+        window.press("left", cx);
+        window.dispatch_event(release, cx);
+    });
+    driver.until("the first page", |window, _| window.try_find("page-actions"));
+    driver.act(|window, cx| {
+        assert!(window.try_find("slide-region").is_none());
+        assert_eq!(session::settings(cx).show_agent, Some(false));
+        let slide = window.find("slide").bounds();
+        window.drag(slide.center(), slide.origin, cx);
+    });
+
+    // Start a new selection over the old one, then let the job finish before releasing.
+    driver.until("the assistant", |window, _| window.try_find("close"));
+    let (preview, release) = driver.act(begin_slide_drag);
+    refresh_without_note(&mut driver, dir.path());
+    driver.act(|window, cx| {
+        assert_eq!(window.find("slide-region").bounds(), preview);
+        window.dispatch_event(release, cx);
+        window.render_frame(cx);
+        let selected = window.find("slide-region").bounds();
+        assert_eq!(selected.origin, preview.origin);
+        assert!(selected.size.width > preview.size.width);
+    });
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn a_slide_drag_ends_when_a_reload_leaves_no_slide(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    let file = dir.path().join("courses/demo/generated/decks/ch1/slides.json");
+    let slides = fs::read(&file).unwrap();
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.until("the first page", |window, _| window.try_find("page-actions"));
+
+    // A malformed slide fails the request. An empty deck offers conversion instead.
+    for (contents, action) in [("[null]", "retry-deck"), ("[]", "convert")] {
+        let (_, release) = driver.act(begin_slide_drag);
+        fs::write(&file, contents).unwrap();
+        finish_render(&mut driver);
+        driver.until(action, |window, _| window.try_find(action));
+        driver.act(|window, cx| {
+            assert!(window.try_find("slide").is_none());
+            window.dispatch_event(release, cx);
+        });
+
+        fs::write(&file, &slides).unwrap();
+        if action == "retry-deck" {
+            driver.click(action);
+        } else {
+            finish_render(&mut driver);
+        }
+        driver.until("the slide again", |window, _| window.try_find("slide"));
+        assert!(driver.act(|window, _| window.try_find("slide-region").is_none()), "{action}");
+        // A later mouse-up outside the slide must not send the old drag to the assistant.
+        driver.click("筆記");
+        driver.act(|window, cx| {
+            assert!(window.try_find("slide-region").is_none());
+            assert_eq!(session::settings(cx).show_agent, Some(false));
+        });
+    }
+    driver.close();
+}
+
 #[gpui_kit::test]
 fn the_slide_outline_matches_the_region_in_the_composer(cx: &mut TestAppContext) {
-    use crate::{accounts::accounts, session};
-    use marginalia_client::{Account, Job, JobState, Model};
+    use crate::accounts::accounts;
+    use marginalia_client::{Account, Model};
 
     let dir = tempfile::tempdir().unwrap();
     let (mut driver, _) = open(dir.path(), cx);
@@ -206,12 +352,7 @@ fn the_slide_outline_matches_the_region_in_the_composer(cx: &mut TestAppContext)
 
     // A finished job reloads the current page without turning it.
     let outline = select(&mut driver);
-    fs::remove_file(dir.path().join("courses/demo/notes/ch1/001.md")).unwrap();
-    driver.act(|_, cx| {
-        let job = Job { course: "demo".into(), state: JobState::Done, ..Default::default() };
-        session::session(cx).update(cx, |_, cx| cx.emit(session::Event::Job(job)));
-    });
-    driver.until("the refreshed page", |window, _| window.try_find("generate-page"));
+    refresh_without_note(&mut driver, dir.path());
     driver.act(|window, _| {
         assert!(window.try_find(("chip-region", 1usize)).is_some());
         assert_eq!(window.find("slide-region").bounds(), outline);
