@@ -5,6 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -36,8 +37,10 @@ fn play(program: &Path) {
         fs::write(place.join("gave-up"), given_up.as_encoded_bytes()).unwrap();
     }
     // What a real app does: hold its version while it runs, and say so once it is up.
-    let app = place.join("versions");
-    let app = program.strip_prefix(&app).ok().map(|_| root_of(program));
+    // Both without links and in one spelling: Windows starts `\\?\C:\…` as `C:\…`.
+    let real = program.canonicalize().unwrap();
+    let downloaded = place.join("versions").canonicalize().is_ok_and(|versions| real.starts_with(versions));
+    let app = downloaded.then(|| root_of(&real));
     let hold = app.as_ref().map(|app| versions(&place).hold(app).expect("it is one of the versions"));
     let failed = if std::env::var_os(FAILED_VARIABLE).is_some() { " again" } else { "" };
     fs::write(place.join("started").join(format!("{version}{failed}")), std::process::id().to_string()).unwrap();
@@ -360,7 +363,7 @@ fn main() -> ExitCode {
             std::env::remove_var(name);
         }
     }
-    for (name, test) in [
+    let scenarios = [
         ("a_working_version_is_used_from_then_on", a_working_version_is_used_from_then_on as fn()),
         ("a_version_that_does_not_come_up_changes_nothing", a_version_that_does_not_come_up_changes_nothing),
         ("a_folder_called_ready_is_just_a_folder", a_folder_called_ready_is_just_a_folder),
@@ -373,12 +376,21 @@ fn main() -> ExitCode {
         ("opening_a_running_app_again_does_not_count", opening_a_running_app_again_does_not_count),
         ("two_broken_versions_end_at_the_installed_one", two_broken_versions_end_at_the_installed_one),
         ("an_updater_that_is_killed_leaves_the_old_version", an_updater_that_is_killed_leaves_the_old_version),
-    ] {
-        if std::env::args().nth(1).is_some_and(|only| !name.contains(&only)) {
-            continue;
+    ];
+    let only = std::env::args().nth(1).unwrap_or_default();
+    let wanted: Vec<_> = scenarios.into_iter().filter(|(name, _)| name.contains(&only)).collect();
+    // A few at a time: they mostly wait, and each has a folder of its own.
+    let (next, failed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some((name, test)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let passed = std::panic::catch_unwind(test).is_ok();
+                    println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
+                    failed.fetch_add(usize::from(!passed), Ordering::Relaxed);
+                }
+            });
         }
-        println!("test {name}");
-        test();
-    }
-    ExitCode::SUCCESS
+    });
+    if failed.into_inner() == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

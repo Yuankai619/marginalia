@@ -72,8 +72,8 @@ def _read_target(root: Path, name: str, data: dict) -> dict:
     path = Path(value)
     if path.anchor:
         # The model also uses the full paths it was given. Compared as text; ValueError when it is elsewhere.
-        path = path.relative_to(root)
-    path = confined(root / names.relative(path.as_posix()), root)
+        value = path.relative_to(root).as_posix()
+    path = confined(root / names.relative(value), root)
     if name in {"Grep", "Glob"}:
         pattern = data.get("pattern" if name == "Glob" else "glob", "")
         if (
