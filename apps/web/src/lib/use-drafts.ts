@@ -35,6 +35,15 @@ export function useDrafts<S extends Text>(t: Strings, visit: () => void) {
     return () => window.removeEventListener("beforeunload", unload);
   }, [unsaved]);
   useEffect(() => () => session.leave(), [session]);
+  useEffect(() => {
+    // `pageshow`: changes made while this page was in the page cache are not reported.
+    window.addEventListener("storage", session.keepAgain);
+    window.addEventListener("pageshow", session.keepAgain);
+    return () => {
+      window.removeEventListener("storage", session.keepAgain);
+      window.removeEventListener("pageshow", session.keepAgain);
+    };
+  }, [session]);
 
   const tell = (opened: "restored" | "changed" | null) => {
     if (opened)
@@ -46,18 +55,20 @@ export function useDrafts<S extends Text>(t: Strings, visit: () => void) {
   /** Starts editing; says so when that brought back earlier text. */
   const start = (target: Target<S>, saved: Text, markdown?: string) =>
     tell(session.start(target, saved, markdown));
-  /** Reopens unsaved text, or offers a copy of it; `opened` runs once the editor has it. False: there is none. */
+  /** Reopens unsaved text, or offers a copy of it; `opened` runs once the editor has it. False: there is none.
+   * `quiet`: the page itself says that the text is back. */
   const reopen = async (
     target: Target<S>,
     saved: Text,
     wanted: () => boolean,
     opened?: () => void,
+    quiet = false,
   ) => {
     const found = await session.restore(target, saved, wanted);
     if (!found) return false;
     if (typeof found === "string") {
       opened?.();
-      return tell(found);
+      return quiet || tell(found);
     }
     session.withdraw.copy?.();
     const offer = toast(t.elsewhere, {

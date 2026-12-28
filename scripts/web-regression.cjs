@@ -836,9 +836,14 @@ async function draftRules(browser, base) {
   await two.getByRole('button',{name:'在這裡接著改'}).click();
   await two.waitForFunction(()=>document.querySelector('.cm-content')?.innerText==='沒有鎖的分頁');
   assert.equal(await one.locator('.cm-content').innerText(),'沒有鎖的分頁');
+  await two.locator('.cm-content').fill('接手後改過的');
   await two.getByRole('button',{name:'儲存',exact:true}).click();
   await two.getByText(/已儲存/).waitFor();
-  assert.deepEqual(await draftsOf(two),[]);
+  // The first tab was open after all: its text is stored again, and saving it asks.
+  await one.waitForFunction(()=>Object.keys(localStorage).some(key=>key.startsWith('marginalia:draft:')));
+  assert.deepEqual(await draftsOf(two),['沒有鎖的分頁']);
+  await one.getByRole('button',{name:'儲存',exact:true}).click();
+  await one.getByRole('dialog',{name:'這份內容在別的地方改過了'}).getByText('接手後改過的').waitFor();
   assert.deepEqual(plain.errors,[]);
  } finally {await plain.context.close();}
  console.log('PASS drafts: busy and closed tabs, a late read, an unfinished image, a newer text, a reused course name, no browser locks');
@@ -884,6 +889,15 @@ async function imageInserts(browser, base) {
   assert.equal(await text(),original);assert.equal(await draft(),original);
   await content.press('Control+Shift+Z');await page.waitForTimeout(50);
   assert.equal(await text(),'![first](assets/one-0123456789.png)');
+  // What was typed while it uploaded is undone on its own, not together with the image.
+  held=[];await content.fill('標題');await content.press('Control+End');await paste('slow.png');await uploading(1);
+  await page.keyboard.type('第一段');await page.waitForTimeout(1100);await page.keyboard.type('第二段');
+  held[0]('slow');await settled();
+  const picture='標題![slow](assets/slow-0123456789.png)';
+  await page.keyboard.type('接著打');assert.equal(await text(),picture+'第一段第二段接著打');
+  for(const left of ['第一段第二段','第一段','']){await content.press('Control+z');assert.equal(await text(),picture+left);assert.equal(await draft(),picture+left);}
+  await content.press('Control+z');assert.equal(await text(),'標題');
+  for(const back of ['','第一段','第一段第二段','第一段第二段接著打']){await content.press('Control+Shift+Z');assert.equal(await text(),picture+back);}
   // Undone while uploading, redone after it arrived.
   await start();await content.press('Control+z');assert.equal(await text(),original);
   held[0]('one');await settled();await content.press('Control+Shift+Z');await page.waitForTimeout(50);
@@ -1212,6 +1226,31 @@ async function handoutAndConversion(browser, base) {
   await page.waitForFunction(()=>!document.querySelector('[role=dialog]'));
   await save();await page.locator('.prose-note').getByText('我改的講義').waitFor();
   assert.equal(section.markdown,'我改的講義');
+  // The handout is generated again and gets shorter while its last section is being edited, seen by saving or by a reload.
+  for(const reload of [false,true]){
+   let list=[1,2,3,4].map(n=>({section:n,title:`第${n}節`,status:'generated',markdown:`內容${n}`,version:`n${n}`}));
+   const refused=[];
+   await page.unroute('**/exams/midterm/handout');await page.unroute('**/exams/midterm/handout/1');
+   await page.route('**/exams/midterm/handout',route=>json(route,list));
+   await page.route('**/exams/midterm/handout/*',route=>{
+    const n=Number(route.request().url().split('/').at(-1)),body=JSON.parse(route.request().postData());
+    if(n>list.length+1){refused.push(n);return route.fulfill({status:404,contentType:'application/json',body:JSON.stringify({detail:'找不到講義段落'})});}
+    assert.equal(body.version,null);
+    const saved={section:n,title:'第四節',status:'edited',markdown:body.markdown,version:'new'};
+    list=[...list.filter(s=>s.section!==n),saved];
+    const {markdown:_,version,...sectionMeta}=saved;return json(route,{meta:sectionMeta,version});
+   });
+   await page.goto(base+'/c/fixture/exam/midterm/handout');
+   await page.locator('#section-4').getByRole('button',{name:'編輯'}).click();
+   await page.locator('.cm-content').fill('第四節我改過的');
+   list=list.slice(0,2);
+   if(reload)await page.reload();else await save();
+   await page.getByText('講義變短了，你沒儲存的這節接在最後').waitFor();
+   assert.equal(refused.length,reload?0:1);
+   assert.equal(await page.locator('.cm-content').innerText(),'第四節我改過的');
+   await save();await page.locator('#section-3 .prose-note').getByText('第四節我改過的').waitFor();
+   assert.equal(await page.evaluate(()=>Object.keys(localStorage).filter(key=>key.startsWith('marginalia:draft:')).length),0);
+  }
   // Converting failed before this page was opened: the reason is here, not only on the course page.
   await page.route('**/api/courses/fixture/decks/deck',route=>json(route,{deck:course.decks[0],slides:[]}));
   await page.route('**/api/jobs?*',route=>json(route,state.started.length?[state.job]:[{...state.job,kind:'render',state:'failed',error:'這份 PDF 打不開，檔案可能壞了',params:{decks:['deck']}}]));
@@ -1242,7 +1281,7 @@ async function handoutAndConversion(browser, base) {
   assert.equal((await at())[1],true);
   assert.deepEqual(phone.errors,[]);
  } finally {await phone.context.close();}
- console.log('PASS handout conflicts, a failed conversion explained in the reader, playback kept when a phone is turned');
+ console.log('PASS handout conflicts, a shorter handout, a failed conversion explained in the reader, playback kept when a phone is turned');
 }
 // Portrait phones: room to write, and a recording that shows up and keeps its place.
 async function phones(browser, base) {
@@ -1287,12 +1326,59 @@ async function phones(browser, base) {
  } finally {await context.close();}
  console.log('PASS phones: room to write at 320 and 375, the recording appears and keeps its place; reduced motion');
 }
-// Scenarios have their own browser context, so they run side by side; every failure is reported.
+// A few at a time: with all of them at once a small machine starts dropping requests for Vite's modules.
+const SIDE_BY_SIDE=Number(process.env.WEB_SCENARIOS)||Math.max(2,Math.min(6,Math.floor(require('node:os').availableParallelism()/2)));
+// The browser as one scenario sees it. Its contexts stay open until the scenario is reported, so a failure comes with
+// what the pages showed, their errors, and the local requests that never got an answer (the page may not have loaded).
+function watch(browser) {
+ const contexts=[],pages=[];
+ const open=async options=>{
+  const context=await browser.newContext(options);
+  contexts.push(context.close.bind(context));
+  context.close=async()=>{};
+  context.on('page',page=>{
+   const seen={page,log:[],last:null};pages.push(seen);
+   page.on('pageerror',error=>seen.log.push(`page error: ${error.message}`));
+   page.on('crash',()=>seen.log.push('page crashed'));
+   page.on('requestfailed',request=>{
+    const {origin,pathname}=new URL(request.url());
+    // Cancelled by the page itself, by leaving it or aborting an upload.
+    if([local,preview].some(site=>new URL(site).origin===origin)&&request.failure()?.errorText!=='net::ERR_ABORTED')seen.log.push(`request failed: ${pathname} ${request.failure()?.errorText}`);
+   });
+  });
+  return context;
+ };
+ return {
+  browser:{newContext:open,newPage:async options=>(await open(options)).newPage()},
+  report:async name=>(await Promise.all(pages.map(async({page,log},index)=>{
+   const lines=[`page ${index+1}: ${page.url()}${page.isClosed()?' (closed)':''}`,...log.slice(0,12)];
+   if(log.length>12)lines.push(`and ${log.length-12} more`);
+   if(!page.isClosed()) {
+    const text=await page.locator('body').innerText({timeout:2000}).catch(error=>`unreadable: ${error.message}`);
+    lines.push(`shows: ${text.replace(/\s+/g,' ').slice(0,600)||'(nothing)'}`);
+    if(process.env.WEB_SHOTS) {
+     const file=`${process.env.WEB_SHOTS}/${name}-${index+1}.png`;
+     await page.screenshot({path:file,timeout:5000}).then(()=>lines.push(`screenshot: ${file}`),()=>{});
+    }
+   }
+   return lines.join('\n  ');
+  }))).join('\n'),
+  close:()=>Promise.all(contexts.map(close=>close().catch(()=>{}))),
+ };
+}
+// Every failure is reported.
 (async()=>{
  const browser=await chromium.launch({headless:true,executablePath:process.env.WEB_BROWSER_PATH||process.env.CHROME_PATH||'/usr/bin/google-chrome',args:['--no-sandbox']});
  const scenarios=process.env.WEB_STATIC_ONLY?[exportedStatic]:[readerAndCourse,exportedStatic,mermaidStaysLocal,uploadBeforeLeave,landscapeOverlays,uploadCancelledByLayout,unicodeVideoLinks,examFlow,examStaleQuiz,nothingLost,twoTabs,draftRules,imageInserts,exportWithoutVideo,recordingPages,lastKeystrokes,examScope,courseSteps,handoutAndConversion,phones];
  try {
-  const results=await Promise.allSettled(scenarios.map(scenario=>scenario(browser,local)));
-  results.forEach((result,index)=>{if(result.status==='rejected'){console.error(`FAIL ${scenarios[index].name}`,result.reason);process.exitCode=1;}});
+  const waiting=[...scenarios];
+  await Promise.all(Array.from({length:SIDE_BY_SIDE},async()=>{
+   for(let scenario;(scenario=waiting.shift());){
+    const watched=watch(browser);
+    try {await scenario(watched.browser,local);}
+    catch(error) {console.error(`FAIL ${scenario.name}`,error,await watched.report(scenario.name));process.exitCode=1;}
+    finally {await watched.close();}
+   }
+  }));
  } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

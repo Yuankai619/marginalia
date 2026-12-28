@@ -8,9 +8,11 @@
 // Moving to another tab. Only when the tab that typed it is certainly gone: each tab holds a browser lock for as long
 // as its page exists, however busy it is. Holding that lock, the draft is read again, stored here, and only then
 // removed there. Where the browser has no such locks (plain http from another device) nobody can tell, so the text is
-// offered as a copy, and the original goes once that copy is saved.
+// offered as a copy, and the original goes once that copy is saved. A tab that is open after all and still shows the
+// original stores it again right away (`keepAgain`).
 // Replacing. Saving names the version the text was written on; when something else is saved by then, both are shown and
 // the user picks. Text that was given up can be brought back only while nothing newer has been typed in its place.
+// When its place is gone (a handout that got shorter) the text moves to a new one (`move`).
 import { UPLOAD_PLACEHOLDER } from "./assets";
 
 type Parts = (string | number)[];
@@ -96,6 +98,18 @@ const keyOf = (parts: Parts, owner = tab) =>
 export const keptDraft = (parts: Parts) => read(keyOf(parts));
 export const keepDraft = (parts: Parts, draft: Draft | null) =>
   write(keyOf(parts), draft && { ...draft, at: Date.now(), held });
+
+/** The last part of every draft stored under `parts`, by any tab. */
+export function draftsUnder(parts: Parts) {
+  const prefix = `${keyOf(parts, "").slice(0, -1)}/`;
+  try {
+    return Object.keys(localStorage)
+      .filter((key) => key.startsWith(prefix) && read(key))
+      .map((key) => decodeURIComponent(key.slice(prefix.length).split("@")[0]));
+  } catch {
+    return [];
+  }
+}
 
 type Found = { draft: Draft /** Its tab may still be open. */; copy: boolean };
 /** The newest draft another tab left behind. `wanted` is asked again at the very moment of taking it over: a page that
@@ -262,6 +276,21 @@ export class DraftSession<S extends Text> {
     this.takeBack("givenUp", "copy");
     this.put({ ...open, markdown });
   };
+  /** Another tab saved a copy of this text and removed what it took for a leftover. */
+  keepAgain = () => {
+    const { open, dirty } = this.state;
+    if (open && dirty && !keptDraft(open.target.parts)) this.put(open);
+  };
+  /** Goes on with the open text as something new, because what it was written on no longer exists. False: nothing
+   * was typed, or the new place has unsaved text of its own. */
+  move(target: Target<S>) {
+    const { open, dirty } = this.state;
+    if (!open || !dirty || keptDraft(target.parts)) return false;
+    this.put({ ...open, target, base: "", version: null });
+    this.set({ conflict: undefined });
+    if (!this.state.unkept) keepDraft(open.target.parts, null);
+    return true;
+  }
   track<T>(upload: Promise<T>) {
     this.uploads.add(upload);
     this.set({ uploading: this.uploads.size });

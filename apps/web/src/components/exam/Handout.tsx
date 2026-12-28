@@ -1,16 +1,17 @@
 import { BookOpen, Check, CircleAlert, PenLine, Plus } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { toast } from "sonner";
 import { Markdown } from "@/components/Markdown";
 import { ConflictDialog } from "@/components/notes/ConflictDialog";
 import { NoteEditor, type SlidePick } from "@/components/notes/NoteEditor";
 import { Button, ButtonLink } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm";
 import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
-import type { Saved } from "@/lib/adapter";
+import { HttpError, type Saved } from "@/lib/adapter";
 import type { ImageSource } from "@/lib/assets";
 import { data } from "@/lib/data";
-import type { Originals, Target } from "@/lib/drafts";
+import { draftsUnder, type Originals, type Target } from "@/lib/drafts";
 import type { ExamDetail, Section, SectionMeta } from "@/lib/exam-types";
 import { useT } from "@/lib/i18n";
 import { places, rememberPlace } from "@/lib/keep";
@@ -65,6 +66,8 @@ export function Handout({
     setAttempt((old) => old + 1);
   });
   const editingSection = draft && sectionOf(draft.target);
+  /** The number a new section gets. */
+  const next = (sections?.at(-1)?.section ?? 0) + 1;
   const [active, setActive] = useState<number | null>(null);
   const [slides, setSlides] = useState<SlidePick[]>([]);
   const main = useRef<HTMLDivElement>(null);
@@ -85,9 +88,14 @@ export function Handout({
     parts: ["handout", examKey, section],
     write: (markdown, base) =>
       answered(
-        data
-          .saveSection(courseId, examId, section, markdown, base)
-          .then((saved) => ({ ...saved, markdown })),
+        data.saveSection(courseId, examId, section, markdown, base).then(
+          (saved) => ({ ...saved, markdown }),
+          (reason) => {
+            // The handout got shorter meanwhile: with its new sections here, the text moves to the end.
+            if (reason instanceof HttpError && reason.status === 404) load();
+            throw reason;
+          },
+        ),
       ),
     show: (saved) => showSaved(section, saved),
   });
@@ -110,14 +118,23 @@ export function Handout({
     if (!sections || !data.editable) return;
     let active = true;
     (async () => {
-      const next = (sections.at(-1)?.section ?? 0) + 1;
-      for (const n of [...sections.map((s) => s.section), next]) {
+      // Text for sections past the end is from a longer handout.
+      const past = draftsUnder(["handout", examKey])
+        .map(Number)
+        .filter((n) => n > next)
+        .sort((a, b) => a - b);
+      for (const n of new Set([
+        ...sections.map((s) => s.section),
+        next,
+        ...past,
+      ])) {
         const saved = sections.find((s) => s.section === n);
         const text = {
           markdown: saved?.markdown ?? "",
           version: saved?.version ?? null,
         };
-        if (await reopen(target(n), text, () => active)) return;
+        if (await reopen(target(n), text, () => active, undefined, n > next))
+          return;
         // Someone who already opened a section keeps it; this one waits for the next visit.
         if (!active || session.state.open) return;
       }
@@ -126,6 +143,15 @@ export function Handout({
       active = false;
     };
   }, [ready, examKey, attempt]);
+  // Unsaved text of a section that is no longer there becomes a new one at the end.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `target` is new each time
+  useEffect(() => {
+    if (!sections || !editingSection || editingSection <= next || saving)
+      return;
+    if (session.move(target(next)))
+      toast(t.sectionMoved, { description: t.sectionMovedHint });
+    else if (!session.state.dirty) session.discard();
+  }, [sections, editingSection, saving]);
 
   // Slide thumbnails for the editor's「插入投影片截圖」, loaded the first time someone edits.
   const editing = draft !== null;
@@ -337,13 +363,7 @@ export function Handout({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() =>
-                  open(
-                    (sections.at(-1)?.section ?? 0) + 1,
-                    `## ${t.newSection}\n\n`,
-                    null,
-                  )
-                }
+                onClick={() => open(next, `## ${t.newSection}\n\n`, null)}
               >
                 <Plus /> {t.addSection}
               </Button>

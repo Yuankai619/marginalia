@@ -9,9 +9,11 @@ async function url(name) {
   let { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   });
-  // data: modules cannot resolve relative specifiers, so sibling modules are inlined the same way.
+  // data: modules cannot resolve specifiers, so sibling modules are inlined the same way and packages get their URL.
   for (const [, dependency] of outputText.matchAll(/from "\.\/([\w-]+)"/g))
     outputText = outputText.replace(`from "./${dependency}"`, `from "${await url(dependency)}"`);
+  for (const [, dependency] of outputText.matchAll(/from "(@codemirror\/\w+)"/g))
+    outputText = outputText.replace(`from "${dependency}"`, `from "${import.meta.resolve(dependency)}"`);
   const result = `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`;
   cache.set(name, result);
   return result;
