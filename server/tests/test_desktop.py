@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from marginalia import activity, config, desktop, export, site_export, store_portable
+from marginalia import reader as reader_module
 from marginalia.api import create_app
 from marginalia.errors import JobError
 from marginalia.jobs import JobRunner
@@ -94,7 +95,7 @@ def test_portable_move_never_replaces(tmp_path):
 
 
 def list_reader(folder, *names):
-    (folder / site_export.READER_FILES).write_text(json.dumps({"files": names}), "utf-8")
+    (folder / reader_module.FILES).write_text(json.dumps({"files": names}), "utf-8")
 
 
 def demo_course(tmp_path, monkeypatch):
@@ -111,7 +112,7 @@ def reader(tmp_path, monkeypatch):
     folder.mkdir()
     (folder / "index.html").write_text("site", "utf-8")
     list_reader(folder, "index.html")
-    monkeypatch.setenv("MARGINALIA_READER", str(folder))
+    monkeypatch.setenv("MARGINALIA_STATIC_DIST", str(folder))
     return folder
 
 
@@ -132,7 +133,7 @@ def spoil(reader, course, how):
         (reader / how / "x.txt").write_text("PRIVATE", "utf-8")
         list_reader(reader, "index.html")
     elif how == "no list":
-        (reader / site_export.READER_FILES).unlink()
+        (reader / reader_module.FILES).unlink()
         (reader / "x.txt").write_text("PRIVATE", "utf-8")
 
 
@@ -153,7 +154,7 @@ def test_a_reader_inside_the_courses_is_refused(tmp_path, monkeypatch, reader):
         built.mkdir(exist_ok=True)
         (built / "index.html").write_text("site", "utf-8")
         list_reader(built, "index.html")
-        monkeypatch.setenv("MARGINALIA_READER", str(built))
+        monkeypatch.setenv("MARGINALIA_STATIC_DIST", str(built))
         with pytest.raises(JobError):
             site_export.build_site(course, "a" * 32, {"version": export.look(course).version})
 
@@ -260,11 +261,11 @@ def test_the_web_app_cannot_be_paused():
 def test_a_brought_reader_is_exported_without_node(tmp_path, monkeypatch):
     reader = tmp_path / "reader"
     (reader / "assets").mkdir(parents=True)
-    (reader / "index.html").write_text('<script src="/__marginalia_base__/assets/a.js">', "utf-8")
-    (reader / "assets" / "a.js").write_text('const base = "/__marginalia_base__/"', "utf-8")
+    (reader / "index.html").write_text('<script src="/__MARGINALIA_BASE__/assets/a.js">', "utf-8")
+    (reader / "assets" / "a.js").write_text('const base = "/__MARGINALIA_BASE__/"', "utf-8")
     (reader / "assets" / "leftover.js").write_text("of an earlier build", "utf-8")
     list_reader(reader, "index.html", "assets/a.js")
-    monkeypatch.setenv("MARGINALIA_READER", str(reader))
+    monkeypatch.setenv("MARGINALIA_STATIC_DIST", str(reader))
     monkeypatch.setattr(config, "COURSES_DIR", tmp_path / "courses")
     course = Course("demo")
     course.materials.mkdir(parents=True)

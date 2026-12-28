@@ -82,3 +82,12 @@ def test_claude_only_accepts_subscription_and_clears_provider_env(monkeypatch):
     assert not accounts._claude()["loggedIn"]
     method = "claude.ai"
     assert accounts._claude()["loggedIn"]
+
+
+def test_server_install_names_its_own_login_command(monkeypatch):
+    from marginalia.llm import accounts
+
+    monkeypatch.setattr(accounts.subprocess, "run", lambda *_, **__: (_ for _ in ()).throw(FileNotFoundError))
+    assert "loginCommand" not in accounts._claude()
+    monkeypatch.setenv("MARGINALIA_CLAUDE_LOGIN_COMMAND", "./marginalia.sh claude-login")
+    assert accounts._claude()["loginCommand"] == "./marginalia.sh claude-login"

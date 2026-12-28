@@ -9,7 +9,6 @@ slow starts, and a finished ZIP is handed out only while the course would still 
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -19,7 +18,7 @@ import tempfile
 import zipfile
 from collections.abc import Callable
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from pydantic import (
     BaseModel,
@@ -28,21 +27,18 @@ from pydantic import (
     field_validator,
 )
 
-from . import config, export, programs
+from . import config, export, programs, reader
 from .errors import JobError
 from .store import (
     Course,
     atomic_output,
     read_json,
-    read_pinned,
     unlink_output,
     write_json,
 )
 
 Progress = Callable[[float, str], None]
 log = logging.getLogger(__name__)
-PLACEHOLDER = "/__marginalia_base__/"  # apps/desktop/scripts/build-reader.mjs
-READER_FILES = "files.json"  # written by the same script: what the reader consists of
 BASE = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*")
 
 
@@ -116,48 +112,13 @@ def _current(course: Course, record: dict) -> bool:
         return False
 
 
-def _reader_files(built: Path) -> list[PurePosixPath]:
-    """What the reader's build says it consists of. Raises ValueError when that, or its folder, could hold more."""
-    courses = config.COURSES_DIR.resolve()
-    if built.is_relative_to(courses) or courses.is_relative_to(built):
-        raise ValueError("the reader and the courses overlap")
-    # Course content goes there: from anywhere but `export.freeze` it was not confirmed by the user.
-    if any(os.path.lexists(built / name) for name in ("data", "files")):
-        raise ValueError("the reader already has course content")
-    listed = json.loads(read_pinned(built / READER_FILES) or b"{}")
-    names = [PurePosixPath(name) for name in listed.get("files", [])]
-    for name in names:
-        if name.is_absolute() or not name.parts or any(part == ".." or set(part) & set('\\:') for part in name.parts):
-            raise ValueError(f"not a file of the reader: {name}")
-    if PurePosixPath("index.html") not in names:
-        raise ValueError("the reader has no list of its files")
-    return names
-
-
-def _copy_reader(built: Path, out: Path, base: str) -> None:
-    """The desktop app has no Node.js: it brings a reader built for PLACEHOLDER, which only needs its address. Copies
-    the listed files and nothing else that may be in the folder; `read_pinned` refuses links."""
-    built = built.resolve()
-    for name in _reader_files(built):
-        data = read_pinned(built / name)
-        if data is None:
-            raise ValueError(f"missing from the reader: {name}")
-        if name.suffix in {".html", ".js", ".css", ".json"}:
-            data = data.replace(PLACEHOLDER.encode(), base.encode())
-        target = out / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-
-
 def _build_reader(out: Path, base: str, progress: Progress) -> None:
-    if built := os.environ.get("MARGINALIA_READER"):
-        progress(0.1, "製作網站")
-        try:
-            _copy_reader(Path(built), out, base)
-        except (OSError, ValueError, TypeError, AttributeError) as exc:
-            log.error("reader refused: %s", exc)
-            raise JobError("這個版本附的網站檔案不完整或被改過，請重新安裝 Marginalia 後再試") from exc
-        return
+    try:
+        if reader.install(out, base):
+            return
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        log.error("reader refused: %s", exc)
+        raise JobError("這個版本附的網站檔案不完整或被改過，請重新安裝 Marginalia 後再試") from exc
     web = config.ROOT / "apps" / "web"
     vite = web / "node_modules" / "vite" / "bin" / "vite.js"
     node = programs.find("node")

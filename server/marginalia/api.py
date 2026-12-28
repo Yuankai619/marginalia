@@ -26,7 +26,19 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import activity, config, export, ingest, library, note_assets, site_export, trash
+from . import (
+    activity,
+    auth,
+    config,
+    disk,
+    export,
+    ingest,
+    library,
+    note_assets,
+    site_export,
+    trash,
+    webapp,
+)
 from .agents import chat
 from .course_access import check_course, confined
 from .exam import routes as exam_routes
@@ -305,7 +317,6 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
                 "MARGINALIA_ALLOWED_ORIGINS 必須是逗號分隔的完整來源網址"
             ) from exc
         allowed_hosts.add(parsed.hostname)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(allowed_hosts))
 
     @app.middleware("http")
     async def check_origin(request: Request, call_next):
@@ -346,6 +357,11 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
         except activity.Busy as exc:
             return JSONResponse({"detail": str(exc)}, status_code=409)
 
+    disk.install(app)
+    # Later middleware wraps earlier ones: Host check first, then the login (when enabled), then everything else.
+    auth.install(app)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=sorted(allowed_hosts))
+
     @app.exception_handler(activity.Busy)
     async def busy(_: Request, exc: activity.Busy):
         return JSONResponse({"detail": str(exc)}, status_code=409)
@@ -355,7 +371,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
         return _conflict(exc)
 
     @app.exception_handler(OSError)
-    async def disk(_: Request, exc: OSError):
+    async def disk_error(_: Request, exc: OSError):
         full = exc.errno in ingest.DISK_FULL
         log.error("request failed", exc_info=exc)
         return JSONResponse({"detail": DISK_FULL if full else "讀寫檔案時發生錯誤，請再試一次"}, status_code=507 if full else 500)
@@ -370,7 +386,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
 
     @app.get("/api/health")
     async def health():
-        return {"mode": "local", "version": "0.1.0"}
+        return {"mode": "local", "version": "0.1.0", "login": auth.enabled()}
 
     @app.get("/api/courses")
     async def courses():
@@ -477,10 +493,15 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
     @app.post("/api/courses/{course_id}/upload")
     async def upload(
         course_id: str,
-        files: Annotated[list[UploadFile], File()],
+        files: Annotated[list[UploadFile] | None, File()] = None,
+        # The web app's field name. Refusing it made the browser send a large recording twice.
+        bracket_files: Annotated[list[UploadFile] | None, File(alias="files[]")] = None,
         folder: Annotated[str | None, Form()] = None,
     ):
         course = _course(course_id)
+        uploads = [*(files or []), *(bracket_files or [])]
+        if not uploads:
+            raise _error(422, "沒有選擇檔案")
         parts = Path(folder or "").parts
         if (
             any(part in {"", ".", ".."} for part in parts)
@@ -495,7 +516,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
             raise _error(422, "資料夾路徑不正確") from exc
         saved, rejected, unchanged, titles = [], [], [], {}
         reserved = trash.reserved_sources(course)  # a deleted file can still come back under its name
-        for upload_file in files:
+        for upload_file in uploads:
             raw_name = Path(upload_file.filename or "upload").name
             suffix = Path(raw_name).suffix.lower()
             if suffix not in ingest.MATERIAL_EXTS | {".zip"}:
@@ -880,6 +901,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
             raise _error(404, "找不到對話")
         return data
 
+    webapp.install(app)
     return app
 
 

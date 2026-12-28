@@ -22,6 +22,9 @@ See [desktop.md](desktop.md), and [desktop-parity.md](desktop-parity.md) when ch
 
 The frontend picks its data adapter from `import.meta.env.VITE_MARGINALIA_MODE` (`local` | `static`).
 
+A private server (`deploy/`) runs the local mode as one container: FastAPI also serves a `VITE_MARGINALIA_MODE=local`
+build, behind the login described in [Private server](#private-server).
+
 ## Repo layout
 
 ```
@@ -48,10 +51,15 @@ server/                   Python 3.12, uv
     jobs.py               background job runner + progress events
     api.py                FastAPI app
     desktop.py            the same app for the desktop: token over stdin, random port, ends with its parent
+    auth.py webapp.py     private server only: login, serving the built web app
+    disk.py gpu.py        private server only: disk reserve for uploads, Whisper on a shared GPU
+    reader.py             prebuilt static reader for exports, instead of Node.js (private server and desktop app)
+    cancel.py             lets code deep inside a job notice that the job was cancelled
     export.py             static export used by `pnpm build`
     cli.py                `uv run marginalia <cmd>`
 courses/                  user data, git-ignored (see store.py for the layout)
 scripts/dev.mjs           runs uvicorn + vite together
+deploy/                   container image and scripts for a private server (deploy/README.md)
 ```
 
 ## Course data on disk
@@ -212,7 +220,7 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
-| GET | `/api/health` | | `{mode:"local", version}` |
+| GET | `/api/health` | | `{mode:"local", version, login:bool}`; `login` says whether this backend requires signing in |
 | POST / DELETE | `/api/desktop/pause` | | 204; desktop backend only. POST: nothing new starts until DELETE, 409 (changing nothing) while a job, a recording, a save or an answer is under way |
 | GET | `/api/courses` | | `[{id,title,subtitle,deckCount,videoCount,updatedAt}]` |
 | POST | `/api/courses` | `{id?, title}` | course; 409 when another course has this title. Without `id`, a taken slug gets a number |
@@ -240,7 +248,7 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | GET | `/api/jobs/{id}` | | job |
 | POST | `/api/jobs/{id}/cancel` | | job |
 | GET | `/api/events` | SSE | `event: job` `data: job` on every progress change |
-| GET | `/api/agents/accounts` | | `[{id, provider:"claude"|"codex", label, plan?, loggedIn, models:[{id,label}], efforts:[...]}]` |
+| GET | `/api/agents/accounts` | | `[{id, provider:"claude"|"codex", label, plan?, loggedIn, models:[{id,label}], efforts:[...], loginCommand?}]` |
 | POST | `/api/agents/chat` | see below | SSE stream |
 | GET | `/api/courses/{c}/chats` | | `[{id,title,mode,updatedAt}]` |
 | GET | `/api/courses/{c}/chats/{id}` | | `{id,title,mode,messages}` |
@@ -250,10 +258,8 @@ steps:[{name,state,progress,message}], createdAt, startedAt?, finishedAt?, error
 Job kinds: `pipeline` (everything for the given decks; `options.review: true` runs the note checks at the end),
 `scan`, `render`, `align`, `transcribe`, `generate`, `review`, `exam` (see Exam prep), `recording` (see Local
 recording) and `export` (builds the static reader for this course into one ZIP per job; it needs Node.js and the
-installed web packages, or `MARGINALIA_READER`, a reader built beforehand as the desktop app brings, and never touches
-`apps/web/dist`). Of such a reader only the files listed in its `files.json` (`{"files": ["index.html", …]}`) are copied;
-one that has `data/` or `files/`, overlaps the courses, or lists anything behind a link is refused. Export options: `version` and `videoUrls` as the user saw
-them (required, see Confirmed export), `base` (default `/`) and
+installed web packages, or a reader built beforehand, see Export without Node.js, and never touches
+`apps/web/dist`). Export options: `version` and `videoUrls` as the user saw them (required, see Confirmed export), `base` (default `/`) and
 `exclude: {transcripts, speakerNotes, edited, editedSections, exams:[id]}`; unknown keys are a 422.
 `error` is written for the user: `errors.JobError` messages pass through, anything else becomes a generic sentence
 and the traceback goes to the server log. A full disk is a 507 on any route.
@@ -657,6 +663,93 @@ dist/files/<c>/exams/<e>/handout/assets/*   referenced handout images, revalidat
   Model output is parsed as JSON and validated: scores are clamped to `[0, maxScore]`, unknown fields dropped,
   markdown rendered by the same sanitizer as notes (no raw HTML beyond `<details>`).
 - Grading and generation are local-mode only and use only subscription logins (LLM usage rule).
+
+## Private server
+
+`deploy/README.md` covers operation. Every feature here is off unless its variable is set, so `pnpm dev`
+behaves as before. The desktop app drops these variables before it starts its backend, and sets only
+`MARGINALIA_STATIC_DIST`.
+
+| Variable | Effect |
+| --- | --- |
+| `MARGINALIA_AUTH_PASSWORD_FILE` | Require a login. The server refuses to start if the file is missing or holds fewer than 16 characters. |
+| `MARGINALIA_WEB_DIST` | Serve this web build; unknown paths outside `/api`, `/files` and `/assets` return `index.html`. |
+| `MARGINALIA_MIN_FREE_GB` | Refuse request bodies (507) that would leave less free space on the courses disk. See Disk reserve. |
+| `MARGINALIA_CLAUDE_LOGIN_COMMAND` | Adds `loginCommand` to the Claude account, shown in place of `claude auth login`. |
+| `MARGINALIA_GPU=1` | Run Whisper through `gpu.py` and keep the speaker models on the CPU. |
+| `MARGINALIA_WHISPER_REVISION` | Use exactly this Hugging Face commit of the speech model, from the local cache only. `deploy/fetch_models.py` downloads and verifies it. |
+| `MARGINALIA_MODEL_DOWNLOADS=0` | Never download a speaker model. A job or enrollment that misses one fails and names the command that fetches it. |
+| `MARGINALIA_STATIC_DIST` | A static reader built for the address `/__MARGINALIA_BASE__/`. See Export without Node.js. |
+
+### Login
+
+- `AuthMiddleware` wraps every route, including ones added later. Without a session: 401 `{detail}`, or 303 to
+  `/login?next=<path>` for page visits. Only `/login` answers; there is no public health endpoint.
+- `GET /login` is a plain HTML form. `POST /login` (`password`, `next`) sets an HttpOnly, SameSite=Strict cookie.
+  `POST /logout` returns 204 and ends the session. If that cannot be stored, so that a restart would bring the session
+  back, it returns 500 with a `detail` and can be repeated. Sessions end after 24 idle hours or 7 days.
+- Every request other than GET, HEAD and OPTIONS needs an `Origin` equal to the page's own origin. A missing `Origin`
+  is refused too, unlike local mode. GET routes must stay free of side effects.
+- Ten failed logins within five minutes block new logins until the oldest failure is five minutes old. The count covers
+  the whole service, because everyone arrives through the same tunnel address. Existing sessions are not affected. A
+  file named `unlock` beside the password file, at most ten minutes old, lets the right password through; using it
+  deletes the file and ends the block.
+- Sessions are kept beside the password file as HMACs keyed by the password: they survive a restart, and a new password
+  ends them all. An open event stream is cut when its session ends.
+- The web app never leaves the page on a 401. `lib/session.ts` shows a notice with a login link that opens a new tab,
+  and hides it once a request succeeds. Everything that calls the backend passes its response status to
+  `reportStatus()`, including XMLHttpRequest uploads. A refused upload was not stored: send the same part again.
+
+### Disk reserve
+
+- POST, PUT and PATCH bodies count from the first byte: twice for multipart, which is spooled before it is copied, and
+  once for anything else. Space claimed by a request in progress is reserved until it ends. Bodies need a
+  `Content-Length` (411).
+- JSON bodies up to 1 MiB always pass, so notes can be saved and things deleted on a full disk. Clients that send
+  recordings must use a binary or multipart type; a recording part declared as JSON is refused with 415.
+- Files written by jobs are not covered.
+
+### Whisper on a shared GPU
+
+`gpu.run(work, *args, on_item, on_start, on_wait)` runs a module-level generator function `work(device, *args)` in a
+child process and passes on what it yields. The model is loaded inside the child, so all GPU memory is returned when
+the work ends, crashes or is cancelled. A lock file allows one GPU run at a time across processes. Out of memory waits
+30 seconds and retries, four attempts in all; then, or at once when CUDA is unusable, the work restarts on the CPU.
+`on_start(device)` must drop results of an earlier attempt; `on_wait()` is called once each time the work starts
+waiting.
+
+`gpu.run` checks for a cancelled job twice a second while it waits, loads or decodes. Code that writes a result calls
+`cancel.checkpoint()` right before it; the job runner installs the check, and outside a job it does nothing.
+
+Only Whisper runs this way. Speaker segmentation, voiceprints and matching against saved voiceprints run on two CPU
+threads in the server process, for new recordings as well as for enrollment: they are small, every clip has its own
+length, and the GPU took 1.7 times as long for an hour of audio (see [measurements](recording-tests.md#gpu-verification)).
+That leaves the shared card to Whisper.
+
+### Deployment script
+
+`deploy/marginalia.sh` shares its machine with other people's containers, so it does little:
+
+- It never deletes a container, image, network, backup or directory. `status` lists what has piled up and marks what
+  is in use, and `deploy/README.md` says how to clear the rest by hand.
+- It starts, stops, pauses or enters a container only by the full ID it wrote to `.state` when creating it, and only
+  while Docker reports that this container mounts this directory's `courses`. The network is checked the same way by
+  its ID and its `io.marginalia.directory` label. A failed query stops the command; it never
+  counts as "not there".
+- An image is named after its content, `marginalia:<first 24 hex digits of the image ID>`, and is used by ID. Loading and
+  building refuse a name that already belongs to another image.
+- An update creates a second container and keeps the first for `rollback`. `.state` names the new one as current only
+  once it is healthy, so an interrupted command returns to the version that worked.
+
+`tests/test_deploy_script.py` runs every command against a fake Docker that fails or is killed at each step.
+
+### Export without Node.js
+
+The image and the desktop app have no Node.js. Each holds a web build in static mode whose address is the placeholder
+`/__MARGINALIA_BASE__/`. `reader.install(out, base)` copies it to `out`, writes the real address into the HTML,
+JavaScript, CSS and JSON, and returns True. Only the files listed in its `files.json` (`{"files": ["index.html", …]}`,
+written after the build by `scripts/list-files.mjs`) are copied. A reader that has no list, already holds `data/` or
+`files/`, overlaps the courses, or lists anything missing or behind a link is refused, and the export fails. It returns False when `MARGINALIA_STATIC_DIST` is unset; the `export` job then runs Vite.
 
 ## LLM usage rule
 

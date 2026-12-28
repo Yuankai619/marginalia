@@ -41,6 +41,21 @@ jobs:
           fi
           exit "$status"
 
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Lint scripts
+        run: shellcheck deploy/*.sh
+      - name: Build image
+        run: |
+          chmod -R go= apps deploy server # as in a checkout made with umask 077
+          echo "IMAGE=$(deploy/build.sh)" >> "$GITHUB_ENV"
+      - name: Smoke test
+        run: deploy/smoke.sh "$IMAGE"
+
   web:
     runs-on: ubuntu-latest
     steps:

@@ -155,6 +155,7 @@ export type Account = {
   label: string;
   plan?: string;
   loggedIn: boolean;
+  loginCommand?: string;
   models: { id: string; label: string }[];
   efforts: string[];
 };

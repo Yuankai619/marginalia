@@ -1,0 +1,2 @@
+# The CUDA library Whisper (ctranslate2) loads at run time, kept outside the image. Any CUDA 12 driver can run it.
+nvidia-cublas-cu12==12.4.5.8 --hash=sha256:2fc8da60df463fdefa81e323eef2e36489e1c94335b5358bcb38360adf75ac9b

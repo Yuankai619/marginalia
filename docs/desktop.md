@@ -73,7 +73,7 @@ Homebrew、`~/.local/bin`、LibreOffice 的安裝位置等常見路徑。
 課程頁的「匯出網站」先列出會公開的內容，使用者確認後才開始製作，完成後存成一個 ZIP，不覆蓋任何現有檔案。確認之後課程又有
 變動，就要重新確認。規則和網頁版相同，見 [`architecture.md`](architecture.md) 的 Confirmed export。
 
-閱讀器是打包時先建好的網頁版，由環境變數 `MARGINALIA_READER` 告訴後端位置；基底路徑先放占位字串，匯出時換成使用者填的
+閱讀器是打包時先建好的網頁版，由環境變數 `MARGINALIA_STATIC_DIST` 告訴後端位置；基底路徑先放占位字串，匯出時換成使用者填的
 路徑。後端只複製 `files.json` 列出的檔案，資料夾裡多出來的東西不會進 ZIP。
 
 ## 更新

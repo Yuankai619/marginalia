@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import activity, align, config, ingest, slides, transcribe
+from . import activity, align, cancel, config, ingest, slides, transcribe
 from .course_access import check_course
 from .errors import JobError
 from .store import Course, list_courses, read_json, write_json
@@ -221,6 +221,7 @@ class JobRunner:
         self._checkpoint(job)
         params = job["params"]
         kind = job["kind"]
+        cancel.install(lambda: self._checkpoint(job))
 
         def checked(fraction: float, message: str) -> None:
             self._checkpoint(job)
@@ -256,7 +257,7 @@ class JobRunner:
                     slides.render_deck,
                     course,
                     deck,
-                    lambda f, m, n=n: progress((n - 1 + f) / len(decks), m),
+                    lambda f, m, n=n: checked((n - 1 + f) / len(decks), m),
                 )
         elif kind == "align":
             videos = params.get("videos") or [
@@ -267,7 +268,7 @@ class JobRunner:
                 await asyncio.to_thread(
                     align.align_course,
                     course,
-                    lambda f, m, n=n: progress((n - 1 + f) / len(videos), m),
+                    lambda f, m, n=n: checked((n - 1 + f) / len(videos), m),
                     [video],
                 )
         elif kind == "transcribe":
@@ -280,7 +281,7 @@ class JobRunner:
                     transcribe.transcribe_video,
                     course,
                     video,
-                    lambda f, m, n=n: progress((n - 1 + f) / len(videos), m),
+                    lambda f, m, n=n: checked((n - 1 + f) / len(videos), m),
                 )
         elif kind == "pipeline":
             module = importlib.import_module("marginalia.pipeline")

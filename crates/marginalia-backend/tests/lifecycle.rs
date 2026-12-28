@@ -56,7 +56,7 @@ async fn serves_only_the_token_holder_and_stops() {
 async fn nothing_is_lost_or_published_unasked() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("reader")).unwrap();
-    std::fs::write(dir.path().join("reader/index.html"), "/__marginalia_base__/").unwrap();
+    std::fs::write(dir.path().join("reader/index.html"), "/__MARGINALIA_BASE__/").unwrap();
     std::fs::write(dir.path().join("reader/files.json"), r#"{"files":["index.html"]}"#).unwrap();
     let backend = Backend::start(&launch(dir.path())).unwrap();
     let client = Client::new(backend.port, backend.token.clone());
@@ -181,5 +181,20 @@ fn the_token_is_not_visible_to_other_programs() {
                 assert!(!String::from_utf8_lossy(&bytes).contains(&backend.token), "{file} shows the token");
             }
         }
+    }
+}
+
+/// Someone who also runs the private server may have its settings in their environment.
+#[test]
+fn settings_of_the_private_server_stay_out() {
+    let command = launch(Path::new("x")).runtime.command(Path::new("x"), &tools::search_path());
+    let removed: Vec<_> = command.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name).collect();
+    let docs =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture.md")).unwrap();
+    let table = docs.split("## Private server").nth(1).unwrap().split("### Login").next().unwrap();
+    let names: Vec<_> = table.lines().filter_map(|line| line.strip_prefix("| `")?.split(['`', '=']).next()).collect();
+    assert!(names.contains(&"MARGINALIA_AUTH_PASSWORD_FILE"));
+    for name in names {
+        assert!(removed.contains(&name.as_ref()), "{name}");
     }
 }

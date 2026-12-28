@@ -92,17 +92,21 @@ export function ConnectView({
             {!account.loggedIn && (
               <div className="mt-2.5 flex flex-col gap-1.5">
                 <p className="text-[0.75rem] text-muted-foreground">
-                  打開終端機，貼上這行並照著登入：
+                  {account.loginCommand
+                    ? "登入伺服器，在安裝資料夾貼上這行並照著登入："
+                    : "打開終端機，貼上這行並照著登入："}
                 </p>
                 <div className="flex items-center gap-1.5">
                   <code className="block min-w-0 flex-1 overflow-x-auto rounded-[5px] bg-muted px-2 py-1.5 font-mono text-[0.75rem] whitespace-nowrap select-all">
-                    {LOGIN[account.provider]}
+                    {account.loginCommand ?? LOGIN[account.provider]}
                   </code>
                   <Button
                     variant="outline"
                     size="xs"
                     onClick={() =>
-                      void copyText(LOGIN[account.provider]).then((ok) =>
+                      void copyText(
+                        account.loginCommand ?? LOGIN[account.provider],
+                      ).then((ok) =>
                         ok
                           ? toast.success("已複製")
                           : toast.error("無法複製，請直接選取文字"),

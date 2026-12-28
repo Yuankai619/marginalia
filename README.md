@@ -371,6 +371,10 @@ Drag across a slide to mark a region, or select text in a note/transcript and cl
 
 The backend supplies context from the current course: visible slides, speaker notes, per-slide notes, transcripts (including partial transcripts), and your selection. Context is limited to 120,000 characters, prioritizing the current slide; truncation is indicated. Claude's Read/Grep/Glob tools are restricted to this course's validated paths. Codex chat has no file-reading tools and relies on the supplied context. Chat does not edit your notes. Conversations are stored in that course's `chats/` directory, and model requests use the selected provider's service.
 
+## Running on a private server
+
+[deploy/](deploy/README.md) runs the full app in one Docker container behind a login, with optional NVIDIA GPU transcription. Reach it through an SSH tunnel.
+
 ## Deploying a static reader
 
 To share one course, choose **匯出網站** (Export website) from the course page's **⋯** menu. It builds the read-only site as a ZIP; unzip it on any static host. The dialog lists what will be public and lets you leave out transcripts, speaker notes, notes you edited, handout sections you edited or individual exams; it also asks for the hosting path and, optionally, public video URLs. Only what the dialog listed is published: if the course changes before the export starts, you are asked again. The ZIP can be downloaded until the course no longer matches it.

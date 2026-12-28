@@ -71,6 +71,9 @@ impl Runtime {
                 command.env_remove(name);
             }
         }
+        for name in SERVER_SETTINGS {
+            command.env_remove(name);
+        }
         if let Some(packages) = &self.packages {
             command.env("PYTHONPATH", packages);
         }
@@ -90,6 +93,21 @@ impl Runtime {
         command
     }
 }
+
+/// Settings of the private server (docs/architecture.md, Private server). Left over in the user's environment, they would
+/// ask for a login the app cannot give, or refuse uploads and downloads.
+const SERVER_SETTINGS: [&str; 10] = [
+    "MARGINALIA_ALLOWED_ORIGINS",
+    "MARGINALIA_AUTH_PASSWORD_FILE",
+    "MARGINALIA_CLAUDE_LOGIN_COMMAND",
+    "MARGINALIA_GPU",
+    "MARGINALIA_MIN_FREE_GB",
+    "MARGINALIA_MODEL_DOWNLOADS",
+    "MARGINALIA_ROOT",
+    "MARGINALIA_STATIC_DIST",
+    "MARGINALIA_WEB_DIST",
+    "MARGINALIA_WHISPER_REVISION",
+];
 
 /// What to start and where it keeps things.
 #[derive(Clone, Debug)]
@@ -132,7 +150,7 @@ impl Backend {
         }
         let token = new_token();
         let mut command = launch.runtime.command(&launch.courses, &launch.path);
-        command.env("MARGINALIA_READER", &launch.reader);
+        command.env("MARGINALIA_STATIC_DIST", &launch.reader);
         command.arg("desktop").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(File::create(&launch.log)?);
         let mut child = command.spawn()?;
         #[cfg(windows)]

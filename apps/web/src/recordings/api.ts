@@ -1,3 +1,5 @@
+import { reportStatus } from "@/lib/session";
+
 export type Recording = {
   id: string;
   course: string;
@@ -87,6 +89,7 @@ export async function request<T>(
   }).catch(() => {
     throw new Error("無法連線到本機伺服器，請確認連線後重試。");
   });
+  reportStatus(response.status);
   if (!response.ok) {
     const detail = (await response.json().catch(() => null))?.detail;
     throw new RecordingError(

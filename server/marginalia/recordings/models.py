@@ -12,6 +12,7 @@ import kaldi_native_fbank as knf
 import numpy as np
 import onnxruntime as ort
 
+from .. import config
 from ..store import atomic_output
 
 RATE = 16_000
@@ -34,6 +35,10 @@ _MODELS = {
 }
 
 
+class Missing(RuntimeError):
+    """A model that only the deployment script may download is absent or damaged."""
+
+
 def weights(name: str) -> Path:
     url, expected = _MODELS[name]
     root = Path(
@@ -46,6 +51,8 @@ def weights(name: str) -> Path:
         with path.open("rb") as f:
             if hashlib.file_digest(f, "sha256").hexdigest() == expected:
                 return path
+    if not config.MODEL_DOWNLOADS:
+        raise Missing("伺服器缺少說話者模型，請在伺服器執行 ./marginalia.sh update")
     digest = hashlib.sha256()
     with (
         urllib.request.urlopen(url, timeout=60) as source,
@@ -66,7 +73,8 @@ def session(name: str) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 2
     providers = ["CPUExecutionProvider"]
-    if "CUDAExecutionProvider" in ort.get_available_providers():
+    # On a shared GPU the card is left to Whisper: these small models are as fast without it.
+    if not config.GPU and "CUDAExecutionProvider" in ort.get_available_providers():
         providers.insert(0, "CUDAExecutionProvider")
     return ort.InferenceSession(str(weights(name)), opts, providers=providers)
 
