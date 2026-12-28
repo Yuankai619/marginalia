@@ -13,8 +13,8 @@ use std::{
 use marginalia_update::{
     Versions,
     install::{
-        FAILED_VARIABLE, GAVE_UP_VARIABLE, Instead, Layout, READY_ID_VARIABLE, READY_VARIABLE, report_ready,
-        start_newest,
+        FAILED_VARIABLE, GAVE_UP_VARIABLE, Instead, Layout, READY_ID_VARIABLE, READY_VARIABLE, open_already,
+        report_ready, start_newest,
     },
 };
 
@@ -49,11 +49,20 @@ fn play(program: &Path) {
     if act == "slow" && std::env::var_os(READY_VARIABLE).is_none() {
         thread::sleep(Duration::from_secs(2));
     }
+    // One app at a time, as the real one: a second click only says that it is open already. This one never gets further.
+    if act == "one at a time" && std::env::var_os(READY_VARIABLE).is_none() {
+        let lock = fs::File::create(place.join("data/lock")).unwrap();
+        if lock.try_lock().is_err() {
+            open_already(&versions(&place), app.as_ref().unwrap());
+        }
+        thread::sleep(Duration::from_secs(1));
+        std::process::exit(3);
+    }
     let hold = app.as_ref().map(|app| versions(&place).hold(app).expect("it is one of the versions"));
     let failed = if std::env::var_os(FAILED_VARIABLE).is_some() { " again" } else { "" };
     fs::write(place.join("started").join(format!("{version}{failed}")), std::process::id().to_string()).unwrap();
     match act {
-        "works" | "slow" => {
+        "works" | "slow" | "one at a time" => {
             report_ready();
             versions(&place).came_up(app.as_ref().unwrap());
             thread::sleep(Duration::from_secs(1));
@@ -418,6 +427,26 @@ fn opening_a_slow_app_many_times_does_not_count() {
     place.open("0.3.0");
 }
 
+/// The second click finds the first one still starting, which says nothing about whether that one comes up.
+fn a_double_click_does_not_hide_a_broken_version() {
+    let place = Place::new();
+    let second = place.add("0.2.0", "works");
+    assert!(place.update(&second, &place.installed).wait().unwrap().success());
+    let third = place.add("0.3.0", "one at a time");
+    assert!(place.update(&third, &place.app_of(&second)).wait().unwrap().success());
+    thread::sleep(Duration::from_millis(1500));
+    for _ in 0..2 {
+        let first = Command::new(Layout::of(&place.installed).app).spawn().unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let again = Command::new(Layout::of(&place.installed).app).spawn().unwrap();
+        for mut click in [first, again] {
+            click.wait().unwrap();
+        }
+        thread::sleep(Duration::from_millis(1200));
+    }
+    place.open("0.2.0");
+}
+
 /// The version in use has lost its program: the one before is what is used, and what an update has to be newer than.
 fn what_starts_is_what_updates_compare_with() {
     let place = Place::new();
@@ -476,6 +505,7 @@ fn main() -> ExitCode {
         ("two_broken_versions_end_at_the_installed_one", two_broken_versions_end_at_the_installed_one),
         ("a_start_that_cannot_be_noted_is_not_made", a_start_that_cannot_be_noted_is_not_made),
         ("opening_a_slow_app_many_times_does_not_count", opening_a_slow_app_many_times_does_not_count),
+        ("a_double_click_does_not_hide_a_broken_version", a_double_click_does_not_hide_a_broken_version),
         ("what_starts_is_what_updates_compare_with", what_starts_is_what_updates_compare_with),
         ("an_updater_that_is_killed_leaves_the_old_version", an_updater_that_is_killed_leaves_the_old_version),
     ];

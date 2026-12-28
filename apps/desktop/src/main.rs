@@ -55,7 +55,7 @@ fn main() -> std::process::ExitCode {
             // A second backend on the same courses would mark the first one's running jobs as failed.
             eprintln!("marginalia: {error}");
             log::error!("{error}");
-            updates::came_up(&paths);
+            updates::open_already(&paths);
             say_already_running();
             return std::process::ExitCode::FAILURE;
         }
