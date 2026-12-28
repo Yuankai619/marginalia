@@ -120,8 +120,6 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(main!("q"), Quit, None),
         KeyBinding::new(main!("shift-d"), ToggleTheme, None),
         KeyBinding::new(if cfg!(target_os = "macos") { "cmd-[" } else { "alt-left" }, GoBack, None),
-        KeyBinding::new("left", reader::PreviousSlide, Some(reader::CONTEXT)),
-        KeyBinding::new("right", reader::NextSlide, Some(reader::CONTEXT)),
         KeyBinding::new("space", player::TogglePlay, Some(player::CONTEXT)),
         KeyBinding::new("left", player::Back, Some(player::CONTEXT)),
         KeyBinding::new("right", player::Forward, Some(player::CONTEXT)),

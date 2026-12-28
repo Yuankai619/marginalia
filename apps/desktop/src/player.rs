@@ -33,7 +33,7 @@ gpui_kit::actions!(player, [TogglePlay, Back, Forward]);
 
 pub const CONTEXT: &str = "Player";
 
-const SPEEDS: [f64; 7] = [0.75, 1., 1.25, 1.5, 1.75, 2., 2.5];
+const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 2.5];
 /// A little under the 33 ms between frames, so that none is shown late.
 const TICK: Duration = Duration::from_millis(12);
 const STEP: f64 = 5.;
@@ -70,6 +70,7 @@ pub struct PlayerView {
     picture: Option<Arc<RenderImage>>,
     shape: Shape,
     speed: f64,
+    right_inset: f32,
     second: u64,
     progress: Entity<SliderState>,
     volume: Entity<SliderState>,
@@ -138,7 +139,8 @@ impl PlayerView {
             state: State::Opening,
             picture: None,
             shape: Shape::Usual,
-            speed: 1.,
+            speed: if SPEEDS.contains(&settings(cx).player_rate) { settings(cx).player_rate } else { 1. },
+            right_inset: 0.,
             progress,
             volume,
             projection: None,
@@ -159,6 +161,14 @@ impl PlayerView {
     /// The whole second being shown.
     pub fn at(&self) -> VideoTime {
         VideoTime { video: self.target.video.clone(), time: self.second as f64 }
+    }
+
+    /// The assistant takes this much room on the right of the reader.
+    pub fn set_right_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+        if self.right_inset != inset {
+            self.right_inset = inset;
+            cx.notify();
+        }
     }
 
     pub fn set_captions(&mut self, captions: Vec<Line>, cx: &mut Context<Self>) {
@@ -371,6 +381,17 @@ impl PlayerView {
             .pr_1p5()
             .child(ui::icon(IconName::Film).text_color(t.muted_foreground))
             .child(div().flex_1().min_w_0().ml_1().truncate().font_px(12.5).medium().child(self.title.clone()))
+            .when(self.shape != Shape::Large, |row| {
+                let (icon, label) = if settings(cx).player_left {
+                    (IconName::ArrowRight, "播放器移到右邊")
+                } else {
+                    (IconName::ArrowLeft, "播放器移到左邊")
+                };
+                row.child(ui::tool("move-player", icon, label).xsmall().on_click(cx.listener(|_, _, _, cx| {
+                    configure(cx, |s| s.player_left = !s.player_left);
+                    cx.notify();
+                })))
+            })
             .child(
                 ui::tool("picture-in-picture", IconName::ExternalLink, "子母畫面")
                     .xsmall()
@@ -498,6 +519,7 @@ impl PlayerView {
                                     move |_, window, cx| {
                                         let _ = view.update(cx, |view, cx| {
                                             view.speed = choice;
+                                            configure(cx, |s| s.player_rate = choice);
                                             view.act(window, cx, |player| player.set_speed(choice));
                                         });
                                     },
@@ -555,7 +577,7 @@ impl PlayerView {
 }
 
 impl Render for PlayerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *tokens(cx);
         if self.projection.is_some() {
             return div()
@@ -589,8 +611,16 @@ impl Render for PlayerView {
             .focus_visible(move |style| style.border_color(ring))
             .map(|panel| match self.shape {
                 Shape::Large => panel.inset_0(),
-                Shape::Usual => panel.right_4().bottom_4().w(px(440.)).rounded(px(10.)).shadow_lg(),
-                Shape::Small => panel.right_4().bottom_4().w(px(260.)).rounded(px(10.)).shadow_lg(),
+                Shape::Usual | Shape::Small => {
+                    let width = if self.shape == Shape::Usual { 440. } else { 260. };
+                    let room = (f32::from(window.viewport_size().width) - width - 32.).max(0.);
+                    let side = if settings(cx).player_left {
+                        panel.left_4()
+                    } else {
+                        panel.right(px(16. + self.right_inset.min(room)))
+                    };
+                    side.bottom_4().w(px(width)).rounded(px(10.)).shadow_lg()
+                }
             })
             .child(self.header(cx))
             .child(self.screen(cx))

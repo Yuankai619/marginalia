@@ -1,0 +1,129 @@
+//! Use the real local API but never start a model.
+
+use super::*;
+
+#[gpui_kit::test]
+fn the_picker_updates_the_page_actions_and_respects_an_unsaved_edit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.until("the generated note", |window, _| window.try_find("page-actions"));
+    driver.click("筆記檢查");
+    driver.until("check one page", |window, _| window.try_find("check-page"));
+    driver.click("筆記");
+    driver.click("pages");
+    driver.until("the page picker", |window, _| window.try_find(("pick", 2_u32)));
+    driver.act(|window, cx| {
+        window.press("right", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("page-actions").is_some());
+        window.press("end", cx);
+        window.press("enter", cx);
+    });
+    driver.until("the page without notes", |window, _| window.try_find("generate-page"));
+    assert!(driver.act(|window, _| window.try_find("page-actions").is_none()));
+    driver.click("write");
+    let editor = driver.until("the editor", |_, cx| shell.read(cx).reader()?.read(cx).editor());
+    driver.act(|window, cx| window.input("水蒸氣", cx));
+    driver.click("pages");
+    driver.click(("pick", 1_u32));
+    driver.click("keep-editing");
+    assert!(driver.act(|_, cx| editor.read(cx).text(cx)).contains("水蒸氣"));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn a_wide_window_opens_the_assistant_unless_it_was_closed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.cx.simulate_window_resize(driver.window.into(), size(px(1680.), px(1000.)));
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    // The assistant also opens when signed out, without the history button.
+    driver.until("assistant", |window, _| window.try_find("close"));
+    driver.click("pane-agent");
+    driver.act(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(crate::session::settings(cx).show_agent, Some(false));
+        assert!(window.try_find("close").is_none());
+    });
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn a_bad_pdf_offers_conversion_again_without_starting_the_note_pipeline(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let courses = dir.path().join("courses");
+    make_course(&courses);
+    fs::write(courses.join("demo/generated/decks/ch1/slides.json"), "[]").unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.click("convert");
+    driver.until("retry for a malformed PDF", |window, _| window.try_find("retry-conversion"));
+    driver.act(|_, cx| {
+        let jobs = &crate::session::session(cx).read(cx).jobs;
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.values().next().unwrap();
+        assert_eq!(job.kind, "render");
+        assert_eq!(job.params["decks"], serde_json::json!(["ch1"]));
+    });
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn the_splitter_and_tabs_handle_arrows_before_page_navigation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.until("the first page", |window, _| window.try_find("page-actions"));
+    let width = |driver: &mut Driver| driver.act(|_, cx| crate::session::settings(cx).note_width);
+    let initial = width(&mut driver);
+    driver.click("調整筆記欄寬度");
+    driver.act(|window, cx| window.press("right", cx));
+    assert_eq!(width(&mut driver), initial - 12.);
+    driver.act(|window, cx| {
+        window.render_frame(cx);
+        window.press("shift-left", cx);
+    });
+    assert_eq!(width(&mut driver), initial + 36.);
+    driver.act(|window, cx| window.press("home", cx));
+    assert_eq!(width(&mut driver), initial);
+    driver.click("筆記");
+    driver.act(|window, cx| window.press("left", cx));
+    driver.until("the first page's check tab", |window, _| window.try_find("check-page"));
+    driver.click("next");
+    driver.click("筆記");
+    driver.until("actions for the empty page", |window, _| window.try_find("generate-page"));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn an_image_can_be_dropped_directly_after_typing(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("square.svg");
+    fs::write(
+        &file,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#,
+    )
+    .unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let editor = type_into_note(&mut driver, &shell, "text");
+    let position = driver.act(|window, cx| {
+        window.press("end", cx);
+        window.render_frame(cx);
+        let position = window.try_find("source").unwrap().bounds().center();
+        let paths = ExternalPaths([file].into_iter().collect());
+        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }), cx);
+        position
+    });
+    driver.act(|window, cx| {
+        window.render_frame(cx);
+        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit { position }), cx);
+        assert!(editor.read(cx).uploading());
+    });
+    driver.until("the inserted image", |_, cx| {
+        editor.read(cx).text(cx).contains("![square](assets/square-").then_some(())
+    });
+    driver.close();
+}

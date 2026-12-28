@@ -694,7 +694,7 @@ fn note_progress(deck: &Deck) -> String {
     }
 }
 
-fn elapsed(seconds: u64) -> Option<String> {
+pub(super) fn elapsed(seconds: u64) -> Option<String> {
     match seconds / 60 {
         0 => None,
         minutes @ 1..60 => Some(format!("已跑 {minutes} 分鐘")),

@@ -16,6 +16,24 @@ use tokio::io::AsyncWriteExt as _;
 
 use crate::{FrameParser, types::*};
 
+/// The reader can convert one whole deck, or work on exactly one note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderJob {
+    Render,
+    Generate(u32),
+    Review(u32),
+}
+
+impl ReaderJob {
+    fn body(self, deck: &str) -> Value {
+        match self {
+            Self::Render => json!({"kind":"render", "decks":[deck]}),
+            Self::Generate(page) => json!({"kind":"generate", "decks":[deck], "slides":[page]}),
+            Self::Review(page) => json!({"kind":"review", "decks":[deck], "slides":[page]}),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The backend answered with an error; `detail` is its own zh-TW message.
@@ -400,6 +418,10 @@ impl Client {
         self.create_job(course, json!({ "kind": "pipeline", "decks": decks, "options": options })).await
     }
 
+    pub async fn start_reader_job(&self, course: &str, deck: &str, job: ReaderJob) -> Result<String> {
+        self.create_job(course, job.body(deck)).await
+    }
+
     /// Asks for the same work again; what the first run finished is not redone. Returns the new job's id.
     pub async fn repeat_job(&self, job: &Job) -> Result<String> {
         let mut body = json!({ "kind": job.kind });
@@ -590,6 +612,13 @@ struct Uploads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_jobs_never_expand_a_page_to_the_entire_deck() {
+        assert_eq!(ReaderJob::Render.body("a"), json!({"kind":"render","decks":["a"]}));
+        assert_eq!(ReaderJob::Generate(3).body("a"), json!({"kind":"generate","decks":["a"],"slides":[3]}));
+        assert_eq!(ReaderJob::Review(1).body("a"), json!({"kind":"review","decks":["a"],"slides":[1]}));
+    }
 
     #[test]
     fn segments_are_encoded_like_the_web_client() {
