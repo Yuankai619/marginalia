@@ -8,6 +8,7 @@ import type { Course } from "@/lib/types";
 import { errorMessage } from "@/lib/utils";
 import {
   type Recording,
+  RecordingError,
   type Result,
   request,
   type Speaker,
@@ -155,14 +156,36 @@ export function Suggestion({ recording, speaker, update }: SpeakerProps) {
   async function apply(change: object) {
     setBusy(true);
     try {
+      const path = sessionPath(recording);
       update(
         await request<Result>(
-          `${sessionPath(recording)}/speakers/${speaker.id}`,
+          `${path}/speakers/${speaker.id}`,
           "PATCH",
           change,
         ),
       );
+      if (undoConfirmation)
+        toast.success("已復原確認。請檢查其他錄製中自動辨識的姓名。");
     } catch (e) {
+      if (e instanceof RecordingError && e.status === 409) {
+        try {
+          const result = await request<Result>(
+            `${sessionPath(recording)}/result`,
+          );
+          update(result);
+          const current = result.speakers.find((s) => s.id === speaker.id);
+          if (
+            current?.suggestion !== suggestion ||
+            current?.undoConfirmation !== undoConfirmation
+          ) {
+            toast.info("說話者資料已變更，已載入最新結果。");
+            return;
+          }
+        } catch (refreshError) {
+          toast.error(errorMessage(refreshError));
+          return;
+        }
+      }
       toast.error(errorMessage(e));
     } finally {
       setBusy(false);
