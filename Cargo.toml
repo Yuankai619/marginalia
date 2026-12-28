@@ -5,7 +5,7 @@ members = ["crates/*", "apps/desktop", "vendor/zed-xim-ctext"]
 
 [workspace.package]
 edition = "2024"
-version = "0.1.2"
+version = "0.1.3"
 license = "MIT"
 publish = false
 

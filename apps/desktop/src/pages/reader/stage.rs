@@ -10,7 +10,7 @@ use gpui_kit::{
     prelude::*,
     px, relative, size,
 };
-use marginalia_client::Region;
+use marginalia_client::{Region, Slide};
 
 use crate::{images::course_image, theme::tokens, ui::Look as _};
 
@@ -18,7 +18,9 @@ use crate::{images::course_image, theme::tokens, ui::Look as _};
 pub const BELOW: f32 = 180.;
 pub const GAP: f32 = 16.;
 
+#[derive(Default)]
 pub struct Stage {
+    index: Option<u32>,
     image: Option<SharedString>,
     label: SharedString,
     bounds: Bounds<Pixels>,
@@ -30,22 +32,25 @@ pub struct Stage {
 impl EventEmitter<Region> for Stage {}
 
 impl Stage {
-    pub fn new() -> Self {
-        Self { image: None, label: "".into(), bounds: Bounds::default(), origin: None, preview: None, selected: None }
+    pub fn show(&mut self, slide: &Slide, label: String, cx: &mut Context<Self>) {
+        // A job may refresh this page mid-drag. The assistant clears the committed selection on page turns.
+        if self.index != Some(slide.index) {
+            self.index = Some(slide.index);
+            self.cancel_drag();
+        }
+        self.image = slide.image.clone().map(Into::into);
+        self.label = label.into();
+        cx.notify();
     }
 
-    pub fn show(&mut self, image: Option<String>, label: String, cx: &mut Context<Self>) {
-        // A job may refresh this same page. The assistant clears the selection when the page changes.
-        self.image = image.map(Into::into);
-        self.label = label.into();
+    pub(super) fn cancel_drag(&mut self) {
         self.origin = None;
         self.preview = None;
-        cx.notify();
     }
 
     pub(super) fn clear_region(&mut self, cx: &mut Context<Self>) {
         self.selected = None;
-        self.origin = None;
+        self.cancel_drag();
         cx.notify();
     }
 
