@@ -243,6 +243,41 @@ def test_nothing_starts_once_an_update_has_the_backend_to_itself(tmp_path, monke
     assert client.post("/api/recordings", json=recording, headers=writer).status_code == 200
 
 
+def test_an_unfinished_recording_keeps_updates_away(tmp_path, monkeypatch):
+    """Also one that has been offline for long: its next part may arrive at any moment."""
+    demo_course(tmp_path, monkeypatch)
+    client = TestClient(create_app(JobRunner(), token=TOKEN), headers={"Authorization": f"Bearer {TOKEN}"})
+    writer = {"X-Recording-Writer": "a" * 32}
+    recording = {"kind": "audio", "format": "webm", "course": "demo"}
+    rid = client.post("/api/recordings", json=recording, headers=writer).json()["id"]
+    part = {"content": b"part", "headers": {**writer, "Content-Type": "application/octet-stream"}}
+    chunks = f"/api/recordings/{rid}/chunks"
+    assert client.put(f"{chunks}/0", **part).status_code == 200
+    session = config.COURSES_DIR / ".recordings" / rid / "session.json"
+    long_ago = time.time() - 3600
+    os.utime(session, (long_ago, long_ago))
+    assert not client.get(f"/api/recordings/{rid}").json()["active"]
+
+    refused = client.post("/api/desktop/pause")
+    assert refused.status_code == 409 and "錄製" in refused.json()["detail"]
+    assert client.put(f"{chunks}/1", **part).status_code == 200, "a refused pause stops nothing"
+
+    # Whatever sends one while the update has begun has to keep it and try again.
+    activity.pause()
+    try:
+        assert client.put(f"{chunks}/2", **part).status_code == 409
+        assert not (session.parent / "chunks" / "2").exists()
+        assert client.get(f"/api/recordings/{rid}").json()["nextChunk"] == 2
+    finally:
+        activity.resume()
+    assert client.put(f"{chunks}/2", **part).status_code == 200
+
+    os.utime(session, (long_ago, long_ago))
+    assert client.delete(f"/api/recordings/{rid}?force=true").status_code == 204
+    assert client.post("/api/desktop/pause").status_code == 204
+    client.delete("/api/desktop/pause")
+
+
 def test_a_check_that_fails_does_not_leave_the_backend_paused(tmp_path, monkeypatch):
     demo_course(tmp_path, monkeypatch)
     runner = JobRunner()

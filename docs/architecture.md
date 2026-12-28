@@ -38,6 +38,7 @@ server/                   Python 3.12, uv
     ingest.py             scan materials/, unpack zips, register decks + videos
     slides.py             pptx/pdf -> PDF -> webp slides + per-slide text
     media.py              ffmpeg helpers
+    names.py              path names from outside, judged as text before any lookup (rules in its docstring)
     programs.py           finds the programs above and the model CLIs, and where they run (rules in its docstring)
     transcribe.py         faster-whisper, local, multilingual (en + zh)
     align.py              which slide is on screen when (frame matching + Viterbi)
@@ -75,6 +76,10 @@ See the docstring at the top of `server/marginalia/store.py`. Key points:
 - `store.py` 集中驗證 deck/video id 為單一 slug（字母、數字、底線、連字號，不能以連字號開頭）；
   來源必須使用相對路徑，解析 symlink 後仍在該課程的 `materials/`。輸出與讀取路徑在操作前解析，
   必須留在課程的對應 `generated/`、`notes/`、`chats/` 根目錄。
+- 從外面來的路徑名稱（ZIP 成員、上傳的資料夾、助教要讀的檔案、閱讀器清單）先由 `names.relative` 只看文字判斷：絕對路徑、
+  磁碟代號、UNC、反斜線、`..` 和 Windows 保留名稱一律拒絕，三個系統用同一套規則。通過後才碰檔案系統，因為在 Windows
+  光是解析 `//host/share` 就會連到那台主機。`confined_path` 也先確認磁碟或主機和根目錄相同、沒有 `..`，才解析路徑。
+  已經在磁碟上的檔名（manifest 的 `source`、`/files`）只走後者，因為 Linux 允許的檔名比較多。
 - manifest 的素材項目新增 `mtimeNs`，與 `size` 一起判斷來源是否更新；mtime 推測的 `date` 只用於
   對齊的軟性 prior，不排除未來日期的簡報。取樣影格等比縮放並補黑邊至 384×216，裁框採候選簡報的
   實際 `width/height`，未知比例時保留亮框。
@@ -221,7 +226,7 @@ Origin 比對仍須符合清單中的協定、主機與連接埠，或與請求�
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/health` | | `{mode:"local", version, login:bool}`; `login` says whether this backend requires signing in |
-| POST / DELETE | `/api/desktop/pause` | | 204; desktop backend only. POST: nothing new starts until DELETE, 409 (changing nothing) while a job, a recording, a save or an answer is under way |
+| POST / DELETE | `/api/desktop/pause` | | 204; desktop backend only. POST: nothing new starts until DELETE, 409 (changing nothing) while a job, a save or an answer is under way, or any recording is still in state `recording`, also when `active` is false |
 | GET | `/api/courses` | | `[{id,title,subtitle,deckCount,videoCount,updatedAt}]` |
 | POST | `/api/courses` | `{id?, title}` | course; 409 when another course has this title. Without `id`, a taken slug gets a number |
 | GET | `/api/courses/{c}` | | `{info, decks:[deck], videos:[video], status}`; each deck adds `noteCount` and `stale` (its pictures are from an older file), each video `transcriptStatus: "done"|"pending"` |
@@ -830,7 +835,8 @@ The common fields below include nullable `video`, `mediaUrl` and `job`.
   after restarting a capture device. Finalize the available prefix and start a new recording.
 - Keep a persistent FIFO on the client until each PUT succeeds. Retry the same bytes at the
   same index after a lost response. While recording, duplicates with identical contents are
-  idempotent. Conflicting bytes, gaps and finish counts differing from `nextChunk` return 409.
+  idempotent. Conflicting bytes, gaps and finish counts differing from `nextChunk` return 409. So does
+  every chunk while an update has paused the desktop backend: nothing was stored, send the same part again later.
   A chunk write failure returns 507. Keep the bytes, report the disk error and retry after
   freeing space. On 404/409 stop automatic retries, explain the conflict and offer export of
   local bytes even if the server no longer lists this id. Such a tail may lack a header.

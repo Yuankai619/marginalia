@@ -1,6 +1,8 @@
+#[cfg(any(unix, test))]
+use std::fs;
 use std::{
     ffi::OsString,
-    fs::{self, File},
+    fs::File,
     io::{ErrorKind, Read as _, Seek as _, Write as _},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -12,16 +14,18 @@ use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
 use tar::EntryType;
 
-use crate::{Error, Release, Source, Versions, install::Layout, private, target};
+use crate::{Error, Hold, Release, Source, Versions, files::Made, install::Layout, private, target};
 
 const MAX_UNPACKED: u64 = 6 * 1024 * 1024 * 1024;
 
 /// A verified new version in a folder of its own, ready to be switched to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Staged {
     pub version: semver::Version,
     /// Its name in [`Versions`].
     pub name: String,
+    /// It waits for the user: nobody may remove it meanwhile.
+    _hold: Hold,
 }
 
 impl Source {
@@ -31,16 +35,16 @@ impl Source {
         &self,
         release: &Release,
         versions: &Versions,
-        running: &Path,
         progress: impl FnMut(f32),
     ) -> Result<Staged, Error> {
         let mut space = versions.enter(Duration::from_secs(5))?;
-        space.clean(versions.name_of(running).as_deref());
+        // Whoever asks may be older than what is in use.
+        space.check_newer(&release.version)?;
         let name = space.prepare(&release.version)?;
         let archive = match self.fetch(release, &versions.root().join(&name), progress).await {
             Ok(archive) => archive,
             Err(error) => {
-                space.discard(&name);
+                space.take_back(&name, Made::default());
                 return Err(error);
             }
         };
@@ -50,12 +54,14 @@ impl Source {
         let (sender, done) = oneshot();
         thread::spawn(move || {
             let app = space.versions.app(&name);
-            let result = unpack(archive, &app).and_then(|()| trial_run(&app, &version));
-            let result = result.and_then(|()| Ok(space.finish(&name)?));
+            let mut made = Made::default();
+            let result = unpack(archive, &app, &mut made).and_then(|()| trial_run(&app, &version));
+            let result = result.and_then(|()| space.versions.hold_name(&name));
+            let result = result.and_then(|hold| space.finish(&name).map(|()| hold).map_err(Error::from));
             sender(match result {
-                Ok(()) => Ok(Staged { version, name }),
+                Ok(hold) => Ok(Staged { version, name, _hold: hold }),
                 Err(error) => {
-                    space.discard(&name);
+                    space.take_back(&name, made);
                     Err(error)
                 }
             });
@@ -136,9 +142,10 @@ fn oneshot<T: Send + 'static>() -> (impl FnOnce(T) + Send, impl Future<Output = 
 
 /// Unpacks a `.tar.gz` holding exactly one folder, whose contents become `app`. The checksum already ties the archive
 /// to the signed manifest; the checks here keep a packaging mistake from reaching anything outside `app`.
-fn unpack(archive: File, app: &Path) -> Result<(), Error> {
+fn unpack(archive: File, app: &Path, made: &mut Made) -> Result<(), Error> {
     let damaged = |error: std::io::Error| Error::Damaged(error.to_string());
     private::create(app)?;
+    made.add(app);
     let mut tar = tar::Archive::new(GzDecoder::new(archive).take(MAX_UNPACKED));
     let mut bundle: Option<OsString> = None;
     let mut links = Vec::new();
@@ -159,10 +166,11 @@ fn unpack(archive: File, app: &Path) -> Result<(), Error> {
         }
         let target = app.join(&inside);
         match entry.header().entry_type() {
-            EntryType::Directory => fs::create_dir_all(&target)?,
+            EntryType::Directory => made.folder(app, &target)?,
             EntryType::Regular if !inside.as_os_str().is_empty() => {
-                fs::create_dir_all(target.parent().expect("it is inside the app"))?;
+                made.folder(app, target.parent().expect("it is inside the app"))?;
                 let mut file = File::create_new(&target)?;
+                made.add(&target);
                 std::io::copy(&mut entry, &mut file).map_err(damaged)?;
                 #[cfg(unix)]
                 {
@@ -181,14 +189,17 @@ fn unpack(archive: File, app: &Path) -> Result<(), Error> {
     if bundle.is_none() {
         return Err(Error::Damaged("the archive is empty".into()));
     }
-    link(&links, app)
+    link(&links, app, made)
 }
 
 /// Makes the symbolic links, all of which have to lead to something inside `app`.
-fn link(links: &[(PathBuf, PathBuf)], app: &Path) -> Result<(), Error> {
+fn link(links: &[(PathBuf, PathBuf)], app: &Path, made: &mut Made) -> Result<(), Error> {
+    #[cfg(not(unix))]
+    let _ = made; // there are none
     #[cfg(unix)]
     for (path, to) in links {
         std::os::unix::fs::symlink(to, path)?;
+        made.add(path);
     }
     let root = app.canonicalize()?;
     for (path, to) in links {
@@ -286,7 +297,7 @@ mod tests {
             #[cfg(unix)]
             symlink(tar, "Marginalia/bin/again", "../data");
         });
-        unpack(packed, &app).unwrap();
+        unpack(packed, &app, &mut Made::default()).unwrap();
         assert_eq!(fs::read(app.join("bin/run")).unwrap(), b"text");
         #[cfg(unix)]
         {
@@ -296,7 +307,7 @@ mod tests {
             assert_eq!(fs::read(app.join("bin/again")).unwrap(), b"text");
         }
         let two = archive(|tar| ["a/x", "b/x"].iter().for_each(|path| file(tar, path, 0o644)));
-        assert!(matches!(unpack(two, &dir.path().join("two")), Err(Error::Damaged(_))));
+        assert!(matches!(unpack(two, &dir.path().join("two"), &mut Made::default()), Err(Error::Damaged(_))));
     }
 
     #[cfg(unix)]
@@ -307,7 +318,7 @@ mod tests {
         let absolute = dir.path().join("private").display().to_string();
         for (n, to) in [absolute.as_str(), "../private", "../../private", "missing"].into_iter().enumerate() {
             let packed = archive(|tar| symlink(tar, "Marginalia/link", to));
-            let result = unpack(packed, &dir.path().join(format!("app{n}")));
+            let result = unpack(packed, &dir.path().join(format!("app{n}")), &mut Made::default());
             assert!(matches!(result, Err(Error::Damaged(_))), "{to}: {result:?}");
         }
         // Nothing is written through a link either.
@@ -315,7 +326,7 @@ mod tests {
             symlink(tar, "Marginalia/out", "..");
             file(tar, "Marginalia/out/planted", 0o644);
         });
-        assert!(unpack(packed, &dir.path().join("through")).is_err());
+        assert!(unpack(packed, &dir.path().join("through"), &mut Made::default()).is_err());
         assert!(!dir.path().join("planted").exists());
     }
 }

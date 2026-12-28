@@ -379,36 +379,53 @@ pub fn asking(dialog: Dialog) -> Dialog {
 
 type Then = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Text would be lost by going on: keep editing, drop it, or save it first. `save` resolves to whether it worked.
+/// What a page does about its unsaved text.
+pub struct Unsaved {
+    /// Resolves to whether everything is saved.
+    pub save: Box<dyn Fn(&mut Window, &mut App) -> gpui_kit::Task<bool>>,
+    /// Gives it up.
+    pub drop: Box<dyn Fn(&mut Window, &mut App)>,
+    /// Whether there is some (left).
+    pub left: Box<dyn Fn(&App) -> bool>,
+}
+
+/// Text would be lost by going on: keep editing, drop it, or save it first. After saving it only goes on when nothing
+/// newer has been typed meanwhile; otherwise the editor stays, with that text.
 pub fn ask_unsaved(
     description: &'static str,
-    save: impl Fn(&mut Window, &mut App) -> gpui_kit::Task<bool> + 'static,
-    then: Then,
+    text: Unsaved,
+    then: impl Fn(&mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let save = std::rc::Rc::new(save);
+    let (text, then): (_, Then) = (std::rc::Rc::new(text), std::rc::Rc::new(then));
     window.open_dialog(cx, move |dialog, _, _| {
-        let (save, then, drop) = (save.clone(), then.clone(), then.clone());
+        let (save, then, drop, dropped) = (text.clone(), then.clone(), text.clone(), then.clone());
         asking(dialog).title("還沒儲存").w(px(440.)).child(div().font_px(13.).child(description)).footer(
             div().flex().w_full().justify_end().gap_2().children([
                 ghost("keep-editing", "繼續編輯").on_click(|_, window, cx| window.close_dialog(cx)).into_any_element(),
                 outline("drop", "不儲存")
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
-                        let drop = drop.clone();
-                        window.defer(cx, move |window, cx| drop(window, cx));
+                        let (text, then) = (drop.clone(), dropped.clone());
+                        window.defer(cx, move |window, cx| {
+                            (text.drop)(window, cx);
+                            then(window, cx);
+                        });
                     })
                     .into_any_element(),
                 primary("save-and-go", "儲存並離開")
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
-                        let (saved, then) = (save(window, cx), then.clone());
+                        let (saved, text, then) = ((save.save)(window, cx), save.clone(), then.clone());
                         window
                             .spawn(cx, async move |cx| {
-                                if saved.await {
-                                    let _ = cx.update(|window, cx| then(window, cx));
-                                }
+                                let saved = saved.await;
+                                let _ = cx.update(|window, cx| {
+                                    if saved && !(text.left)(cx) {
+                                        then(window, cx);
+                                    }
+                                });
                             })
                             .detach();
                     })

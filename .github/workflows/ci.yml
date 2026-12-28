@@ -138,4 +138,4 @@ jobs:
         working-directory: server
         env:
           PYTHONUTF8: "1" # as the app starts it
-        run: uv run pytest -q tests/test_desktop.py tests/test_api.py tests/test_recordings.py tests/test_library.py tests/test_programs.py
+        run: uv run pytest -q tests/test_desktop.py tests/test_api.py tests/test_recordings.py tests/test_library.py tests/test_programs.py tests/test_names.py

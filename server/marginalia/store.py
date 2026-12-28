@@ -35,7 +35,7 @@ from threading import RLock
 from typing import Any, BinaryIO
 from weakref import WeakValueDictionary
 
-from . import config
+from . import config, names
 
 
 def slugify(name: str) -> str:
@@ -43,7 +43,8 @@ def slugify(name: str) -> str:
     name = re.sub(r"\.[A-Za-z0-9]+$", "", name)
     name = name.replace("&", " and ")
     s = re.sub(r"[^\w]+", "-", name.lower(), flags=re.UNICODE).strip("-_")
-    return re.sub(r"-{2,}", "-", s) or "untitled"
+    s = re.sub(r"-{2,}", "-", s) or "untitled"
+    return f"{s}-1" if names.reserved(s) else s
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -187,6 +188,7 @@ def validate_id(value: str) -> str:
 
 
 def confined_path(root: Path, path: Path) -> Path:
+    names.check_below(root, path)
     resolved = path.resolve()
     if not resolved.is_relative_to(root.resolve()):
         raise ValueError(f"路徑超出允許範圍：{path}")
@@ -223,7 +225,8 @@ class Course:
         return confined_path(root, self.dir.joinpath(*parts))
 
     def source_path(self, source: str) -> Path:
-        if Path(source).is_absolute():
+        # Not `names.relative`: this is what a scan found on the disk, and Linux allows more names than Windows.
+        if Path(source).anchor:
             raise ValueError(f"來源必須是相對路徑：{source}")
         return confined_path(self.materials, self.dir / source)
 

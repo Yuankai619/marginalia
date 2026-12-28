@@ -175,6 +175,14 @@ impl Setup {
         self.dirty()
     }
 
+    /// The user gave the changes up.
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        self.saving = None;
+        self.scope = self.detail.exam.scope.decks.clone();
+        self.options = self.detail.exam.options.clone();
+        cx.notify();
+    }
+
     pub fn save_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
         self.saving = None;
         self.save(window, cx)

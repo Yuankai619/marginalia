@@ -7,17 +7,21 @@
 //! 3. The app starts `marginalia-updater` ([`install`]) and quits. The updater starts the new version and, once that
 //!    reports that it came up, makes it the one in use by replacing one small file. Otherwise the old one goes on.
 //!
-//! No installed file is ever changed, and nothing outside the versions' own folder is written or deleted.
+//! No installed file is ever changed, nothing outside the versions' own folder is written, and no version is deleted
+//! unless the user asks for it.
 
+mod data;
 mod download;
+mod files;
 pub mod install;
 mod manifest;
 mod private;
 mod versions;
 
+pub use data::{CopyError, copy_data};
 pub use download::Staged;
 pub use manifest::{Asset, Release};
-pub use versions::Versions;
+pub use versions::{Hold, Kept, Need, Versions};
 
 use std::time::Duration;
 
@@ -44,6 +48,13 @@ pub enum Error {
     Shared(std::path::PathBuf),
     #[error("the folder for new versions and {0} are inside one another")]
     Overlap(std::path::PathBuf),
+    #[error("version {0} is in use already")]
+    Older(semver::Version),
+    #[error("this version is still needed")]
+    Running,
+    /// Someone put it there, or changed it.
+    #[error("{0} does not belong to the version")]
+    Unfamiliar(std::path::PathBuf),
     #[error("another update is under way")]
     Busy,
     #[error("cannot write the new version: {0}")]

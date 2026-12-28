@@ -15,7 +15,7 @@ import os
 import shutil
 from pathlib import Path, PurePosixPath
 
-from . import config
+from . import config, names
 from .store import read_pinned
 
 BASE = "/__MARGINALIA_BASE__/"  # VITE_BASE_PATH of the prebuilt reader
@@ -30,13 +30,10 @@ def _listed(built: Path) -> list[PurePosixPath]:
     if any(os.path.lexists(built / name) for name in ("data", "files")):
         raise ValueError("the reader already has course content")
     listed = json.loads(read_pinned(built / FILES) or b"{}")
-    names = [PurePosixPath(name) for name in listed.get("files", [])]
-    for name in names:
-        if name.is_absolute() or not name.parts or any(part == ".." or set(part) & set("\\:") for part in name.parts):
-            raise ValueError(f"not a file of the reader: {name}")
-    if PurePosixPath("index.html") not in names:
+    files = [names.relative(name) for name in listed.get("files", [])]
+    if PurePosixPath("index.html") not in files:
         raise ValueError("the reader has no list of its files")
-    return names
+    return files
 
 
 def install(out: Path, base: str) -> bool:
@@ -49,9 +46,9 @@ def install(out: Path, base: str) -> bool:
     if not value:
         return False
     built = Path(value).resolve()
-    names = _listed(built)
+    files = _listed(built)
     shutil.rmtree(out, ignore_errors=True)
-    for name in names:
+    for name in files:
         data = read_pinned(built / name)  # refuses links
         if data is None:
             raise ValueError(f"missing from the reader: {name}")

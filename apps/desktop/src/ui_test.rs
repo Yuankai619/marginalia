@@ -89,9 +89,9 @@ fn open<'a>(dir: &Path, cx: &'a mut TestAppContext) -> (Driver<'a>, Entity<Shell
     }
     cx.executor().allow_parking();
     let settings = Settings { welcomed: true, check_updates: false, courses: Some(courses), ..Settings::default() };
-    let paths = Paths { data: dir.join("data"), install: None };
+    let paths = Paths { data: dir.join("data"), install: None, versions: Some(dir.join("versions")) };
     let log = paths.log("backend.log");
-    cx.update(|cx| crate::start(paths, settings, cx));
+    cx.update(|cx| crate::start(paths, settings, None, cx));
     let mut made = None;
     let window = cx.add_window(|window, cx| {
         let shell = cx.new(|cx| Shell::new(window, cx));

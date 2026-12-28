@@ -156,10 +156,19 @@ impl Page {
     }
 
     /// The user gave the unsaved text up.
-    fn discard(&self, cx: &mut App) {
+    fn discard(&self, window: &mut Window, cx: &mut App) {
         match self {
-            Self::Reader(page) => page.update(cx, |page, cx| page.discard(cx)),
-            Self::Exam(page) => page.update(cx, |page, cx| page.discard(cx)),
+            Self::Reader(page) => page.update(cx, |page, cx| page.discard(window, cx)),
+            Self::Exam(page) => page.update(cx, |page, cx| page.discard(window, cx)),
+            _ => {}
+        }
+    }
+
+    /// Opens the editor with text that is stored for this page.
+    fn reopen_draft(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Reader(page) => page.update(cx, |page, cx| page.reopen_draft(window, cx)),
+            Self::Exam(page) => page.update(cx, |page, cx| page.reopen_draft(window, cx)),
             _ => {}
         }
     }
@@ -184,6 +193,19 @@ pub fn go(route: Route, window: &mut Window, cx: &mut App) {
     };
     // Pages call this from their own handlers, and the check below reads the page.
     window.defer(cx, move |window, cx| shell.update(cx, |shell, cx| shell.ask_to_go(Some(route), window, cx)));
+}
+
+/// Shows the page at `route` with the text stored for it in its editor.
+pub fn go_to_draft(route: Route, window: &mut Window, cx: &mut App) {
+    let Some(shell) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) else {
+        return;
+    };
+    window.defer(cx, move |window, cx| {
+        shell.update(cx, |shell, cx| match &shell.page {
+            Some(page) if shell.place(cx) == route => page.clone().reopen_draft(window, cx),
+            _ => shell.ask_to_go(Some(route), window, cx),
+        })
+    });
 }
 
 pub fn restart_to_update(window: &mut Window, cx: &mut App) {
@@ -289,10 +311,15 @@ impl Shell {
         self.page.as_ref().is_some_and(|page| page.unsaved(cx))
     }
 
+    /// What is on screen, also after the page turned slides by itself.
+    fn place(&self, cx: &App) -> Route {
+        self.page.as_ref().and_then(|page| page.route(cx)).unwrap_or_else(|| self.route.clone())
+    }
+
     /// `None` goes back.
     fn ask_to_go(&mut self, to: Option<Route>, window: &mut Window, cx: &mut Context<Self>) {
         let target = to.clone().or_else(|| self.history.last().cloned()).or_else(|| self.route.parent());
-        let Some(target) = target.filter(|target| *target != self.route) else {
+        let Some(target) = target.filter(|target| *target != self.place(cx)) else {
             return;
         };
         if !self.unsaved(cx) {
@@ -307,21 +334,17 @@ impl Shell {
 
     fn ask_unsaved(&self, window: &mut Window, cx: &mut Context<Self>, then: impl Fn(&mut Window, &mut App) + 'static) {
         let Some(page) = &self.page else { return };
-        let shell = cx.entity();
-        let save = move |window: &mut Window, cx: &mut App| {
-            shell.update(cx, |shell, cx| shell.page.as_ref().map_or(Task::ready(true), |page| page.save(window, cx)))
+        let (save, drop, left) = (page.clone(), page.clone(), page.clone());
+        let text = ui::Unsaved {
+            save: Box::new(move |window, cx| save.save(window, cx)),
+            drop: Box::new(move |window, cx| drop.discard(window, cx)),
+            left: Box::new(move |cx| left.unsaved(cx)),
         };
-        // Reached with everything saved, or with「不儲存」: either way no draft is wanted.
-        let left = page.clone();
-        let then = move |window: &mut Window, cx: &mut App| {
-            left.discard(cx);
-            then(window, cx);
-        };
-        ui::ask_unsaved(page.unsaved_text(cx), save, std::rc::Rc::new(then), window, cx);
+        ui::ask_unsaved(page.unsaved_text(cx), text, then, window, cx);
     }
 
     fn show(&mut self, route: Route, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let left = self.page.as_ref().and_then(|page| page.route(cx)).unwrap_or_else(|| self.route.clone());
+        let left = self.place(cx);
         if back {
             self.history.pop();
         } else {

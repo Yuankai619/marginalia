@@ -171,15 +171,24 @@ impl ExamPage {
         }
     }
 
-    pub fn discard(&self, cx: &mut App) {
+    pub fn discard(&self, window: &mut Window, cx: &mut App) {
         if let Some(handout) = &self.handout {
-            handout.update(cx, |handout, cx| handout.discard(cx));
+            handout.update(cx, |handout, cx| handout.discard(window, cx));
+        }
+        if let Some(setup) = &self.setup {
+            setup.update(cx, |setup, cx| setup.discard(cx));
+        }
+    }
+
+    pub fn reopen_draft(&self, window: &mut Window, cx: &mut App) {
+        if let Some(handout) = &self.handout {
+            handout.update(cx, |handout, cx| handout.reopen_draft(window, cx));
         }
     }
 
     pub fn save(&self, window: &mut Window, cx: &mut App) -> Task<bool> {
         let handout = self.handout.as_ref().filter(|handout| handout.read(cx).unsaved(cx)).cloned();
-        let handout = handout.map(|handout| handout.update(cx, |handout, cx| handout.save(false, window, cx)));
+        let handout = handout.map(|handout| handout.update(cx, |handout, cx| handout.save(window, cx)));
         let setup = self.setup.as_ref().filter(|setup| setup.read(cx).unsaved()).cloned();
         let setup = setup.map(|setup| setup.update(cx, |setup, cx| setup.save_before_leaving(window, cx)));
         cx.spawn(async move |_| {

@@ -251,6 +251,12 @@ impl Session {
             .unwrap_or_else(|| self.paths.default_courses())
     }
 
+    /// Names the courses folder in everything kept for a course outside of it.
+    pub fn folder_id(&self) -> String {
+        let folder = self.courses();
+        folder.canonicalize().unwrap_or(folder).to_string_lossy().into_owned()
+    }
+
     /// What quitting now would cut off, in the user's words.
     pub fn busy(&self) -> Option<String> {
         let mut names: Vec<&str> = Vec::new();

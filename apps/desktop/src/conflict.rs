@@ -24,11 +24,6 @@ pub enum Choice {
     Both,
 }
 
-/// `mine`, followed by the other version under its own heading.
-pub fn both(mine: &str, theirs: &str, s: &Strings) -> String {
-    format!("{}\n\n---\n\n## {}\n\n{theirs}", mine.trim_end(), s.other_version)
-}
-
 fn version(id: &'static str, title: &'static str, text: &str, common: &[bool], cx: &App) -> gpui_kit::Div {
     use gpui_kit::component::ActiveTheme as _;
     let t = *tokens(cx);
@@ -108,14 +103,23 @@ pub fn offer_undo(
     cx: &mut App,
     undo: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    let note = undo_note(text, label, undo);
+    window.push_notification(note.autohide(!stays), cx);
+}
+
+/// The same, to be taken back with `remove_notification`.
+pub fn undo_note(
+    text: impl Into<SharedString>,
+    label: &'static str,
+    undo: impl Fn(&mut Window, &mut App) + 'static,
+) -> Notification {
     let undo = Rc::new(undo);
-    let note = Notification::info(text).action(move |_, _, cx| {
+    Notification::info(text).action(move |_, _, cx| {
         let undo = undo.clone();
         ui::outline("undo", label).on_click(cx.listener(move |note, _, window, cx| {
             note.dismiss(window, cx);
             let undo = undo.clone();
             window.defer(cx, move |window, cx| undo(window, cx));
         }))
-    });
-    window.push_notification(note.autohide(!stays), cx);
+    })
 }

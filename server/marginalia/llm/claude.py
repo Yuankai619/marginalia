@@ -27,7 +27,7 @@ from claude_agent_sdk import (
     query,
 )
 
-from .. import programs
+from .. import names, programs
 from ..course_access import check_tree, confined
 
 
@@ -69,15 +69,18 @@ def _read_target(root: Path, name: str, data: dict) -> dict:
     value = data.get(key) if name == "Read" else data.get(key, ".")
     if not isinstance(value, str) or not value:
         raise ValueError("缺少讀取路徑")
-    path = confined(root / Path(value).expanduser(), root)
+    path = Path(value)
+    if path.anchor:
+        # The model also uses the full paths it was given. Compared as text; ValueError when it is elsewhere.
+        path = path.relative_to(root)
+    path = confined(root / names.relative(path.as_posix()), root)
     if name in {"Grep", "Glob"}:
         pattern = data.get("pattern" if name == "Glob" else "glob", "")
         if (
             not isinstance(pattern, str)
-            or ".." in Path(pattern).parts
-            or Path(pattern).is_absolute()
         ):
             raise ValueError("搜尋範圍不正確")
+        names.relative(pattern)
         check_tree(path, root)
     return {**data, key: str(path)}
 

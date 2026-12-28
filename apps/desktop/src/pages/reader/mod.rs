@@ -8,7 +8,6 @@ mod transcript;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
-    time::Duration,
 };
 
 use gpui_kit::{
@@ -30,7 +29,7 @@ use marginalia_client::{
 use marginalia_core::{
     images::{ImageSource, file_url},
     review::{Review, note_digest},
-    strings::ZH,
+    strings::{Strings, ZH},
     time::{VideoTime, format_time},
 };
 
@@ -41,9 +40,8 @@ use self::{
 };
 use crate::{
     agent::{self, AgentPanel},
-    clock,
-    conflict::{self, Choice},
-    drafts::{self, Draft},
+    drafting::{self, Editing},
+    drafts::Text,
     editor::{self, NoteEditor},
     images::{self, course_image},
     markdown::{Kind, Markdown, Play, Selected},
@@ -85,16 +83,6 @@ enum Tab {
 struct DragNotes;
 struct DragAgent;
 
-struct Editing {
-    editor: Entity<NoteEditor>,
-    /// The saved text this is written on, and its version.
-    base: String,
-    version: Option<String>,
-    saving: bool,
-    saved_at: Option<String>,
-    _subscription: Subscription,
-}
-
 struct Ask {
     text: String,
     source: SelectionSource,
@@ -123,9 +111,7 @@ pub struct ReaderPage {
     lectures: HashMap<String, Arc<Vec<Line>>>,
     playable: Arc<HashSet<String>>,
     tab: Tab,
-    editing: Option<Editing>,
-    /// The text on screen could not be kept on disk, and the user was told.
-    unkept: bool,
+    editing: Editing<Self>,
     ask: Option<Ask>,
     agent: Option<Entity<AgentPanel>>,
     player: Option<Entity<PlayerView>>,
@@ -189,8 +175,7 @@ impl ReaderPage {
             lectures: HashMap::new(),
             playable: Arc::default(),
             tab: Tab::Note,
-            editing: None,
-            unkept: false,
+            editing: Editing::new(cx),
             ask: None,
             agent: None,
             player: None,
@@ -282,7 +267,7 @@ impl ReaderPage {
         if let Some(agent) = &self.agent {
             agent.update(cx, |agent, cx| agent.set_page(&self.deck_id, slide.index, &slide.title, cx));
         }
-        if self.editing.is_none() {
+        if self.editing.editor().is_none() {
             self.load_note(window, cx);
         }
         self.load_transcript(slide.ranges, window, cx);
@@ -296,7 +281,7 @@ impl ReaderPage {
         self.loading_note = Some(net::load(window, cx, request, |page: &mut Self, note, window, cx| {
             page.note = Some(note.map_err(|error| error.to_string()));
             page.show_note(cx);
-            page.restore_draft(window, cx);
+            page.reopen_draft(window, cx);
         }));
     }
 
@@ -372,16 +357,15 @@ impl ReaderPage {
             return self.turn_now(slide, window, cx);
         }
         let page = cx.entity();
-        let save = page.clone();
+        let (save, drop, left) = (page.clone(), page.clone(), page.clone());
         ui::ask_unsaved(
             self.unsaved_text(cx),
-            move |window, cx| save.update(cx, |page, cx| page.save(window, cx)),
-            std::rc::Rc::new(move |window, cx| {
-                page.update(cx, |page, cx| {
-                    page.discard(cx);
-                    page.turn_now(slide, window, cx);
-                })
-            }),
+            ui::Unsaved {
+                save: Box::new(move |window, cx| save.update(cx, |page, cx| page.save(window, cx))),
+                drop: Box::new(move |window, cx| drop.update(cx, |page, cx| page.discard(window, cx))),
+                left: Box::new(move |cx| left.read(cx).unsaved(cx)),
+            },
+            move |window, cx| page.update(cx, |page, cx| page.turn_now(slide, window, cx)),
             window,
             cx,
         );
@@ -389,7 +373,8 @@ impl ReaderPage {
 
     fn turn_now(&mut self, slide: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.slide = slide;
-        self.editing = None;
+        // Nothing is unsaved by now.
+        self.discard(window, cx);
         self.note = None;
         self.review = None;
         self.focus.focus(window, cx);
@@ -426,15 +411,15 @@ impl ReaderPage {
         self.watching = Some(cx.subscribe_in(&player, window, |page, _, event, window, cx| match event {
             // Only the editor needs it: nothing else changes with the time.
             player::Event::At(at) => {
-                if let Some(editing) = &page.editing {
-                    editing.editor.update(cx, |editor, cx| editor.set_playback(Some(at.clone()), cx));
+                if let Some(editor) = page.editing.editor() {
+                    editor.update(cx, |editor, cx| editor.set_playback(Some(at.clone()), cx));
                 }
             }
             player::Event::Close => {
                 page.player = None;
                 page.watching = None;
-                if let Some(editing) = &page.editing {
-                    editing.editor.update(cx, |editor, cx| editor.set_playback(None, cx));
+                if let Some(editor) = page.editing.editor() {
+                    editor.update(cx, |editor, cx| editor.set_playback(None, cx));
                 }
                 page.focus.focus(window, cx);
                 cx.notify();
@@ -442,9 +427,9 @@ impl ReaderPage {
         }));
         self.player = Some(player);
         self.show_captions(cx);
-        if let (Some(editing), Some(player)) = (&self.editing, &self.player) {
+        if let (Some(editor), Some(player)) = (self.editing.editor(), &self.player) {
             let at = player.read(cx).at();
-            editing.editor.update(cx, |editor, cx| editor.set_playback(Some(at), cx));
+            editor.update(cx, |editor, cx| editor.set_playback(Some(at), cx));
         }
         cx.notify();
     }
@@ -496,319 +481,63 @@ impl ReaderPage {
 
     // ---- editing --------------------------------------------------------------------------------------------------
 
-    fn saved_text(&self) -> &str {
-        match &self.note {
-            Some(Ok(note)) => &note.markdown,
-            _ => "",
-        }
+    /// What is saved for this page; `None` until that is known.
+    fn saved_text(&self) -> Option<Text> {
+        let note = self.note.as_ref()?.as_ref().ok()?;
+        Some(Text { markdown: note.markdown.clone(), version: note.version.clone() })
     }
 
     #[cfg(test)]
     pub fn editor(&self) -> Option<Entity<NoteEditor>> {
-        self.editing.as_ref().map(|editing| editing.editor.clone())
+        self.editing.editor().cloned()
     }
 
     pub fn unsaved(&self, cx: &App) -> bool {
-        self.editing.as_ref().is_some_and(|editing| editing.saving || editing.editor.read(cx).text(cx) != editing.base)
+        self.editing.unsaved(cx)
     }
 
     pub fn unsaved_text(&self, cx: &App) -> &'static str {
-        if self.editing.as_ref().is_some_and(|editing| editing.editor.read(cx).uploading()) {
+        if self.editing.uploading(cx) {
             "還有圖片在上傳。選「儲存並離開」會等上傳完成再儲存；「不儲存」會取消上傳。"
         } else {
             "離開這一頁前，要先儲存剛剛的修改嗎？"
         }
     }
 
-    /// What the text of this page is called among the drafts.
-    fn draft_key(&self) -> String {
-        let course = self.course.as_ref().and_then(|course| course.info.uid.as_deref()).unwrap_or(&self.course_id);
-        format!("note/{course}/{}/{}", self.deck_id, self.slide)
+    /// Opens the editor with text of this page that was never saved.
+    pub fn reopen_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(saved) = self.saved_text() {
+            drafting::restore(self, self.slide, &saved, window, cx);
+        }
     }
 
-    fn keep_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editing) = &self.editing else { return };
-        let (markdown, key) = (editing.editor.read(cx).text(cx), self.draft_key());
-        if markdown == editing.base {
-            return drafts::forget(&key, cx);
-        }
-        let kept = drafts::keep(&Draft { key, markdown, version: editing.version.clone() }, cx);
-        if !kept && !self.unkept {
-            ui::notify_error(ZH.draft_unkept, "", window, cx);
-        }
-        self.unkept = !kept;
+    pub fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        drafting::discard(self, window, cx);
     }
 
-    /// Reopens text that was never saved because the app ended.
-    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Ok(note)) = self.note.as_ref().filter(|_| self.editing.is_none()) else {
-            return;
-        };
-        let Some(draft) = drafts::get(&self.draft_key(), cx) else {
-            return;
-        };
-        if draft.markdown == note.markdown {
-            return drafts::forget(&draft.key, cx);
-        }
-        let changed = draft.version != note.version;
-        self.edit_text(draft.markdown, note.markdown.clone(), draft.version, window, cx);
-        ui::notify_done(if changed { ZH.draft_changed } else { ZH.draft_restored }, window, cx);
-    }
-
-    /// The user gave the text up. A save still waiting for an image finds the edit gone.
-    pub fn discard(&mut self, cx: &mut Context<Self>) {
-        if self.editing.take().is_some() {
-            drafts::forget(&self.draft_key(), cx);
-            cx.notify();
-        }
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        drafting::save(self, window, cx)
     }
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.saved_text().to_owned();
-        let version = match &self.note {
-            Some(Ok(note)) => note.version.clone(),
-            _ => None,
-        };
-        self.edit_text(text.clone(), text, version, window, cx);
-    }
-
-    fn edit_text(
-        &mut self,
-        text: String,
-        base: String,
-        version: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (images, playable) = (self.images(), self.playable.clone());
-        let at = self.player.as_ref().map(|player| player.read(cx).at());
-        let editor = cx.new(|cx| {
-            let preview = Markdown::new(Kind::Note, text.clone()).playable(playable);
-            let mut editor = NoteEditor::new(&text, preview, images, window, cx);
-            editor.set_playback(at, cx);
-            editor
-        });
-        let subscription = cx.subscribe_in(&editor, window, |page, _, event, window, cx| match event {
-            editor::Event::Changed => {
-                page.keep_draft(window, cx);
-                cx.notify();
-            }
-            editor::Event::Save => page.save(window, cx).detach(),
-        });
-        self.ask = None;
-        self.tab = Tab::Note;
-        self.editing =
-            Some(Editing { editor, base, version, saving: false, saved_at: None, _subscription: subscription });
-        cx.notify();
+        if let Some(saved) = self.saved_text() {
+            drafting::start(self, self.slide, &saved, None, window, cx);
+        }
     }
 
     fn stop_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.unsaved(cx) {
-            self.editing = None;
-            self.focus.focus(window, cx);
-            return cx.notify();
+            return self.discard(window, cx);
         }
         let page = cx.entity();
         ui::confirm(
             "放棄這次的修改？",
-            "筆記會回到上次儲存的樣子，這次的修改不會保留。",
+            "筆記會回到上次儲存的樣子，這次的修改和還在上傳的圖片不會保留。",
             "放棄修改",
             window,
             cx,
-            move |window, cx| {
-                page.update(cx, |page, cx| {
-                    page.discard(cx);
-                    page.focus.focus(window, cx);
-                    cx.notify();
-                });
-            },
+            move |window, cx| page.update(cx, |page, cx| page.discard(window, cx)),
         );
-    }
-
-    /// Whether the edit `editor` belongs to is still under way: opening the same page again starts another one.
-    fn is_open(&self, editor: &Entity<NoteEditor>) -> bool {
-        self.editing.as_ref().is_some_and(|editing| editing.editor == *editor)
-    }
-
-    /// Resolves to whether the text on screen is on disk.
-    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
-        let Some(client) = client(cx) else {
-            ui::notify_error("儲存失敗", "本機後端沒有在執行", window, cx);
-            return Task::ready(false);
-        };
-        let Some(editing) = self.editing.as_mut().filter(|editing| !editing.saving) else {
-            return Task::ready(false);
-        };
-        editing.saving = true;
-        cx.notify();
-        let editor = editing.editor.clone();
-        let (course, deck, slide) = (self.course_id.clone(), self.deck_id.clone(), self.slide);
-        let page = cx.entity();
-        // Holds the page, so that a save goes through even while the reader leaves.
-        cx.spawn_in(window, async move |_, cx| {
-            // A pasted image is in the text only when its upload has finished.
-            while editor.read_with(cx, |editor, _| editor.uploading()) {
-                cx.background_executor().timer(Duration::from_millis(80)).await;
-            }
-            let text = editor.read_with(cx, |editor, cx| editor.text(cx));
-            let open = page.read_with(cx, |page, _| {
-                let editing = page.editing.as_ref().filter(|_| page.is_open(&editor))?;
-                Some((editing.base == text, editing.version.clone()))
-            });
-            // Given up while an image was uploading.
-            let Some((unchanged, version)) = open else {
-                return false;
-            };
-            let at = (deck.clone(), slide);
-            let result = if unchanged {
-                // Saving marks the note as edited, and generation never overwrites it again: only save real changes.
-                Ok(None)
-            } else {
-                let body = text.clone();
-                net::send(async move { client.save_note(&course, &deck, slide, &body, version.as_deref()).await })
-                    .await
-                    .map(Some)
-                    .map_err(|error| ("儲存失敗", error.to_string()))
-            };
-            page.update_in(cx, |page, window, cx| {
-                if !page.is_open(&editor) {
-                    // Given up meanwhile. What was written shows where nothing else is being edited; a new edit of this
-                    // page finds out when it is saved.
-                    return match result {
-                        Ok(Some(Outcome::Saved { meta, version })) => {
-                            if page.editing.is_none() && at == (page.deck_id.clone(), page.slide) {
-                                page.saved(text, meta, version, window, cx);
-                            }
-                            true
-                        }
-                        Err((title, why)) => {
-                            ui::notify_error(title, why, window, cx);
-                            false
-                        }
-                        _ => false,
-                    };
-                }
-                if let Some(editing) = &mut page.editing {
-                    editing.saving = false;
-                }
-                cx.notify();
-                match result {
-                    Ok(None) => true,
-                    Ok(Some(Outcome::Saved { meta, version })) => {
-                        page.saved(text, meta, version, window, cx);
-                        true
-                    }
-                    Ok(Some(Outcome::Conflict(current))) => {
-                        page.ask_which(text, current, window, cx);
-                        false
-                    }
-                    Err((title, why)) => {
-                        ui::notify_error(title, why, window, cx);
-                        false
-                    }
-                }
-            })
-            .unwrap_or(false)
-        })
-    }
-
-    /// Someone else saved another text since this edit began.
-    fn ask_which(
-        &mut self,
-        mine: String,
-        current: Option<SavedText<NoteMeta>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (page, editor) = (cx.entity(), self.editing.as_ref().map(|editing| editing.editor.clone()));
-        let theirs = current.as_ref().map(|current| current.markdown.clone());
-        conflict::ask(&ZH, mine.clone(), theirs, window, cx, move |choice, window, cx| {
-            page.update(cx, |page, cx| {
-                if editor.as_ref().is_some_and(|editor| page.is_open(editor)) {
-                    page.settle(choice, &mine, current.clone(), window, cx);
-                }
-            });
-        });
-    }
-
-    fn settle(
-        &mut self,
-        choice: Choice,
-        mine: &str,
-        current: Option<SavedText<NoteMeta>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let review = match &self.note {
-            Some(Ok(note)) => note.review.clone(),
-            _ => None,
-        };
-        let now = current.map_or_else(Note::missing, |SavedText { markdown, meta, version }| Note {
-            markdown,
-            meta,
-            review,
-            version,
-        });
-        let Some(editing) = &mut self.editing else { return };
-        (editing.base, editing.version) = (now.markdown.clone(), now.version.clone());
-        let editor = editing.editor.clone();
-        self.note = Some(Ok(now.clone()));
-        self.mark_slide(now.meta.status);
-        self.show_note(cx);
-        match choice {
-            Choice::Mine => {
-                self.keep_draft(window, cx);
-                self.save(window, cx).detach();
-            }
-            Choice::Both => {
-                let text = conflict::both(mine, &now.markdown, &ZH);
-                editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
-                self.keep_draft(window, cx);
-            }
-            Choice::Theirs => {
-                self.discard(cx);
-                self.focus.focus(window, cx);
-                let (page, slide, mine) = (cx.entity(), self.slide, mine.to_owned());
-                conflict::offer_undo(ZH.replaced, ZH.take_back, true, window, cx, move |window, cx| {
-                    page.update(cx, |page, cx| {
-                        if page.slide != slide || page.editing.is_some() {
-                            return ui::notify_error("沒有換回", "請先回到那一頁，並結束正在進行的編輯。", window, cx);
-                        }
-                        page.edit(window, cx);
-                        if let Some(editing) = &page.editing {
-                            let mine = mine.clone();
-                            editing.editor.clone().update(cx, |editor, cx| editor.set_text(mine, window, cx));
-                        }
-                        page.keep_draft(window, cx);
-                    });
-                });
-            }
-        }
-        cx.notify();
-    }
-
-    fn saved(
-        &mut self,
-        text: String,
-        meta: NoteMeta,
-        version: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let review = match &self.note {
-            Some(Ok(note)) => note.review.clone(),
-            _ => None,
-        };
-        let status = meta.status;
-        self.note = Some(Ok(Note { markdown: text.clone(), meta, review, version: version.clone() }));
-        if let Some(editing) = &mut self.editing {
-            editing.saved_at = Some(clock::time_now());
-            (editing.base, editing.version) = (text, version);
-        }
-        // What was typed while this was under way is still unsaved, now on top of the new version.
-        self.keep_draft(window, cx);
-        self.mark_slide(status);
-        self.show_note(cx);
     }
 
     fn mark_slide(&mut self, status: Option<NoteStatus>) {
@@ -868,13 +597,13 @@ impl ReaderPage {
         let docked = settings.show_agent && view >= DOCKED;
         let agent = if docked { settings.agent_width.clamp(AGENT.0, agent_max) } else { 0. };
         let note_max = (view - agent - SLIDE_MIN).clamp(NOTE.0, NOTE.1);
-        let wanted = if self.editing.is_some() { settings.edit_width } else { settings.note_width };
+        let wanted = if self.editing.editor().is_some() { settings.edit_width } else { settings.note_width };
         (wanted.clamp(NOTE.0, note_max), note_max, agent, agent_max)
     }
 
     fn set_note_width(&mut self, width: f32, limit: f32, cx: &mut Context<Self>) {
         let width = width.clamp(NOTE.0, limit);
-        let editing = self.editing.is_some();
+        let editing = self.editing.editor().is_some();
         configure(cx, |settings| *(if editing { &mut settings.edit_width } else { &mut settings.note_width }) = width);
         cx.notify();
     }
@@ -1113,11 +842,13 @@ impl ReaderPage {
         }))
     }
 
-    fn edit_bar(&self, editing: &Editing, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn edit_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = *tokens(cx);
-        let dirty = editing.editor.read(cx).text(cx) != self.saved_text();
-        let uploading = editing.editor.read(cx).uploading();
-        let state = match (editing.saving, uploading) {
+        let editing = &self.editing;
+        let (saving, uploading) = (editing.saving(), editing.uploading(cx));
+        // An image on its way is a change too.
+        let dirty = editing.dirty() || uploading;
+        let state = match (saving, uploading) {
             (true, true) => Some("等圖片上傳完成再儲存…"),
             (true, false) => Some("儲存中…"),
             (false, true) => Some("圖片上傳中…"),
@@ -1127,7 +858,7 @@ impl ReaderPage {
             div().flex().flex_1().min_w_0().items_center().gap_1p5().font_px(12.5).quiet(cx).map(|line| match state {
                 Some(state) => line.child(Spinner::new().xsmall()).child(state),
                 None if dirty => line.child(div().size(px(6.)).rounded_full().bg(t.warning)).child("有尚未儲存的修改"),
-                None => match &editing.saved_at {
+                None => match editing.saved_at() {
                     Some(at) => {
                         line.child(ui::icon(IconName::Check).text_color(t.success)).child(format!("已儲存 {at}"))
                     }
@@ -1145,14 +876,14 @@ impl ReaderPage {
             .child(
                 ui::ghost("done", if dirty { "放棄修改" } else { "完成" })
                     .small()
-                    .disabled(editing.saving)
+                    .disabled(saving)
                     .on_click(cx.listener(|page, _, window, cx| page.stop_editing(window, cx))),
             )
             .child(
                 ui::primary("save", "儲存")
                     .small()
                     .tooltip(shortcut)
-                    .disabled(editing.saving || !dirty)
+                    .disabled(saving || !dirty)
                     .on_click(cx.listener(|page, _, window, cx| page.save(window, cx).detach())),
             )
     }
@@ -1272,7 +1003,7 @@ impl ReaderPage {
     fn notes_pane(&mut self, slide: &Slide, width: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = *tokens(cx);
         let status = match &self.note {
-            Some(Ok(note)) if !note.markdown.trim().is_empty() || self.editing.is_some() => {
+            Some(Ok(note)) if !note.markdown.trim().is_empty() || self.editing.editor().is_some() => {
                 Some(note.meta.status.unwrap_or_default())
             }
             _ => None,
@@ -1285,7 +1016,7 @@ impl ReaderPage {
                 NoteStatus::Skipped => t.muted_foreground,
             }
         };
-        let can_edit = matches!(self.note, Some(Ok(_))) && self.editing.is_none();
+        let can_edit = matches!(self.note, Some(Ok(_))) && self.editing.editor().is_none();
         let header = div().flex_shrink_0().border_b_1().border_color(t.hairline).px_5().pt_4().child(
             div()
                 .flex()
@@ -1315,14 +1046,14 @@ impl ReaderPage {
                     )
                 }),
         );
-        let header = match &self.editing {
-            Some(editing) => header.child(self.edit_bar(editing, cx)),
+        let header = match self.editing.editor() {
+            Some(_) => header.child(self.edit_bar(cx)),
             None => header
                 .when(!slide.ranges.is_empty(), |header| header.child(self.ranges(&slide.ranges, cx)))
                 .child(self.tabs(cx)),
         };
-        let body = match &self.editing {
-            Some(editing) => editing.editor.clone().into_any_element(),
+        let body = match self.editing.editor() {
+            Some(editor) => editor.clone().into_any_element(),
             None => div()
                 .id(SharedString::from(format!("note-{}-{}", slide.index, self.tab as u8)))
                 .flex_1()
@@ -1382,6 +1113,90 @@ impl ReaderPage {
             )
             .with_priority(1),
         )
+    }
+}
+
+impl drafting::Page for ReaderPage {
+    type Place = u32;
+    type Meta = NoteMeta;
+    type News = ();
+
+    fn editing(&self) -> &Editing<Self> {
+        &self.editing
+    }
+
+    fn editing_mut(&mut self) -> &mut Editing<Self> {
+        &mut self.editing
+    }
+
+    fn strings(_: &App) -> &'static Strings {
+        &ZH
+    }
+
+    fn draft_name(&self, slide: &u32) -> String {
+        let course = self.course.as_ref().and_then(|course| course.info.uid.as_deref()).unwrap_or(&self.course_id);
+        format!("note/{course}/{}/{slide}", self.deck_id)
+    }
+
+    fn make_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<NoteEditor> {
+        let (images, playable) = (self.images(), self.playable.clone());
+        let at = self.player.as_ref().map(|player| player.read(cx).at());
+        cx.new(|cx| {
+            let preview = Markdown::new(Kind::Note, text.to_owned()).playable(playable);
+            let mut editor = NoteEditor::new(text, preview, images, window, cx);
+            editor.set_playback(at, cx);
+            editor
+        })
+    }
+
+    fn write(
+        &self,
+        client: Client,
+        slide: &u32,
+        markdown: String,
+        version: Option<String>,
+    ) -> impl Future<Output = (marginalia_client::Result<Outcome<NoteMeta>>, ())> + Send + 'static {
+        let (course, deck, slide) = (self.course_id.clone(), self.deck_id.clone(), *slide);
+        async move { (client.save_note(&course, &deck, slide, &markdown, version.as_deref()).await, ()) }
+    }
+
+    fn show_saved(
+        &mut self,
+        slide: &u32,
+        saved: Option<SavedText<NoteMeta>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Another page may be on screen by now.
+        if *slide != self.slide {
+            return;
+        }
+        let review = match &self.note {
+            Some(Ok(note)) => note.review.clone(),
+            _ => None,
+        };
+        let now = saved.map_or_else(Note::missing, |SavedText { markdown, meta, version }| Note {
+            markdown,
+            meta,
+            review,
+            version,
+        });
+        self.mark_slide(now.meta.status);
+        self.note = Some(Ok(now));
+        self.show_note(cx);
+    }
+
+    fn switched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.editor().is_some() {
+            self.ask = None;
+            self.tab = Tab::Note;
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    fn route(&self, slide: &u32) -> Route {
+        Route::Reader { course: self.course_id.clone(), deck: self.deck_id.clone(), slide: *slide }
     }
 }
 
@@ -1455,12 +1270,12 @@ impl Render for ReaderPage {
         let this = cx.entity();
         let page = page
             .on_action(cx.listener(|page, _: &PreviousSlide, window, cx| {
-                if page.editing.is_none() {
+                if page.editing.editor().is_none() {
                     page.step(-1, window, cx);
                 }
             }))
             .on_action(cx.listener(|page, _: &NextSlide, window, cx| {
-                if page.editing.is_none() {
+                if page.editing.editor().is_none() {
                     page.step(1, window, cx);
                 }
             }))
@@ -1480,7 +1295,7 @@ impl Render for ReaderPage {
         let page = page.when(show_slides && show_notes, |page| {
             page.child(ui::resize_handle("調整筆記欄寬度", DragNotes, cx, move |by, _, cx| {
                 this.update(cx, |page, cx| {
-                    let usual = if page.editing.is_some() { EDIT_WIDTH } else { NOTE.2 };
+                    let usual = if page.editing.editor().is_some() { EDIT_WIDTH } else { NOTE.2 };
                     page.set_note_width(by.map_or(usual, |by| note + by), note_max, cx);
                 });
             }))

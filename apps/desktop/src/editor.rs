@@ -80,6 +80,8 @@ pub struct NoteEditor {
     /// In the order they were added.
     uploads: Vec<Upload>,
     added: u64,
+    /// How many uploads have failed.
+    failed: u64,
     /// The text `Upload::at` is about.
     followed: String,
     layout: Layout,
@@ -127,6 +129,7 @@ impl NoteEditor {
             images,
             uploads: Vec::new(),
             added: 0,
+            failed: 0,
             followed: text.to_owned(),
             layout: Layout::Split,
             wide: false,
@@ -169,14 +172,23 @@ impl NoteEditor {
         self.state.read(cx).value().to_string()
     }
 
-    pub fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| state.set_value(text, window, cx));
-        self.changed(window, cx);
+    /// Shows `text` instead, as one step that undo takes back. Uploads keep their place in it.
+    pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (range, length) = edit::change(&self.text(cx), text);
+        let new = text[range.start..range.start + length].to_owned();
+        self.state.update(cx, |state, cx| {
+            state.set_selected_range(range, cx);
+            state.replace(new, window, cx);
+        });
     }
 
     #[cfg(test)]
     pub fn state(&self) -> Entity<EditorState> {
         self.state.clone()
+    }
+
+    pub fn failed_uploads(&self) -> u64 {
+        self.failed
     }
 
     pub fn uploading(&self) -> bool {
@@ -293,7 +305,10 @@ impl NoteEditor {
                 editor.follow(cx);
                 match result {
                     Ok(path) => editor.place(id, uploaded(&name, &path), window, cx),
-                    Err(error) => ui::notify_error("圖片上傳失敗", error, window, cx),
+                    Err(error) => {
+                        editor.failed += 1;
+                        ui::notify_error("圖片上傳失敗", error, window, cx);
+                    }
                 }
                 editor.uploads.retain(|upload| upload.id != id);
                 cx.emit(Event::Changed);

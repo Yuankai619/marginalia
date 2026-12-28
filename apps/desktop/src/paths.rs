@@ -4,20 +4,25 @@
 use std::path::{Path, PathBuf};
 
 use marginalia_backend::Runtime;
-use marginalia_update::install::Layout;
+use marginalia_update::{
+    Versions,
+    install::{self, Layout},
+};
 
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub data: PathBuf,
     /// The installed app folder; `None` for a development build, which never updates itself.
     pub install: Option<PathBuf>,
+    /// Where downloaded versions are, apart from both.
+    pub versions: Option<PathBuf>,
 }
 
 impl Paths {
     pub fn find() -> Self {
         let data = std::env::var_os("MARGINALIA_DESKTOP_DATA").map_or_else(default_data, PathBuf::from);
         let install = std::env::current_exe().ok().and_then(|program| Layout::root_of(&program));
-        Self { data, install }
+        Self { data, install, versions: Versions::usual_root() }
     }
 
     pub fn settings(&self) -> PathBuf {
@@ -30,6 +35,20 @@ impl Paths {
 
     pub fn log(&self, name: &str) -> PathBuf {
         self.data.join("logs").join(name)
+    }
+
+    /// The downloaded versions; `courses` is where the user's courses are.
+    pub fn versions(&self, courses: PathBuf) -> Option<Versions> {
+        Some(Versions::new(self.versions.clone()?, vec![self.data.clone(), courses]))
+    }
+
+    /// The folder of programs that `folder` is in, or that is in `folder`: no place for courses. Those come and go with
+    /// the programs.
+    pub fn in_the_way(&self, folder: &Path) -> Option<PathBuf> {
+        let versions = Versions::new(self.versions.clone()?, Vec::new());
+        let installed = self.install.as_deref().and_then(|running| install::installed(&versions, running));
+        let ways = [self.install.as_deref(), installed.as_deref()];
+        ways.into_iter().find_map(|installed| versions.in_the_way(folder, installed))
     }
 
     /// Text typed but not saved yet.
