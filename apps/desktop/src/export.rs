@@ -556,7 +556,7 @@ mod tests {
     async fn publishes_what_was_agreed_to_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("reader")).unwrap();
-        std::fs::write(dir.path().join("reader/index.html"), "/__marginalia_base__/").unwrap();
+        std::fs::write(dir.path().join("reader/index.html"), "/__MARGINALIA_BASE__/").unwrap();
         std::fs::write(dir.path().join("reader/files.json"), r#"{"files":["index.html"]}"#).unwrap();
         let backend = Backend::start(&Launch {
             runtime: Runtime::checkout(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server")),
