@@ -414,7 +414,8 @@ fn text_of_a_section_that_is_gone_becomes_the_last_one(cx: &mut TestAppContext) 
     driver.until("the editor", |window, _| window.try_find("done-section"));
     driver.act(|window, cx| window.press("secondary-s", cx));
     driver.until("the only section", |_, _| (saved(1, "mine") && saved(1, "again")).then_some(()));
-    assert_eq!(fs::read_dir(dir.path().join("data/drafts")).unwrap().count(), 0);
+    let drafts = || fs::read_dir(dir.path().join("data/drafts")).unwrap().count();
+    driver.until("the draft to go", |_, _| (drafts() == 0).then_some(()));
     driver.close();
 }
 
