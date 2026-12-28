@@ -63,10 +63,17 @@ export function AppShell({
         fill ? "h-dvh overflow-hidden" : "min-h-dvh",
       )}
     >
+      <button
+        type="button"
+        className="sr-only z-50 rounded-[6px] bg-foreground px-3 py-2 text-[0.8125rem] text-background focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
+        onClick={() => document.getElementById("main")?.focus()}
+      >
+        跳到主要內容
+      </button>
       <header className="sticky top-0 z-30 flex h-12 shrink-0 items-center gap-2 border-b border-hairline bg-background/90 px-3 backdrop-blur-md sm:px-4">
         <Link
           to="/"
-          className="flex shrink-0 items-center gap-2 rounded-[6px] px-1.5 py-1 text-[14px] font-semibold tracking-tight outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40"
+          className="flex shrink-0 items-center gap-2 rounded-[6px] px-1.5 py-1 text-[0.875rem] font-semibold tracking-tight outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40"
         >
           <Logo />
           <span className={cn(crumbs.length > 0 && "max-sm:sr-only")}>
@@ -76,21 +83,21 @@ export function AppShell({
         {crumbs.length > 1 && crumbs.at(-2)?.to && (
           <Link
             to={crumbs.at(-2)?.to ?? "/"}
-            aria-label={`回到${crumbs.at(-2)?.label}`}
-            className="grid size-7 shrink-0 place-items-center rounded-[5px] text-muted-foreground hover:bg-muted hover:text-foreground md:hidden"
+            aria-label={`回到「${crumbs.at(-2)?.label}」`}
+            className="grid size-7 shrink-0 pointer-coarse:size-10 place-items-center rounded-[5px] text-muted-foreground hover:bg-muted hover:text-foreground md:hidden"
           >
             <ChevronLeft className="size-4" aria-hidden />
           </Link>
         )}
         <nav
           aria-label="目前位置"
-          className="flex min-w-0 items-center text-[13px]"
+          className="flex min-w-0 items-center text-[0.8125rem]"
         >
           {crumbs.map((crumb, index) => (
             <Fragment key={`${crumb.label}-${index}`}>
               <ChevronRight
                 className={cn(
-                  "mx-0.5 size-3.5 shrink-0 text-muted-foreground/60",
+                  "mx-0.5 size-3.5 shrink-0 text-muted-foreground",
                   // Phones show a back arrow to the parent instead of the chevron trail.
                   crumbs.length > 1 && "max-md:hidden",
                 )}
@@ -120,7 +127,7 @@ export function AppShell({
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {readOnly && (
             <Hint label="這是公開的閱讀版，無法編輯或使用 AI 助教">
-              <Badge className="max-sm:hidden">唯讀</Badge>
+              <Badge tabIndex={0}>唯讀</Badge>
             </Hint>
           )}
           {actions}
@@ -138,7 +145,13 @@ export function AppShell({
         </div>
       </header>
       <SessionNotice />
-      {children}
+      <main
+        id="main"
+        tabIndex={-1}
+        className={cn("flex flex-1 flex-col outline-none", fill && "min-h-0")}
+      >
+        {children}
+      </main>
     </div>
   );
 }

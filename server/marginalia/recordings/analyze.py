@@ -166,8 +166,7 @@ def process(course, rid: str, progress) -> None:
         result = summarize(pcm, transcript, turns)
     cancel.checkpoint()
     store.persist(store.private(rid, "result.json"), result)
-    record["state"] = "ready"
-    store.save(record)
+    store.update(record, state="ready")
 
 
 def result(rid: str) -> dict:

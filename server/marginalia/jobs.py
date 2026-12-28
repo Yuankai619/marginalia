@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
@@ -13,16 +14,13 @@ from typing import Any
 
 from . import align, cancel, config, ingest, slides, transcribe
 from .course_access import check_course
-from .llm.accounts import SignedOut, raise_if_signed_out
+from .errors import JobError
 from .store import Course, list_courses, read_json, write_json
 
 Job = dict[str, Any]
 Listener = Callable[[Job], Awaitable[None] | None]
+log = logging.getLogger(__name__)
 CPU_KINDS = {"recording", "render", "align", "transcribe", "pipeline"}
-
-
-class JobError(RuntimeError):
-    """A job failure whose message is safe to show the user (anything else shows a generic one)."""
 
 
 def _now() -> str:
@@ -43,7 +41,9 @@ class JobRunner:
         return course.path(config.GENERATED, "jobs", f"{job_id}.json")
 
     def _save(self, job: Job) -> None:
-        write_json(self._path(Course(job["course"]), job["id"]), job)
+        course = Course(job["course"])
+        if course.exists():  # a late update must not bring a deleted course's folder back
+            write_json(self._path(course, job["id"]), job)
 
     async def _publish(self, job: Job) -> None:
         self._save(job)
@@ -55,29 +55,32 @@ class JobRunner:
     async def recover(self) -> None:
         """Load completed jobs and fail jobs interrupted by a server restart."""
         for course in list_courses():
-            try:
-                check_course(course)
-            except ValueError:
+            self.load(course)
+
+    def load(self, course: Course) -> None:
+        try:
+            check_course(course)
+        except ValueError:
+            return
+        for path in (course.gen / "jobs").glob("*.json"):
+            job = read_json(path)
+            if (
+                not isinstance(job, dict)
+                or not isinstance(job.get("id"), str)
+                or not re.fullmatch(r"[a-f0-9]{32}", job["id"])
+                or path.stem != job["id"]
+                or job.get("course") != course.id
+                or not isinstance(job.get("state"), str)
+                or job.get("state")
+                not in {"queued", "running", "done", "failed", "cancelled"}
+            ):
                 continue
-            for path in (course.gen / "jobs").glob("*.json"):
-                job = read_json(path)
-                if (
-                    not isinstance(job, dict)
-                    or not isinstance(job.get("id"), str)
-                    or not re.fullmatch(r"[a-f0-9]{32}", job["id"])
-                    or path.stem != job["id"]
-                    or job.get("course") != course.id
-                    or not isinstance(job.get("state"), str)
-                    or job.get("state")
-                    not in {"queued", "running", "done", "failed", "cancelled"}
-                ):
-                    continue
-                if job.get("state") in {"queued", "running"}:
-                    job.update(
-                        state="failed", error="伺服器重啟，請重跑", finishedAt=_now()
-                    )
-                    write_json(path, job)
-                self.jobs[job["id"]] = job
+            if job.get("state") in {"queued", "running"}:
+                job.update(
+                    state="failed", error="Marginalia 中途關閉了，已經完成的部分都還在", finishedAt=_now()
+                )
+                write_json(path, job)
+            self.jobs[job["id"]] = job
 
     def all(self, course_id: str | None = None) -> list[Job]:
         jobs = self.jobs.values()
@@ -102,6 +105,7 @@ class JobRunner:
             "generate",
             "review",
             "exam",
+            "export",
         } and not (kind == "recording" and "recording" in params):
             raise ValueError("不支援的工作種類")
         job: Job = {
@@ -186,8 +190,9 @@ class JobRunner:
         except asyncio.CancelledError:
             job.update(state="cancelled", message="已取消", finishedAt=_now())
             job["steps"][0].update(state="cancelled", message="已取消")
-        except Exception as exc:  # noqa: BLE001 - job errors must become persisted state
-            error = str(exc) if isinstance(exc, (JobError, SignedOut)) else "工作執行失敗"
+        except Exception as exc:
+            log.exception("job %s (%s) failed", job_id, job["kind"])
+            error = str(exc) if isinstance(exc, JobError) else "執行時發生沒有預期的錯誤"
             job.update(
                 state="failed", error=error, message="執行失敗", finishedAt=_now()
             )
@@ -219,6 +224,11 @@ class JobRunner:
 
         if kind == "scan":
             await asyncio.to_thread(ingest.scan, course)
+        elif kind == "export":
+            from . import site_export
+
+            options = params.get("options") or {}
+            await asyncio.to_thread(site_export.build_site, course, job["id"], options, checked)
         elif kind == "recording":
             from .recordings.analyze import process
 
@@ -276,6 +286,7 @@ class JobRunner:
                 course,
                 decks=params.get("decks"),
                 progress=checked,
+                review=bool((params.get("options") or {}).get("review")),
             )
         else:
             module_name = (
@@ -296,17 +307,13 @@ class JobRunner:
             decks = params.get("decks") or [d["id"] for d in course.manifest()["decks"]]
             for n, deck in enumerate(decks, 1):
                 self._checkpoint(job)
-                try:
-                    await asyncio.to_thread(
-                        fn,
-                        course,
-                        deck,
-                        progress=lambda f, m, n=n: checked((n - 1 + f) / len(decks), m),
-                        **{**params.get("options", {}), "slides": params.get("slides")},
-                    )
-                except Exception as exc:
-                    await asyncio.to_thread(raise_if_signed_out, exc)
-                    raise
+                await asyncio.to_thread(
+                    fn,
+                    course,
+                    deck,
+                    progress=lambda f, m, n=n: checked((n - 1 + f) / len(decks), m),
+                    **{**params.get("options", {}), "slides": params.get("slides")},
+                )
 
 
 runner = JobRunner()

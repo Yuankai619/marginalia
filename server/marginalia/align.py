@@ -318,7 +318,7 @@ def _deck_prior(course: Course, keys, video_date: str) -> np.ndarray:
 def candidate_decks(course: Course, video_date: str) -> list[str]:
     """Dates are uncertain (often mtime); retain every visible rendered deck."""
     hidden = set(course.info()["hiddenDecks"])
-    return [d["id"] for d in course.manifest()["decks"] if d.get("rendered") and d["id"] not in hidden]
+    return [d["id"] for d in course.manifest()["decks"] if d.get("rendered") and not d.get("hidden") and d["id"] not in hidden]
 
 
 def align_course(course: Course, progress: Callable[[float, str], None] = lambda f, m: None, videos: list[str] | None = None) -> dict:
@@ -375,11 +375,18 @@ def align_course(course: Course, progress: Callable[[float, str], None] = lambda
     return out
 
 
-def slide_ranges(course: Course, deck: str, index: int, min_len: float = 6.0) -> list[dict]:
-    """Every video range where this slide was on screen, oldest first."""
+def deck_ranges(course: Course, deck: str, min_len: float = 6.0) -> dict[int, list[dict]]:
+    """For each slide of a deck, every video range where it was on screen, oldest first."""
     order = {v["id"]: i for i, v in enumerate(course.manifest()["videos"])}
-    out = [s for s in course.alignment()["segments"] if s["deck"] == deck and s["slide"] == index and s["end"] - s["start"] >= min_len]
-    return sorted(out, key=lambda s: (order.get(s["video"], 99), s["start"]))
+    out: dict[int, list[dict]] = {}
+    for s in sorted(course.alignment()["segments"], key=lambda s: (order.get(s["video"], 99), s["start"])):
+        if s["deck"] == deck and s["end"] - s["start"] >= min_len:
+            out.setdefault(s["slide"], []).append(s)
+    return out
+
+
+def slide_ranges(course: Course, deck: str, index: int, min_len: float = 6.0) -> list[dict]:
+    return deck_ranges(course, deck, min_len).get(index, [])
 
 
 def deck_coverage(course: Course, deck: str) -> dict:

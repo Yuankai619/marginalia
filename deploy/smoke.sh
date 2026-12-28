@@ -67,12 +67,22 @@ part 200 0 --cookie cookies
 part 401 1
 expect 401 "$base/api/recordings"
 expect 401 "$base/api/voiceprints"
-docker exec "$(state CURRENT)" python -c '
-import pathlib, tempfile
-from marginalia import reader
-out = pathlib.Path(tempfile.mkdtemp()) / "site"
-assert reader.install(out, "/demo/") and "\"/demo/assets/" in (out / "index.html").read_text()
-assert not any(b"__MARGINALIA" in p.read_bytes() for p in out.rglob("*") if p.is_file())'
+
+# The image has no Node.js, so the export job uses the reader built beforehand.
+version="$(curl --silent --cookie cookies "$base/api/courses/smoke/export" | sed 's/.*"version":"\([^"]*\)".*/\1/')"
+job="$(curl --silent --cookie cookies --header "Origin: $base" \
+  --json "{\"kind\":\"export\",\"options\":{\"base\":\"/demo/\",\"version\":\"$version\",\"videoUrls\":{}}}" \
+  "$base/api/courses/smoke/jobs" | sed 's/.*"id":"\([^"]*\)".*/\1/')"
+for _ in $(seq 40); do
+  [[ "$(curl --silent --cookie cookies "$base/api/jobs/$job")" != *'"finishedAt":"'* ]] || break
+  sleep 0.5
+done
+curl --silent --fail --cookie cookies --output site.zip "$base/api/courses/smoke/export/$job"
+python3 -c '
+import zipfile
+site = zipfile.ZipFile("site.zip")
+assert b"\"/demo/assets/" in site.read("index.html") and "data/courses.json" in site.namelist()
+assert not any(b"__MARGINALIA" in site.read(name) for name in site.namelist())'
 
 # The restart policy only counts an exit from inside, so end the server process rather than the container.
 docker exec "$(state CURRENT)" python -c '

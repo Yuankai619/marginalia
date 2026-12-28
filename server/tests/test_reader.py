@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from marginalia import reader
+from marginalia import reader, site_export
 
 
 def test_prebuilt_reader_is_moved_to_the_requested_address(tmp_path, monkeypatch):
@@ -27,3 +27,13 @@ def test_without_a_prebuilt_reader_the_caller_builds_one(tmp_path, monkeypatch, 
         monkeypatch.setenv("MARGINALIA_STATIC_DIST", value)
     assert not reader.install(tmp_path / "out", "/")
     assert not (tmp_path / "out").exists()
+
+
+def test_the_export_job_uses_the_prebuilt_reader(tmp_path, monkeypatch):
+    dist, out = tmp_path / "dist", tmp_path / "out"
+    dist.mkdir()
+    (dist / "index.html").write_text(f'<base href="{reader.BASE}">')
+    monkeypatch.setenv("MARGINALIA_STATIC_DIST", str(dist))
+    monkeypatch.setattr(site_export.shutil, "which", lambda _: None)  # as in the container: no Node.js
+    site_export._build_reader(out, "/os/", lambda *_: None)
+    assert (out / "index.html").read_text() == '<base href="/os/">'

@@ -124,7 +124,7 @@ function Figure({ src, alt }: { src: string; alt: string }) {
   const [failed, setFailed] = useState(false);
   if (failed)
     return (
-      <span className="inline-block rounded-[6px] border border-dashed border-border px-3 py-2 text-[12px] text-muted-foreground">
+      <span className="inline-block rounded-[6px] border border-dashed border-border px-3 py-2 text-[0.75rem] text-muted-foreground">
         圖片無法載入：{alt || src}
       </span>
     );

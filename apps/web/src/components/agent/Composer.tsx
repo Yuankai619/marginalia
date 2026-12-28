@@ -47,7 +47,7 @@ export function Composer({
   const canSend = !running && !disabled && value.trim().length > 0;
   useAutoGrow(textareaRef, value, 180);
   return (
-    <div className="relative z-10 shrink-0 bg-sidebar px-3 pt-1 pb-3">
+    <div className="relative z-10 shrink-0 bg-sidebar px-3 pt-1 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       <span
         aria-hidden
         className="pointer-events-none absolute inset-x-0 bottom-full h-5 bg-gradient-to-t from-sidebar to-transparent"
@@ -65,13 +65,18 @@ export function Composer({
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-            if (event.key === "Enter" && !event.shiftKey) {
+            // A phone keyboard has no Shift+Enter; there, Enter is a new line and the button sends.
+            if (
+              event.key === "Enter" &&
+              !event.shiftKey &&
+              !window.matchMedia("(pointer: coarse)").matches
+            ) {
               event.preventDefault();
               if (canSend) onSend();
             }
           }}
           placeholder={placeholder}
-          className="w-full resize-none bg-transparent px-3 pt-2.5 text-[13.5px] leading-[1.6] outline-none placeholder:text-muted-foreground/70 disabled:opacity-60"
+          className="w-full resize-none bg-transparent px-3 pt-2.5 text-[0.84375rem] leading-[1.6] outline-none placeholder:text-muted-foreground disabled:opacity-60"
         />
         <div className="flex items-center justify-between gap-2 px-2 pb-2">
           <Segmented
@@ -89,7 +94,7 @@ export function Composer({
             <Button
               size="icon-sm"
               variant="outline"
-              aria-label="停止"
+              aria-label="停止回覆"
               title="停止回覆"
               onClick={onStop}
             >
@@ -108,7 +113,7 @@ export function Composer({
           )}
         </div>
       </div>
-      <p className="mt-1.5 px-1 text-[11px] text-muted-foreground/80">
+      <p className="mt-1.5 px-1 text-[0.75rem] text-muted-foreground pointer-coarse:hidden">
         Enter 送出，Shift＋Enter 換行
       </p>
     </div>
@@ -127,15 +132,15 @@ export function ContextChip({
   return (
     <span
       title={title}
-      className="inline-flex h-6 max-w-full min-w-0 items-center gap-1 rounded-[5px] border border-hairline bg-muted/60 pr-1 pl-1.5 text-[11.5px] text-muted-foreground"
+      className="inline-flex h-6 max-w-full pointer-coarse:h-9 min-w-0 items-center gap-1 rounded-[5px] border border-hairline bg-muted/60 pr-1 pl-1.5 text-[0.75rem] text-muted-foreground"
     >
       <span className="min-w-0 truncate">{children}</span>
       {onRemove && (
         <button
           type="button"
           onClick={onRemove}
-          aria-label="移除"
-          className="grid size-4 shrink-0 place-items-center rounded-[3px] hover:bg-foreground/10 hover:text-foreground"
+          aria-label="移除這段內容"
+          className="grid size-4 pointer-coarse:size-9 shrink-0 place-items-center rounded-[3px] hover:bg-foreground/10 hover:text-foreground"
         >
           <X className="size-3" />
         </button>

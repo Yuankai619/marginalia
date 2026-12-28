@@ -13,7 +13,7 @@ from collections.abc import Callable
 from ..jobs import JobError
 from ..notes import notefile
 from ..notes.rules import normalize_links
-from ..store import Course, unlink_output
+from ..store import Course, unlink_output, write_text
 from . import context, handout, past, quiz, schema
 from .context import Engine, PastQuestion, Section
 from .grade import normalize
@@ -58,24 +58,39 @@ def _past_question(p: PastQuestion) -> dict:
             "topic": f"考古題 {p.number}".strip()}  # fmt: skip
 
 
-def write_sections(exam: Exam, sections: list[Section], decks: dict[str, int], force: bool) -> str:
-    """Replace the handout unless the user edited any section meanwhile. Returns `written` or `kept`."""
-    existing = exam.section_numbers()
-    edited = {n for n in existing if (s := exam.section(n)) is not None and notefile.protected(s[0])}
-    if edited and not force:
-        return "kept"
-    for n, section in enumerate(sections, 1):
-        path = exam.section_path(n)
-        meta = {"section": n, "title": section.title, "status": "generated",
-                "sources": [f"{d}#{i}" for d, i in section.sources if 1 <= i <= decks.get(d, 0)],
-                "updatedAt": notefile.now()}  # fmt: skip
-        body = fix_images(normalize_links(section.markdown), exam, decks)
-        if not notefile.commit(path, meta, body, notefile.version(path), force=force):
-            raise ExamError(f"第 {n} 節在產生期間被修改，已保留你的版本")
-    for n in existing:
-        if n > len(sections) and n not in edited:
-            unlink_output(exam.section_path(n))
+def handout_versions(exam: Exam) -> dict[int, str | None]:
+    return {n: notefile.version(exam.section_path(n)) for n in exam.section_numbers()}
+
+
+def write_sections(exam: Exam, sections: list[Section], decks: dict[str, int], force: bool,
+                   started: dict[int, str | None]) -> str:  # fmt: skip
+    """Replace the whole handout in one step. Returns `written`, `edited` (the user's own sections are not replaced
+    without `force`) or `changed` (something was saved since the job `started`, which `force` never covers: the user
+    agreed to lose what they saw then). In both of those nothing is touched, including sections there would be no
+    replacement for."""
+    first = exam.section_path(1)
+    with notefile.locked(first):  # the lock saves take: all sections share a folder
+        existing = handout_versions(exam)
+        if existing != started:
+            return "changed"
+        if not force and any(notefile.protected(s[0]) for n in existing if (s := exam.section(n)) is not None):
+            return "edited"
+        for n, section in enumerate(sections, 1):
+            meta = {"section": n, "title": section.title, "status": "generated",
+                    "sources": [f"{d}#{i}" for d, i in section.sources if 1 <= i <= decks.get(d, 0)],
+                    "decks": sorted(decks), "updatedAt": notefile.now()}  # fmt: skip
+            body = fix_images(normalize_links(section.markdown), exam, decks)
+            write_text(exam.section_path(n), notefile.dump(meta, body))
+        for n in existing:
+            if n > len(sections):
+                unlink_output(exam.section_path(n))
     return "written"
+
+
+KEPT = {
+    "edited": "講義已有你編輯過的段落，未覆寫",
+    "changed": "產生期間講義有新的修改，已保留現在的版本，這次產生的講義沒有寫入",
+}
 
 
 def clean_quiz(exam: Exam, raw: list[dict], past_questions: list[PastQuestion], decks: dict[str, int]) -> tuple[list[dict], int]:
@@ -126,11 +141,13 @@ async def agenerate(course: Course, exam_id: str, *, parts: list[str] | None = N
         return update
 
     async def make_handout() -> str:
+        started = await asyncio.to_thread(handout_versions, exam)
         sections = await handout.write_handout(ctx, report("handout"))
         if not sections:
             raise ExamError("模型沒有寫出任何講義段落")
-        if write_sections(exam, sections, decks, force) == "kept":
-            return "講義已有你編輯過的段落，未覆寫"
+        outcome = await asyncio.to_thread(write_sections, exam, sections, decks, force, started)
+        if outcome in KEPT:
+            return KEPT[outcome]
         return f"講義 {len(sections)} 節"
 
     async def make_quiz() -> str:
@@ -140,7 +157,7 @@ async def agenerate(course: Course, exam_id: str, *, parts: list[str] | None = N
         questions, dropped = clean_quiz(exam, raw, past_questions, decks)
         if not questions:
             raise ExamError("模型沒有產生任何有效題目")
-        exam.save_quiz(questions)
+        exam.save_quiz(questions, list(decks))
         return f"題目 {len(questions)} 題" + (f"（略過 {dropped} 題格式不符）" if dropped else "")
 
     jobs = [make_handout() if part == "handout" else make_quiz() for part in parts]

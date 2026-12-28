@@ -171,6 +171,6 @@ def test_parallel_uploads_cannot_claim_the_same_space(low_disk):
 @pytest.mark.parametrize("field", ["files", "files[]"])
 def test_upload_accepts_both_field_names(course, field):
     client = TestClient(create_app(JobRunner()))
-    response = client.post(f"/api/courses/{course.id}/upload", files=[(field, ("a.bin", b"1")), (field, ("b.bin", b"2"))])
-    assert response.json()["saved"] == ["materials/a.bin", "materials/b.bin"]
+    response = client.post(f"/api/courses/{course.id}/upload", files=[(field, ("a.pdf", b"1")), (field, ("b.pdf", b"2"))])
+    assert response.json()["saved"] == ["materials/a.pdf", "materials/b.pdf"]
     assert client.post(f"/api/courses/{course.id}/upload", data={"folder": "x"}).status_code == 422

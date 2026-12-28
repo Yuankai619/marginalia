@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from .. import activity
 from ..store import path_lock
 from . import analyze, library, publish, store
 
@@ -75,7 +76,7 @@ def router(jobs) -> APIRouter:
 
     @api.post("/recordings")
     def create(body: Create, x_recording_writer: Annotated[str, Header()]):
-        with store.lock:
+        with activity.hold(body.course) if body.course else nullcontext(), store.lock:
             return store.describe(
                 store.create(
                     body.course,
@@ -160,12 +161,14 @@ def router(jobs) -> APIRouter:
                     raise HTTPException(409, "分段數量不符，請先完成上傳")
                 if record["state"] in ("processing", "ready"):
                     return record
-                course = store.course(record["course"])
-                record.update(state="processing", job=None)
-                store.save(record)
-            job = await jobs.create(course, "recording", recording=rid)
-            record["job"] = job["id"]
-            store.save(record)
+            # From here to the queued job, which keeps the course from being deleted by itself.
+            with activity.hold(record["course"]):
+                with store.lock:
+                    course = store.course(record["course"])
+                    record.update(state="processing", job=None)
+                    store.save(record)
+                job = await jobs.create(course, "recording", recording=rid)
+                store.update(record, job=job["id"])
             return record
 
     @api.patch("/recordings/{rid}")

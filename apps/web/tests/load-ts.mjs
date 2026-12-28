@@ -17,7 +17,8 @@ async function url(name) {
   return result;
 }
 
-/** Imports a module from src/lib; type-only imports are erased and sibling imports are inlined. */
-export async function load(name) {
-  return import(await url(name));
+/** Imports a module from src/lib; type-only imports are erased and sibling imports are inlined.
+ * `instance` asks for a separate copy of the module, as another browser tab would have. */
+export async function load(name, instance = "") {
+  return import(`${await url(name)}${instance && `#${instance}`}`);
 }

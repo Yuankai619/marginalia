@@ -71,10 +71,15 @@ def _deck_text(deck: dict, slides: list[dict], full: bool) -> str:
     return "\n".join(lines)
 
 
+def _decks(course: Course, current_deck: str | None) -> list[dict]:
+    """What the student may be told about: visible decks, and the one they have open."""
+    visible = {d["id"] for d in course.visible_decks()} | {current_deck}
+    return [d for d in course.manifest()["decks"] if d["id"] in visible]
+
+
 def course_outline(course: Course, current_deck: str | None = None, limit: int = PROMPT_CHARS) -> str:
     """Every visible deck's slide text; past `limit`, titles only except the current deck."""
-    hidden = set(course.info().get("hiddenDecks", []))
-    decks = [d for d in course.manifest()["decks"] if d["id"] not in hidden or d["id"] == current_deck]
+    decks = _decks(course, current_deck)
     slides = {d["id"]: course.slides(d["id"]) for d in decks}
     full = "\n\n".join(_deck_text(d, slides[d["id"]], True) for d in decks)
     if len(full) <= limit:
@@ -85,11 +90,8 @@ def course_outline(course: Course, current_deck: str | None = None, limit: int =
 
 def _course_material(course: Course, current_deck: str | None, limit: int) -> str:
     """Preload readable material too: Codex cannot retrieve omitted files with tools."""
-    hidden = set(course.info().get("hiddenDecks", []))
     documents = []
-    for deck in course.manifest()["decks"]:
-        if deck["id"] in hidden and deck["id"] != current_deck:
-            continue
+    for deck in _decks(course, current_deck):
         for slide in course.slides(deck["id"]):
             note = notefile.read(course.note_path(deck["id"], slide["index"]))
             documents.append("\n".join([

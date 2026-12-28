@@ -9,6 +9,7 @@ import {
 import { useState } from "react";
 import { Markdown, type NoteSource } from "@/components/Markdown";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/states";
 import {
   checkSummary,
@@ -20,14 +21,22 @@ import {
 import type { VideoTime } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const CHECKS_INTRO =
-  "三位 AI 檢查員會對照投影片和老師的講解看這頁筆記：內容對不對、沒有基礎的人讀不讀得懂、有沒有漏掉老師講的重點。發現問題會自動改好筆記，改不好的才留給你。";
+const WHAT =
+  "AI 會對照投影片和老師的講解，看內容對不對、好不好懂、有沒有漏掉重點，能改的直接改好。";
 
 type Props = {
   view: ReviewView | null;
   source: NoteSource;
   onTime: (target: VideoTime) => void;
   canPlay: (video: string) => boolean;
+};
+type CheckProps = Props & {
+  /** False on a page without a note: there is nothing to check. */
+  hasNote: boolean;
+  /** The user wrote this note, so a check reports problems but leaves the text alone. */
+  edited: boolean;
+  busy: boolean;
+  onCheck: () => void;
 };
 
 function FindingCard({
@@ -50,7 +59,7 @@ function FindingCard({
       )}
     >
       <header className="flex flex-wrap items-center gap-1.5">
-        <span className="text-[12.5px] font-medium" title={reviewer.role}>
+        <span className="text-[0.78125rem] font-medium" title={reviewer.role}>
           {reviewer.name}
         </span>
         {!muted && <Badge tone={severity.tone}>{severity.label}</Badge>}
@@ -61,7 +70,7 @@ function FindingCard({
           <Markdown
             markdown={finding.quote}
             variant="inline"
-            className="text-[12.5px] text-muted-foreground"
+            className="text-[0.78125rem] text-muted-foreground"
             {...props}
           />
         </blockquote>
@@ -70,7 +79,7 @@ function FindingCard({
         <Markdown
           markdown={finding.problem}
           variant="inline"
-          className="text-[13px]"
+          className="text-[0.8125rem]"
           {...props}
         />
         {finding.fix && (
@@ -82,7 +91,7 @@ function FindingCard({
             <Markdown
               markdown={finding.fix}
               variant="inline"
-              className="text-[13px] text-muted-foreground"
+              className="text-[0.8125rem] text-muted-foreground"
               {...props}
             />
           </div>
@@ -123,8 +132,8 @@ function Group({
           )}
           aria-hidden
         />
-        <span className="text-[13px] font-medium">{title}</span>
-        <span className="text-[12px] text-muted-foreground">{hint}</span>
+        <span className="text-[0.8125rem] font-medium">{title}</span>
+        <span className="text-[0.75rem] text-muted-foreground">{hint}</span>
       </button>
       {open && (
         <div className="mt-2 grid gap-2">
@@ -142,42 +151,45 @@ function Group({
   );
 }
 
-export function NoteChecks({ view, ...props }: Props) {
-  const intro = (
-    <p className="flex gap-2 rounded-[8px] bg-muted/60 px-3 py-2.5 text-[12.5px] leading-relaxed text-muted-foreground">
-      <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-      {CHECKS_INTRO}
-    </p>
+export function NoteChecks({
+  view,
+  hasNote,
+  edited,
+  busy,
+  onCheck,
+  ...props
+}: CheckProps) {
+  const check = (label: string) => (
+    <Button variant="outline" size="sm" disabled={busy} onClick={onCheck}>
+      <ClipboardCheck /> {busy ? "處理中…" : label}
+    </Button>
   );
-  if (!view)
+  if (!hasNote)
     return (
-      <div className="grid gap-4">
-        {intro}
-        <EmptyState
-          icon={ClipboardCheck}
-          title="這頁還沒做過筆記檢查"
-          description="產生筆記時會自動檢查；也可以在 AI 助教選「檢查筆記」請它看一遍。"
-          className="py-10"
-        />
-      </div>
+      <EmptyState
+        icon={ClipboardCheck}
+        title="這頁還沒有筆記可以檢查"
+        className="py-10"
+      />
     );
-  if (view.stale)
+  if (!view || view.stale)
     return (
-      <div className="grid gap-4">
-        {intro}
-        <EmptyState
-          icon={ClipboardCheck}
-          title="筆記在檢查之後改過了"
-          description="之前的檢查意見對應的是舊版內容，所以先不顯示。下次產生或重新檢查筆記時會再檢查一次。"
-          className="py-10"
-        />
-      </div>
+      <EmptyState
+        icon={ClipboardCheck}
+        title={view ? "筆記在上次檢查之後改過了" : "這頁還沒檢查過"}
+        description={
+          edited
+            ? "AI 會對照投影片和老師的講解找出問題。你改過的筆記只會列出意見，不會被動到。"
+            : WHAT
+        }
+        action={check(view ? "重新檢查這頁" : "檢查這頁筆記")}
+        className="py-10"
+      />
     );
   const summary = checkSummary(view);
   const warning = summary.tone === "warning";
   return (
     <div className="grid gap-4">
-      {intro}
       <div
         className={cn(
           "flex items-start gap-2.5 rounded-[8px] border px-3.5 py-3",
@@ -194,15 +206,15 @@ export function NoteChecks({ view, ...props }: Props) {
             aria-hidden
           />
         )}
-        <div className="min-w-0 text-[13px] leading-relaxed">
+        <div className="min-w-0 text-[0.8125rem] leading-relaxed">
           <p className="font-medium">{summary.title}</p>
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-[0.75rem] text-muted-foreground">
             {view.reviewedAt &&
               `檢查於 ${new Date(view.reviewedAt).toLocaleString("zh-TW", { dateStyle: "medium", timeStyle: "short" })}`}
-            {view.failed.length > 0 &&
-              "・下次產生或重新檢查筆記時會再跑一次，下面的意見可能不完整"}
+            {view.failed.length > 0 && "。下面的意見可能不完整"}
           </p>
         </div>
+        <span className="ml-auto">{check("重新檢查")}</span>
       </div>
       {view.open.length > 0 && (
         <div className="grid gap-2">
@@ -217,7 +229,7 @@ export function NoteChecks({ view, ...props }: Props) {
       )}
       <Group
         title={`已自動修正 ${view.fixed.length} 項`}
-        hint="檢查員指出、修訂筆記時已處理的地方"
+        hint="筆記已經改好"
         items={view.fixed}
         defaultOpen={false}
         muted
@@ -225,7 +237,7 @@ export function NoteChecks({ view, ...props }: Props) {
       />
       <Group
         title={`小建議 ${view.suggestions.length} 項`}
-        hint="不影響理解，沒有自動修改"
+        hint="不影響理解，筆記沒有改"
         items={view.suggestions}
         defaultOpen={false}
         {...props}

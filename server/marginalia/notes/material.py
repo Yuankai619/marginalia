@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..align import slide_ranges
-from ..store import Course, read_json, slide_name
+from ..store import Course, slide_name
 
 MIN_RANGE = 6.0  # on-screen stretches shorter than this are usually alignment flicker
 PAD = 5.0  # seconds of transcript kept around each on-screen range; teachers often start a point just before flipping
@@ -36,7 +36,7 @@ def load_transcript(course: Course, video: str) -> tuple[list[dict], bool]:
     full = course.transcript(video)
     if full:
         return full.get("segments", []), False
-    part = read_json(course.video_dir(video) / "transcript.partial.json") or {}
+    part = course.partial_transcript(video) or {}
     return part.get("segments", []), True
 
 

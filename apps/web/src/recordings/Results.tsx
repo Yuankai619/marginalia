@@ -1,13 +1,20 @@
-import { Fingerprint, Play } from "lucide-react";
+import { CircleAlert, Fingerprint, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import { AppShell } from "@/components/AppShell";
-import { Button } from "@/components/ui/button";
-import { LoadingState } from "@/components/ui/states";
+import { Button, ButtonLink } from "@/components/ui/button";
+import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import type { Job } from "@/lib/types";
+import { useTitle } from "@/lib/use-title";
 import { errorMessage } from "@/lib/utils";
 import { formatTime } from "@/lib/video";
-import { type Recording, type Result, request, sessionPath } from "./api";
+import {
+  processAgain,
+  type Recording,
+  type Result,
+  request,
+  sessionPath,
+} from "./api";
 import { EditRecording, EditSpeaker } from "./Edits";
 
 const reasons = {
@@ -112,17 +119,21 @@ function Report({
                     </span>
                   )}
                   {s.match === "automatic" && (
-                    <p className="mt-1 text-[13px] text-brand">聲紋自動辨識</p>
+                    <p className="mt-1 text-[0.8125rem] text-brand">
+                      聲紋自動辨識
+                    </p>
                   )}
                   {s.match === "uncertain" && (
-                    <p className="mt-1 break-words text-[13px]">
+                    <p className="mt-1 break-words text-[0.8125rem]">
                       {s.suggestion
                         ? `可能是「${s.suggestion}」，請確認`
                         : "聲紋比對不確定"}
                     </p>
                   )}
                   {s.match === "manual" && s.voiceprint && (
-                    <p className="mt-1 text-[13px] text-brand">已儲存聲紋</p>
+                    <p className="mt-1 text-[0.8125rem] text-brand">
+                      已儲存聲紋
+                    </p>
                   )}
                 </div>
                 <EditSpeaker
@@ -141,7 +152,7 @@ function Report({
           <select
             value={speaker}
             aria-label="篩選說話者"
-            className="max-w-52 rounded-md border border-border bg-card px-2 py-1 text-sm"
+            className="max-w-52 rounded-md border border-border bg-card px-2 py-1 text-sm pointer-coarse:h-11"
             onChange={(e) => {
               setSpeaker(e.target.value);
               setLimit(150);
@@ -174,12 +185,12 @@ function Report({
                 {formatTime(line.start)}
               </Button>
               <div className="min-w-0 break-words">
-                <p className="my-1 text-[13px] font-medium">
+                <p className="my-1 text-[0.8125rem] font-medium">
                   {line.uncertain
                     ? `不確定（${reasons[line.uncertain]}）`
                     : names.get(line.speaker ?? "")}
                 </p>
-                <p className="text-[15px] leading-7">{line.text}</p>
+                <p className="text-[0.9375rem] leading-7">{line.text}</p>
               </div>
             </li>
           ))}
@@ -205,6 +216,7 @@ export default function Results() {
   const [result, setResult] = useState<Result | null>(null);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
+  useTitle(recording?.title ?? "錄製結果");
   const reload = useCallback(() => setVersion((x) => x + 1), []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: version restarts polling after edits or retries.
   useEffect(() => {
@@ -238,11 +250,7 @@ export default function Results() {
   }, [id, version]);
   async function retry() {
     try {
-      setRecording(
-        await request<Recording>(`${sessionPath(id)}/finish`, "POST", {
-          chunks: recording?.nextChunk,
-        }),
-      );
+      setRecording(await processAgain(id));
       reload();
     } catch (e) {
       setError(errorMessage(e));
@@ -252,13 +260,13 @@ export default function Results() {
     <AppShell
       crumbs={[{ label: "錄製", to: "/record" }, { label: "錄製結果" }]}
       actions={
-        <Button variant="outline" render={<Link to="/voiceprints" />}>
+        <ButtonLink variant="outline" to="/voiceprints">
           <Fingerprint />
           聲紋庫
-        </Button>
+        </ButtonLink>
       }
     >
-      <main className="mx-auto grid w-full max-w-5xl gap-7 px-4 py-8 sm:px-6">
+      <div className="mx-auto grid w-full max-w-5xl gap-7 px-4 py-8 sm:px-6">
         {recording && (
           <header className="flex flex-wrap items-center justify-between gap-3">
             <h1 className="min-w-0 text-2xl font-semibold break-words">
@@ -268,24 +276,25 @@ export default function Results() {
               {recording.state === "ready" && result && (
                 <EditRecording recording={recording} reload={reload} />
               )}
-              <Button
+              <ButtonLink
                 size="sm"
-                render={
-                  <Link to={`/c/${encodeURIComponent(recording.course)}`} />
-                }
+                to={`/c/${encodeURIComponent(recording.course)}`}
               >
                 前往課程
-              </Button>
+              </ButtonLink>
             </div>
           </header>
         )}
         {!recording && !error ? (
           <LoadingState />
         ) : error ? (
-          <div role="alert" className="space-y-4">
-            <p>{error}</p>
-            <Button onClick={reload}>重新載入</Button>
-          </div>
+          <EmptyState
+            tone="error"
+            icon={CircleAlert}
+            title="讀不到這次錄製"
+            description={error}
+            action={<RetryButton onClick={reload} />}
+          />
         ) : recording?.state === "failed" ? (
           <div role="alert" className="grid justify-items-start gap-4">
             {recording.mediaUrl && (
@@ -301,7 +310,10 @@ export default function Results() {
             <Button onClick={retry}>重新處理</Button>
           </div>
         ) : recording?.state === "recording" ? (
-          <Link to="/record">前往錄製紀錄復原</Link>
+          <div className="grid justify-items-start gap-4 text-sm">
+            <p>這次錄製還沒有結束，或中途中斷了。</p>
+            <ButtonLink to="/record">前往錄製紀錄復原</ButtonLink>
+          </div>
         ) : recording?.state === "ready" && result ? (
           <Report recording={recording} result={result} update={setResult} />
         ) : (
@@ -315,7 +327,7 @@ export default function Results() {
             <p>可先關閉此頁，稍後從錄製紀錄查看。</p>
           </div>
         )}
-      </main>
+      </div>
     </AppShell>
   );
 }

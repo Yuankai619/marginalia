@@ -1,9 +1,10 @@
 // Adapted from open-slide's agent/connect-view.tsx (MIT, Copyright (c) 2026 Yiwei Ho).
-import { Check, RotateCw, Terminal } from "lucide-react";
-import { useState } from "react";
+import { Check, Copy, RotateCw } from "lucide-react";
+import { useEffect, useState } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import type { Account } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 import { PROVIDER_NAME, ProviderLogo } from "./ProviderLogo";
 
 const LOGIN: Record<Account["provider"], string> = {
@@ -21,6 +22,12 @@ export function ConnectView({
   onRefresh: () => Promise<void>;
 }) {
   const [checking, setChecking] = useState(false);
+  // Coming back from the terminal: see the new login without having to press anything.
+  useEffect(() => {
+    const check = () => void onRefresh();
+    window.addEventListener("focus", check);
+    return () => window.removeEventListener("focus", check);
+  }, [onRefresh]);
   const none = !accounts.some((account) => account.loggedIn);
   const providers: Account[] = accounts.length
     ? accounts
@@ -35,16 +42,15 @@ export function ConnectView({
   return (
     <div className="flex flex-col gap-4 px-4 py-5">
       <div>
-        <h2 className="text-[15px] font-semibold">
-          {none ? "先連上你的 AI 帳號" : "帳號連線"}
+        <h2 className="text-[0.9375rem] font-semibold">
+          {none ? "連上你的 AI 帳號" : "帳號連線"}
         </h2>
-        <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
-          助教用的是這台電腦上已登入的 Claude Code 或 Codex，不需要 API
-          金鑰，費用算在你自己的訂閱方案裡。在終端機登入後按「重新檢查」。
+        <p className="mt-1.5 text-[0.78125rem] leading-relaxed text-muted-foreground">
+          用這台電腦上登入的帳號，費用算在你自己的訂閱方案裡。
         </p>
       </div>
       {error && (
-        <p className="rounded-[6px] bg-destructive/8 px-3 py-2 text-[12.5px] text-destructive">
+        <p className="rounded-[6px] bg-destructive/8 px-3 py-2 text-[0.78125rem] text-destructive">
           讀取帳號失敗：{error}
         </p>
       )}
@@ -56,14 +62,14 @@ export function ConnectView({
           >
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <p className="flex items-center gap-1.5 text-[13px] font-semibold">
+                <p className="flex items-center gap-1.5 text-[0.8125rem] font-semibold">
                   <ProviderLogo
                     provider={account.provider}
                     className="size-3.5 shrink-0"
                   />
                   {PROVIDER_NAME[account.provider]}
                 </p>
-                <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                <p className="mt-0.5 truncate text-[0.75rem] text-muted-foreground">
                   {account.provider === "claude"
                     ? account.plan
                       ? `${account.plan} 方案`
@@ -73,7 +79,7 @@ export function ConnectView({
               </div>
               <span
                 className={cn(
-                  "inline-flex shrink-0 items-center gap-1 rounded-[5px] px-2 py-1 text-[11.5px] font-medium",
+                  "inline-flex shrink-0 items-center gap-1 rounded-[5px] px-2 py-1 text-[0.75rem] font-medium",
                   account.loggedIn
                     ? "bg-success/12 text-success"
                     : "bg-muted text-muted-foreground",
@@ -85,15 +91,31 @@ export function ConnectView({
             </div>
             {!account.loggedIn && (
               <div className="mt-2.5 flex flex-col gap-1.5">
-                <p className="flex items-center gap-1 text-[11.5px] text-muted-foreground">
-                  <Terminal className="size-3" aria-hidden />
+                <p className="text-[0.75rem] text-muted-foreground">
                   {account.loginCommand
-                    ? "在伺服器的安裝資料夾執行："
-                    : "在終端機執行："}
+                    ? "登入伺服器，在安裝資料夾貼上這行並照著登入："
+                    : "打開終端機，貼上這行並照著登入："}
                 </p>
-                <code className="block overflow-x-auto rounded-[5px] bg-muted px-2 py-1.5 font-mono text-[11.5px] whitespace-nowrap select-all">
-                  {account.loginCommand ?? LOGIN[account.provider]}
-                </code>
+                <div className="flex items-center gap-1.5">
+                  <code className="block min-w-0 flex-1 overflow-x-auto rounded-[5px] bg-muted px-2 py-1.5 font-mono text-[0.75rem] whitespace-nowrap select-all">
+                    {account.loginCommand ?? LOGIN[account.provider]}
+                  </code>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() =>
+                      void copyText(
+                        account.loginCommand ?? LOGIN[account.provider],
+                      ).then((ok) =>
+                        ok
+                          ? toast.success("已複製")
+                          : toast.error("無法複製，請直接選取文字"),
+                      )
+                    }
+                  >
+                    <Copy /> 複製
+                  </Button>
+                </div>
               </div>
             )}
           </li>
@@ -113,7 +135,8 @@ export function ConnectView({
           }
         }}
       >
-        <RotateCw className={cn(checking && "animate-spin")} /> 重新檢查
+        <RotateCw className={cn(checking && "animate-spin")} />{" "}
+        {checking ? "檢查中…" : "重新檢查"}
       </Button>
     </div>
   );
