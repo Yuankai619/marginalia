@@ -54,8 +54,23 @@ jobs:
           path: apps/web/dist-reader
           if-no-files-found: error
 
+  # A synthetic conversation for trying the packed backends. Made anew each time: no recording is in the repository.
+  speech:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - run: uv run --no-project --python 3.12 --with piper-tts==1.9.2 apps/desktop/release/speech.py speech.wav
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: speech
+          path: speech.wav
+          if-no-files-found: error
+
   build:
-    needs: [version, reader]
+    needs: [version, reader, speech]
     strategy:
       # One system that cannot be built does not take the others with it.
       fail-fast: false
@@ -164,6 +179,15 @@ jobs:
             dist/*.zip
           if-no-files-found: error
           compression-level: 0
+      # After the upload, so that a package that fails here can be looked at. A draft needs this job to pass.
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: speech
+      - name: Record and transcribe with the packed backend
+        shell: bash
+        run: >-
+          uv run --no-project --python 3.12 --with imageio-ffmpeg==0.8.0
+          apps/desktop/release/try_recording.py dist/*.tar.gz speech.wav
 
   draft:
     if: github.event_name == 'push' && github.ref_type == 'tag'
