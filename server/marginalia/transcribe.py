@@ -60,7 +60,7 @@ def load_model(name: str, device: str = "auto"):
         )  # fmt: skip
     except FileNotFoundError as exc:
         if pinned:
-            raise RuntimeError("The speech model is missing. Run ./marginalia.sh repair on the server") from exc
+            raise RuntimeError("The speech model is missing. Run ./marginalia.sh update on the server") from exc
         raise
 
 

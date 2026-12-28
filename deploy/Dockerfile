@@ -29,10 +29,11 @@ COPY --from=server /app/server/.venv /app/server/.venv
 RUN ln -s /app/server/.venv/lib/python3.12/site-packages/claude_agent_sdk/_bundled/claude /usr/local/bin/claude \
     && mkdir /data && chmod 0777 /data
 # Our own code comes last, so keeping the previous version for a rollback costs a few MB, not a second image.
-COPY --from=web /src/apps/web/dist /app/web
-COPY --from=web /src/apps/web/dist-static /app/web-static
-COPY deploy/healthcheck.py deploy/fetch_models.py /app/
-COPY server/marginalia /app/server/marginalia
+# Readable for any user, whatever the modes in the checkout: the service does not run as root.
+COPY --chmod=u=rwX,go=rX --from=web /src/apps/web/dist /app/web
+COPY --chmod=u=rwX,go=rX --from=web /src/apps/web/dist-static /app/web-static
+COPY --chmod=u=rwX,go=rX deploy/healthcheck.py deploy/fetch_models.py /app/
+COPY --chmod=u=rwX,go=rX server/marginalia /app/server/marginalia
 ENV PATH=/app/server/.venv/bin:$PATH \
     PYTHONPATH=/app/server \
     PYTHONDONTWRITEBYTECODE=1 \

@@ -52,7 +52,7 @@ def weights(name: str) -> Path:
             if hashlib.file_digest(f, "sha256").hexdigest() == expected:
                 return path
     if not config.MODEL_DOWNLOADS:
-        raise Missing("伺服器缺少說話者模型，請在伺服器執行 ./marginalia.sh repair")
+        raise Missing("伺服器缺少說話者模型，請在伺服器執行 ./marginalia.sh update")
     digest = hashlib.sha256()
     with (
         urllib.request.urlopen(url, timeout=60) as source,

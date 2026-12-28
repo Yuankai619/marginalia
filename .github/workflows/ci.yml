@@ -50,9 +50,11 @@ jobs:
       - name: Lint scripts
         run: shellcheck deploy/*.sh
       - name: Build image
-        run: docker build --file deploy/Dockerfile --tag marginalia:ci .
+        run: |
+          chmod -R go= apps deploy server # as in a checkout made with umask 077
+          echo "IMAGE=$(deploy/build.sh)" >> "$GITHUB_ENV"
       - name: Smoke test
-        run: deploy/smoke.sh marginalia:ci
+        run: deploy/smoke.sh "$IMAGE"
 
   web:
     runs-on: ubuntu-latest

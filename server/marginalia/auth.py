@@ -38,7 +38,7 @@ MAX_FAILURES = 10
 FAILURE_WINDOW = 5 * 60
 MAX_LOGIN_BODY = 4096
 MIN_PASSWORD = 16
-UNLOCK_SECONDS = 10 * 60  # how long a local unlock lasts (deploy/marginalia.sh unlock)
+UNLOCK_SECONDS = 10 * 60  # how long a local unlock lasts
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 # Every login arrives through the same tunnel or proxy address, so failures are counted for the whole service.

@@ -1,6 +1,6 @@
 """Download the pinned speech and speaker models and check every file against its known SHA-256.
 
-Runs in a one-off container during setup, repair and before an update; the server itself never downloads a model. When
+Runs in a one-off container during setup and before an update; the server itself never downloads a model. When
 the files are already there this needs no network, only the time to read them. A wrong file is reported and left alone:
 the entries of a model cache are links, and what they lead to may belong to another cache.
 """
@@ -44,7 +44,7 @@ for name, expected in FILES.items():
     with path.open("rb") as file:
         actual = hashlib.file_digest(file, "sha256").hexdigest()
     if actual != expected:
-        raise SystemExit(f"{path} is not the expected file. Move models/hub away and run ./marginalia.sh repair")
+        raise SystemExit(f"{path} is not the expected file. Move models/hub away and run ./marginalia.sh update")
 config.MODEL_DOWNLOADS = True
 for name in models._MODELS:
     models.weights(name)  # downloads a missing or damaged file, and refuses a wrong one

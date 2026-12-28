@@ -109,7 +109,7 @@ def test_the_server_never_downloads_a_model_when_deployed(course, tmp_path, monk
     monkeypatch.setattr(models.urllib.request, "urlopen", lambda *_, **__: pytest.fail("tried to download"))
     (tmp_path / "campplus.onnx").write_text("damaged")
     for name in models._MODELS:
-        with pytest.raises(models.Missing, match="repair"):
+        with pytest.raises(models.Missing, match="marginalia.sh update"):
             models.weights(name)
     assert (tmp_path / "campplus.onnx").read_text() == "damaged"
 
@@ -121,7 +121,7 @@ def test_the_server_never_downloads_a_model_when_deployed(course, tmp_path, monk
     monkeypatch.setattr(analyze, "publish", lambda *_: "a")
     monkeypatch.setattr(analyze, "samples", silence)
     models.session.cache_clear()
-    with pytest.raises(JobError, match="repair"):
+    with pytest.raises(JobError, match="marginalia.sh update"):
         analyze.process(course, "0" * 32, lambda *_: None)
 
 

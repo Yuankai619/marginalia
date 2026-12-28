@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import tarfile
@@ -15,70 +17,38 @@ import pytest
 
 DEPLOY = Path(os.environ.get("MARGINALIA_DEPLOY_DIR") or Path(__file__).resolve().parents[2] / "deploy")
 FAKE = Path(__file__).with_name("fake_docker.py")
-WORKING_DIR = "com.docker.compose.project.working_dir"
-TEMPLATE = {}
-TAGS = ("a", "b", "c", "d", "broken", "z")
-CHANGING = ["start", "stop", "restart", "rollback", "backup", "new-password", "repair", "remove"]
-CHANGING = [[name] for name in CHANGING] + [["setup", "marginalia:a"], ["update", "marginalia:b"], ["claim"]]
+A, B, C, BROKEN = (f"sha256:{digit * 64}" for digit in "abcf")
+CHANGING = [["start"], ["stop"], ["rollback"], ["backup"], ["new-password"], ["update"], ["update", B], ["setup", B]]
 
 
 class Install:
-    """A directory with the script in it, installed with version z and then updated to version a."""
+    """A directory with the script in it and version A installed."""
 
-    def __init__(self, base: Path, name: str = "install", ready: bool = True, **settings) -> None:
+    def __init__(self, base: Path, name: str = "install", ready: bool = True) -> None:
         self.dir = base / name
         self.docker = base / "docker"
         self.dir.mkdir()
-        for file in ("marginalia.sh", "compose.yaml", "compose.gpu.yaml"):
-            shutil.copy(DEPLOY / file, self.dir)
-        self.write_env(MARGINALIA_GPU=0, MARGINALIA_PORT=18999, **settings)
+        shutil.copy(DEPLOY / "marginalia.sh", self.dir)
+        (self.dir / "gpu-requirements.txt").write_text("cublas==1\n")
+        self.set(".env", MARGINALIA_GPU=0, MARGINALIA_PORT=18999, MARGINALIA_UPDATE_FREE_GB=0)
         if not self.docker.exists():
             (self.docker / "bin").mkdir(parents=True)
             (self.docker / "bin" / "docker").symlink_to(FAKE)
-            (self.docker / "log").touch()
-            images = {f"marginalia:{tag}": f"sha256:{tag}" for tag in TAGS}
-            self.save({"containers": [], "networks": [], "images": images, "labels": {n: {} for n in images.values()}})
-        if ready and TEMPLATE and not self.state()["containers"]:
-            self.restore()
-        elif ready:
-            for command in (["setup", "marginalia:z"], ["update", "marginalia:a"]):
-                result = self.run(*command)
-                assert result.returncode == 0, result.stderr
-            for backup in self.backups():
-                shutil.rmtree(backup)
-            if len(self.state()["containers"]) == 1:
-                files = {p: p.read_bytes() for p in self.dir.rglob("*") if p.is_file()}
-                TEMPLATE.update(dir=self.dir, files=files, state=(self.docker / "state.json").read_text())
+            state = {"containers": [], "networks": [], "images": {}, "known": [A, B, C, BROKEN], "bad": [BROKEN], "count": 0}
+            self.save({**state, "fail": None, "kill": None, "unhealthy": False, "restart_code": 0})
+        if ready:
+            self.ok("setup", A)
+            self.clear_log()
 
-    def restore(self) -> None:
-        """What the first installation came to, moved to this directory: a real setup and update take a second."""
-        old, new = str(TEMPLATE["dir"]), str(self.dir)
-        for folder in ("courses", "home", "models", "auth", "tmp", "backups", ".work"):
-            (self.dir / folder).mkdir(mode=0o700)
-        for path, content in TEMPLATE["files"].items():
-            target = self.dir / path.relative_to(TEMPLATE["dir"])
-            target.write_bytes(content.replace(old.encode(), new.encode()))
-            target.chmod(0o600)
-        (self.docker / "state.json").write_text(TEMPLATE["state"].replace(old, new))
+    def set(self, file: str, **values) -> None:
+        self.write(file, {**self.read(file), **values})
 
-    @property
-    def project(self) -> str:
-        return self.env("COMPOSE_PROJECT_NAME")
+    def write(self, file: str, values: dict) -> None:
+        (self.dir / file).write_text("".join(f"{k}={v}\n" for k, v in values.items()))
 
-    @property
-    def container(self) -> dict:
-        return next(c for c in self.state()["containers"] if c["labels"].get(WORKING_DIR) == str(self.dir))
-
-    def write_env(self, **values) -> None:
-        (self.dir / ".env").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
-
-    def set_env(self, **values) -> None:
-        lines = [line.split("=", 1) for line in (self.dir / ".env").read_text().splitlines()]
-        self.write_env(**{**dict(lines), **values})
-
-    def env(self, name: str) -> str | None:
-        found = [line.split("=", 1)[1] for line in (self.dir / ".env").read_text().splitlines() if line.startswith(f"{name}=")]
-        return found[-1] if found else None
+    def read(self, file: str) -> dict:
+        path = self.dir / file
+        return dict(line.split("=", 1) for line in path.read_text().splitlines()) if path.exists() else {}
 
     def state(self) -> dict:
         return json.loads((self.docker / "state.json").read_text())
@@ -89,14 +59,18 @@ class Install:
     def patch(self, **values) -> None:
         self.save({**self.state(), **values})
 
-    def add_image(self, tag: str, number: str, **labels) -> None:
-        state = self.state()
-        state["images"][tag] = number
-        state["labels"][number] = labels
-        self.save(state)
+    def log(self) -> list[str]:
+        return (self.docker / "log").read_text().splitlines()
 
-    def running(self) -> str:
-        return self.container["image"].split(":")[1]
+    def clear_log(self) -> None:
+        (self.docker / "log").write_text("")
+
+    @property
+    def current(self) -> dict:
+        return next(c for c in self.state()["containers"] if c["id"] == self.read(".state")["CURRENT"])
+
+    def running(self) -> list[str]:
+        return [c["image"] for c in self.state()["containers"] if c["dir"] == str(self.dir) and c["status"] == "running"]
 
     def run(self, *args: str, **options) -> subprocess.CompletedProcess:
         env = {**os.environ, "PATH": f"{self.docker / 'bin'}:{os.environ['PATH']}", "FAKE_DOCKER": str(self.docker)}
@@ -105,13 +79,29 @@ class Install:
             check=False, env=env, capture_output=True, text=True, timeout=60, **options,
         )  # fmt: skip
 
-    def backups(self) -> list[Path]:
-        return sorted(p for p in (self.dir / "backups").iterdir() if not p.name.startswith("."))
+    def ok(self, *args: str) -> str:
+        result = self.run(*args)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    def refused(self, *args: str) -> str:
+        """The command fails, says why, and changes neither Docker nor a file."""
+        before = self.objects(), self.files()
+        result = self.run(*args)
+        assert result.returncode != 0 and result.stderr, args
+        assert (self.objects(), self.files()) == before, args
+        return result.stderr
+
+    def objects(self) -> tuple:
+        state = self.state()
+        return state["containers"], state["networks"], state["images"]
 
     def files(self) -> dict:
-        """Every path with its content, without the empty lock file."""
         paths = [p for p in self.dir.rglob("*") if p.name != ".lock"]
         return {str(p.relative_to(self.dir)): p.read_bytes() if p.is_file() else None for p in paths}
+
+    def backups(self) -> list[Path]:
+        return sorted((self.dir / "backups").iterdir())
 
 
 @pytest.fixture
@@ -119,56 +109,7 @@ def install(tmp_path):
     return Install(tmp_path)
 
 
-def test_new_password_reports_a_failed_restart(install):
-    install.patch(restart_code=17)
-    result = install.run("new-password")
-    assert result.returncode != 0
-    assert "./marginalia.sh restart" in result.stderr
-    assert (install.dir / "auth" / "password").read_text() not in result.stdout + result.stderr
-
-
-def test_new_password_reports_an_unhealthy_restart(install):
-    install.patch(health_after_restart="unhealthy")
-    assert install.run("new-password").returncode != 0
-
-
-def test_new_password_succeeds_after_a_real_restart(install):
-    assert install.run("new-password").returncode == 0
-    assert install.container["started"] == 1
-    assert (install.dir / "auth" / "password").stat().st_mode & 0o777 == 0o600
-
-
-# What belongs to somebody else. Each case below must leave Docker and every file as they were.
-
-
-def foreign_container(install, base):
-    """Another directory uses the same project name."""
-    state = install.state()
-    state["containers"][0]["labels"] = {
-        "com.docker.compose.project": install.project, WORKING_DIR: str(base / "elsewhere"),
-        "io.marginalia.install": "f" * 32,
-    }  # fmt: skip
-    install.save(state)
-
-
-def unlabelled_container(install, base):
-    state = install.state()
-    state["containers"][0]["labels"].pop("io.marginalia.install", None)
-    state["containers"][0]["labels"][WORKING_DIR] = str(base / "elsewhere")
-    install.save(state)
-
-
-def second_container(install, base):
-    state = install.state()
-    labels = {"com.docker.compose.project": install.project}
-    state["containers"].append({**state["containers"][0], "id": "e" * 64, "name": "other", "labels": labels})
-    install.save(state)
-
-
-def foreign_network(install, base):
-    state = install.state()
-    state["networks"][0]["labels"].pop("io.marginalia.install", None)
-    install.save(state)
+# Names, copies and failed queries must never lead to somebody else's container.
 
 
 def copied_directory(install, base):
@@ -177,18 +118,29 @@ def copied_directory(install, base):
     install.dir = copy
 
 
-def other_id(install, base):
-    (install.dir / ".install").write_text(f"{'e' * 32}\n{install.dir}\n")
+def container_of_another_directory(install, base):
+    state = install.state()
+    state["containers"][0]["mounts"]["/data/courses"] = str(base / "elsewhere" / "courses")
+    install.save(state)
 
 
-def damaged_id(install, base):
-    (install.dir / ".install").write_text("")
+def container_without_the_mount(install, base):
+    state = install.state()
+    state["containers"][0]["mounts"] = {}
+    install.save(state)
 
 
-def linked_backups(install, base):
-    (install.dir / "backups").rmdir()
-    (base / "elsewhere").mkdir()
-    (install.dir / "backups").symlink_to(base / "elsewhere")
+def unanswered_list(install, base):
+    install.patch(fail="ps")
+
+
+def unanswered_inspect(install, base):
+    install.patch(fail="container inspect")
+
+
+def linked_courses(install, base):
+    shutil.move(install.dir / "courses", base / "courses")
+    (install.dir / "courses").symlink_to(base / "courses")
 
 
 def linked_settings(install, base):
@@ -199,130 +151,154 @@ def linked_settings(install, base):
 @pytest.mark.parametrize(
     "case",
     [
-        foreign_container, unlabelled_container, second_container, foreign_network, copied_directory, other_id, damaged_id,
-        linked_backups, linked_settings,
+        copied_directory, container_of_another_directory, container_without_the_mount, unanswered_list, unanswered_inspect,
+        linked_courses, linked_settings,
     ],
 )  # fmt: skip
 def test_no_command_changes_what_is_not_ours(install, tmp_path, case):
     case(install, tmp_path)
-    before = install.state(), install.files()
     for command in CHANGING:
-        result = install.run(*command)
-        assert result.returncode != 0 and result.stderr, command
-        assert (install.state(), install.files()) == before, command
+        install.refused(*command)
 
 
-def test_only_the_ownership_section_stops_overwrites_or_deletes():
-    script = (DEPLOY / "marginalia.sh").read_text()
-    head, rest = script.split("# --- Ownership -")
-    guarded, rest = rest.split("# --- End of ownership -")
-    strip = lambda text: "\n".join(re.sub(r"(^|\s)#.*", "", line) for line in text.splitlines())
-    guarded, code = strip(guarded), strip(head + rest)
-    docker = set(re.findall(r"\bdocker ((?:image |network )?[a-z]+)", code))
-    assert docker == {"inspect", "image ls", "logs", "stats", "exec", "run"}
-    assert not re.search(r"(^|[\s;(&|])(rm|mv|rmdir|unlink|truncate|ln|rsync|shred|dd|tee) ", code)
-    assert not re.search(r"\bfind\b.*-(delete|exec)", code)
-    # What the section itself does to Docker. Something new here needs a case in the tests above.
-    changes = set(re.findall(r"\bdocker ((?:image |network )?[a-z]+)", guarded)) - {"inspect", "image inspect", "image ls", "ps"}
-    assert changes - {"network ls", "network inspect", "compose"} == {
-        "stop", "rm", "network rm", "image rm", "tag", "load", "create", "commit",
+def test_a_short_id_or_a_name_is_not_enough(install):
+    state = install.read(".state")
+    for key in (state["CURRENT"][:12], install.current["name"]):
+        install.write(".state", {**state, "CURRENT": key})
+        install.run("stop")
+        assert install.running() == [A]
+
+
+def test_the_script_has_no_command_that_deletes():
+    text = (DEPLOY / "marginalia.sh").read_text()
+    code = "\n".join(re.sub(r"(^|\s)#.*", "", line) for line in text.splitlines())
+    assert not re.search(r"(^|[\s;(&|])(rm|rmdir|unlink|truncate|shred|dd|rsync) |-delete\b|-exec\b", code)
+    verbs = set(re.findall(r"\bdocker ((?:image |network |container )?[a-z]+|\"\$1\")", code))
+    assert verbs == {
+        '"$1"', "container inspect", "create", "exec", "image inspect", "image ls", "info", "load", "logs", "network create",
+        "ps", "run",
     }  # fmt: skip
-    for path in ("smoke.sh", "README.md"):
-        assert not re.search(r"docker (container )?(rm|stop|kill)\b|docker network rm|\bprune\b", (DEPLOY / path).read_text())
+    assert set(re.findall(r"\bact ([a-z]+)", code)) == {"start", "stop", "restart", "pause", "unpause"}
+    assert "rsync" not in code and "compose" not in code
 
 
-def test_setup_refuses_a_project_name_that_is_in_use(install, tmp_path):
-    other = Install(tmp_path, "other", ready=False, COMPOSE_PROJECT_NAME=install.project)
-    before = install.state(), other.files()
-    result = other.run("setup", "marginalia:b")
-    assert result.returncode != 0
-    assert install.project in result.stderr
-    assert (install.state(), other.files()) == before
+def test_updates_leave_every_older_version_and_backup_in_place(install):
+    foreign = install.dir / "backups" / "2025-01"
+    foreign.mkdir()
+    for image in (B, C, A, B):
+        install.ok("update", image)
+    assert install.running() == [B]
+    assert [c["image"] for c in install.state()["containers"]] == [A, B, C, A, B]
+    assert len(install.backups()) == 5 and foreign in install.backups()
+    listing = install.ok("status")
+    for text in (A, B, C, *(b.name for b in install.backups()), *(c["id"][:12] for c in install.state()["containers"])):
+        assert text in listing
 
 
 def test_two_installations_do_not_touch_each_other(install, tmp_path):
     other = Install(tmp_path, "other")
-    assert other.project != install.project
-    before = install.container
-    assert other.run("update", "marginalia:b").returncode == 0
-    assert other.run("stop").returncode == 0
-    assert (install.running(), other.running()) == ("a", "b")
-    assert other.run("remove").returncode == 0
-    assert install.container == before
-    assert {c["labels"][WORKING_DIR] for c in install.state()["containers"]} == {str(install.dir)}
-    assert f"{install.project}:a" in install.state()["images"]
-    assert "--remove-orphans" not in (install.docker / "log").read_text()
+    before = install.current
+    other.ok("update", B)
+    other.ok("stop")
+    assert (install.running(), other.running()) == ([A], [])
+    assert install.current == before
+    assert other.current["network"] != before["network"]
 
 
-def test_container_network_and_images_carry_the_id(install):
-    owner = (install.dir / ".install").read_text().split()[0]
-    state = install.state()
-    assert re.fullmatch("[0-9a-f]{32}", owner)
-    assert [o["labels"]["io.marginalia.install"] for o in (*state["containers"], *state["networks"])] == [owner, owner]
-    for line in (install.dir / "images").read_text().splitlines():
-        tag, number = line.split()
-        assert state["images"][tag] == number
-        assert state["labels"][number]["io.marginalia.install"] == owner
+def test_the_container_is_private_and_limited(install):
+    args = " ".join(install.current["args"])
+    assert "--publish 127.0.0.1:18999:8765" in args
+    for text in ("--read-only", "--cap-drop ALL", "no-new-privileges:true", "--memory 16g", "--cpus 8", f"--user {os.getuid()}:"):
+        assert text in args
+    assert not re.search(r"--privileged|--pid[ =]|--network host|docker\.sock|0\.0\.0\.0", args)
+    sources = {str(Path(path).relative_to(install.dir)) for path in install.current["mounts"].values()}
+    assert sources == {"courses", "home", "models", "auth", "tmp"}
 
 
-def test_update_removes_only_images_this_installation_recorded(install):
-    # Same project name and same source as a later update, but nobody recorded it.
-    install.add_image(f"{install.project}:b", "sha256:b")
-    install.add_image("marginalia:other-install", "sha256:other")
-    before = install.state()["images"]
-    refused = install.run("update", "marginalia:b")
-    assert refused.returncode != 0 and install.running() == "a"
-    for tag in "cd":
-        assert install.run("update", f"marginalia:{tag}").returncode == 0
-    images = install.state()["images"]
-    assert before.keys() - images.keys() == {f"{install.project}:z", f"{install.project}:a"}
-    assert images[f"{install.project}:b"] == "sha256:b"
+def test_update_without_an_image_applies_changed_settings(install):
+    install.set(".env", MARGINALIA_CPUS=3)
+    install.ok("update")
+    assert install.running() == [A]
+    assert "--cpus 3" in " ".join(install.current["args"])
 
 
-def test_an_image_built_on_ours_is_not_ours(install):
-    """It inherits the label, so the label alone proves nothing."""
-    state = install.state()
-    mine = state["labels"][state["images"][f"{install.project}:a"]]
-    install.add_image(f"{install.project}:mine", "sha256:mine", **mine)
-    assert install.run("update", f"{install.project}:mine").returncode != 0
-    assert install.run("remove").returncode == 0
-    assert install.state()["images"][f"{install.project}:mine"] == "sha256:mine"
-
-
-def test_a_recorded_tag_that_now_names_another_image_is_left_alone(install):
-    install.add_image(f"{install.project}:z", "sha256:somebody-else")
-    assert install.run("rollback").returncode != 0
-    assert install.run("update", "marginalia:b").returncode == 0
-    assert install.run("remove").returncode == 0
-    assert install.state()["images"][f"{install.project}:z"] == "sha256:somebody-else"
-
-
-def test_remove_takes_only_docker_objects_with_the_id(install):
-    before = install.files()
-    sources = {tag: number for tag, number in install.state()["images"].items() if tag.startswith("marginalia:")}
-    result = install.run("remove")
-    assert result.returncode == 0, result.stderr
-    state = install.state()
-    assert (state["containers"], state["networks"], state["images"]) == ([], [], sources)
-    after = install.files()
-    changed = {name for name in before if before[name] != after.get(name)}
-    assert changed == {".env", "images"}
+def test_a_container_that_was_removed_by_hand_can_be_made_again(install):
+    install.ok("update", B)
+    install.patch(containers=[])
+    password = (install.dir / "auth" / "password").read_text()
     assert install.run("start").returncode != 0
-    again = install.run("setup", "marginalia:b")
-    assert again.returncode == 0, again.stderr
-    assert install.running() == "b"
+    install.ok("setup", B)
+    assert install.running() == [B]
+    assert (install.dir / "auth" / "password").read_text() == password
 
 
-def test_setup_gives_each_directory_its_own_project(tmp_path):
-    installs = [Install(tmp_path, name) for name in ("one", "two")]
-    projects = {install.project for install in installs}
-    assert len(projects) == 2
-    assert all(project.startswith("marginalia-") for project in projects)
-    for install in installs:
-        assert (install.dir / "auth" / "password").stat().st_mode & 0o777 == 0o600
+def test_unhealthy_update_returns_to_the_current_version(install):
+    install.ok("update", B)
+    before = install.read(".state")
+    assert install.run("update", BROKEN).returncode != 0
+    assert install.running() == [B]
+    assert install.read(".state") == before
+    install.ok("rollback")
+    assert install.running() == [A]
+    install.ok("rollback")
+    assert install.running() == [B]
 
 
-def archive(install, tag="marginalia:from-tar", number="1" * 64, manifest="2" * 64, more=()):
+@pytest.mark.parametrize(
+    ("when", "then"), [("before", "start"), ("before", "update"), ("after", "update"), ("after", "rollback"), ("after", "stop")]
+)
+def test_an_update_interrupted_at_any_step_is_undone(install, when, then):
+    install.ok("update", B)
+    clean = install.docker.parent / "clean"
+    shutil.copytree(install.dir, clean)
+    docker = (install.docker / "state.json").read_text()
+    for step in ("run", "pause", "unpause", "create", "stop", "start"):
+        shutil.rmtree(install.dir)
+        shutil.copytree(clean, install.dir)
+        (install.docker / "state.json").write_text(docker)
+        install.set(".env", MARGINALIA_FETCH_MODEL=1)
+        install.patch(kill=[when, step])
+        assert install.run("update", C).returncode != 0
+        assert install.state()["kill"] is None, step
+        assert install.current["image"] == B
+        install.ok(*([then, C] if then == "update" else [then]))
+        assert install.running() == {"update": [C], "rollback": [A], "start": [B], "stop": []}[then], step
+        assert install.read(".state")["NEXT"] == ""
+
+
+@pytest.mark.parametrize("step", ["network", "create", "start"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_an_interrupted_setup_can_be_repeated(tmp_path, when, step):
+    install = Install(tmp_path, ready=False)
+    install.patch(kill=[when, step])
+    assert install.run("setup", A).returncode != 0
+    install.ok("setup", A)
+    assert install.running() == [A]
+
+
+def test_only_one_command_changes_the_installation_at_a_time(install):
+    with subprocess.Popen(["flock", str(install.dir / ".lock"), "cat"], stdin=subprocess.PIPE) as holder:
+        probe = ["flock", "--nonblock", str(install.dir / ".lock"), "true"]
+        while subprocess.run(probe, check=False).returncode == 0:
+            pass  # until the holder has the lock
+        assert "Another" in install.refused("update", B)
+        holder.stdin.close()
+
+
+def test_taking_the_lock_empties_nothing(tmp_path):
+    install = Install(tmp_path, ready=False)
+    other = tmp_path / "other.txt"
+    other.write_text("keep")
+    os.link(other, install.dir / ".lock")
+    install.ok("setup", A)
+    install.ok("stop")
+    assert other.read_text() == "keep"
+
+
+# Images come in under a name made from their content.
+
+
+def archive(install, tag=f"marginalia:{'1' * 24}", number="1" * 64, manifest="2" * 64, more=(), loads=None):
     """An archive the way `docker save` writes it: the ID is the first digest, or the second with containerd."""
     files = {
         "manifest.json": [{"Config": f"blobs/sha256/{number}", "RepoTags": [tag], "Layers": ["blobs/sha256/" + "3" * 64]}, *more],
@@ -334,157 +310,110 @@ def archive(install, tag="marginalia:from-tar", number="1" * 64, manifest="2" * 
             entry = tarfile.TarInfo(name)
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
-    install.patch(archive=[tag, f"sha256:{number}"])
+    install.patch(archive=[tag, loads or f"sha256:{number}"])
+    return tag
 
 
-def test_loading_an_archive_leaves_only_the_installations_own_tag(install):
+def loaded(install):
+    return any(line.startswith("load") for line in install.log())
+
+
+def test_an_archive_is_loaded_and_run_by_its_id(install):
     archive(install)
-    result = install.run("update", "marginalia.tar")
-    assert result.returncode == 0, result.stderr
-    assert install.running() == "from-tar"
-    assert "marginalia:from-tar" not in install.state()["images"]
-    assert f"{install.project}:from-tar" in install.state()["images"]
+    install.ok("update", "marginalia.tar")
+    assert install.running() == [f"sha256:{'1' * 64}"]
 
 
-@pytest.mark.parametrize("number", ["1" * 64, "2" * 64])
-def test_an_archive_that_is_loaded_already_is_used_as_it_is(install, number):
-    archive(install)
-    install.add_image("marginalia:from-tar", f"sha256:{number}")
-    assert install.run("update", "marginalia.tar").returncode == 0
-    assert install.state()["images"]["marginalia:from-tar"] == f"sha256:{number}"
+@pytest.mark.parametrize("digit", ["1", "2"])
+def test_an_archive_that_is_loaded_already_is_used_as_it_is(install, digit):
+    number = f"sha256:{digit * 64}"
+    tag = archive(install)
+    install.patch(images={tag: number}, known=[A, number])
+    install.ok("update", "marginalia.tar")
+    assert install.running() == [number] and not loaded(install)
+
+
+def test_an_archive_never_replaces_or_stands_for_another_image(install):
+    tag = archive(install)
+    install.patch(images={tag: B})
+    assert tag in install.refused("update", "marginalia.tar")
+    assert not loaded(install)
+
+
+@pytest.mark.parametrize("query", ["image ls", "info"])
+def test_a_failed_query_does_not_count_as_absent(install, query):
+    tag = archive(install)
+    install.patch(images={tag: B}, fail=query)
+    install.refused("update", "marginalia.tar")
+    assert not loaded(install)
 
 
 @pytest.mark.parametrize("tag", ["marginalia:second", "somebody/else:1"])
-def test_an_archive_with_a_second_image_is_refused(install, tag):
+def test_an_archive_with_other_names_is_refused(install, tag):
     archive(install, more=[{"Config": f"blobs/sha256/{'4' * 64}", "RepoTags": [tag], "Layers": []}])
-    before = install.state()
+    install.refused("update", "marginalia.tar")
+    archive(install, tag=tag)
+    install.refused("update", "marginalia.tar")
+    assert not loaded(install)
+
+
+def test_an_image_that_is_not_the_archives_is_not_started(install):
+    archive(install, loads=C)
     assert install.run("update", "marginalia.tar").returncode != 0
-    assert install.state() == before
-    assert "load" not in (install.docker / "log").read_text()
+    assert install.running() == [A] and len(install.state()["containers"]) == 1
 
 
-def test_an_archive_never_stands_for_another_image_of_the_same_name(install):
+def test_too_little_space_refuses_the_update_and_lists_what_could_go(install):
+    install.ok("backup")
     archive(install)
-    install.add_image("marginalia:from-tar", "sha256:" + "9" * 64)
-    before = install.state()
-    result = install.run("update", "marginalia.tar")
+    install.set(".env", MARGINALIA_UPDATE_FREE_GB=10**6)
+    message = install.refused("update", "marginalia.tar")
+    assert "GB free" in message and A in message and install.backups()[0].name in message
+    assert not loaded(install)
+
+
+def test_build_refuses_a_name_that_is_taken_or_cannot_be_checked(install, tmp_path):
+    work = tmp_path / "repo"
+    (work / "deploy").mkdir(parents=True)
+    shutil.copy(DEPLOY / "build.sh", work / "deploy")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(work)]
+    for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+        subprocess.run([*git, *command], check=True)
+    env = {**os.environ, "PATH": f"{install.docker / 'bin'}:{os.environ['PATH']}", "FAKE_DOCKER": str(install.docker)}
+    build = lambda: subprocess.run(["bash", work / "deploy" / "build.sh"], env=env, capture_output=True, text=True, check=False)
+    tag = f"marginalia:{'b' * 24}"
+    for state in ({"images": {tag: A}}, {"images": {}, "fail": "image ls"}):
+        install.patch(built=B, **state)
+        assert build().returncode != 0
+        assert install.state()["images"] == state["images"]
+    install.patch(fail=None)
+    assert build().stdout == f"{tag}\n"
+    assert install.state()["images"] == {tag: B}
+
+
+# Password and backups.
+
+
+def test_new_password_reports_a_failed_restart(install):
+    install.patch(restart_code=17)
+    result = install.run("new-password")
     assert result.returncode != 0
-    assert "marginalia:from-tar" in result.stderr
-    assert install.state() == before
+    assert "may still work" in result.stderr
+    assert (install.dir / "auth" / "password").read_text() not in result.stdout + result.stderr
 
 
-def older_layout(install, project):
-    """Turn an installation into one made before .install existed."""
-    state = install.state()
-    old, mine = install.project, state["containers"][0]
-    mine["labels"] = {"com.docker.compose.project": project, WORKING_DIR: str(install.dir)}
-    state["networks"][0].update(name=f"{project}_default", labels={"com.docker.compose.project": project})
-    for tag in "az":
-        state["images"].pop(f"{old}:{tag}")
-        state["images"][f"{project}:{tag}"] = f"sha256:{tag}"
-    mine.update(image=f"{project}:a", image_id="sha256:a")
-    install.save(state)
-    (install.dir / ".install").unlink(missing_ok=True)
-    values = {"MARGINALIA_IMAGE": f"{project}:a", "MARGINALIA_PREVIOUS": f"{project}:z", "MARGINALIA_GPU": 0, "MARGINALIA_PORT": 18999}
-    if project == "marginalia":  # nothing recorded the project or the images yet
-        (install.dir / "images").unlink()
-    else:
-        values["COMPOSE_PROJECT_NAME"] = project
-        (install.dir / "images").write_text(f"{project}:z sha256:z\n{project}:a sha256:a\n")
-    install.write_env(**values)
+def test_new_password_reports_an_unhealthy_restart(install):
+    install.patch(unhealthy=True)
+    assert install.run("new-password").returncode != 0
 
 
-@pytest.mark.parametrize("project", ["marginalia", "marginalia-11112222"])
-def test_an_older_installation_gets_an_id_only_through_claim(install, project):
-    older_layout(install, project)
-    password = (install.dir / "auth" / "password").read_text()
-    before = install.state(), install.files()
-    for command in (["setup", "marginalia:b"], ["update", "marginalia:b"], ["stop"], ["remove"]):
-        result = install.run(*command)
-        assert result.returncode != 0
-        assert "claim" in result.stderr
-    assert (install.state(), install.files()) == before
-    result = install.run("claim")
-    assert result.returncode == 0, result.stderr
-    assert (install.running(), install.env("MARGINALIA_PORT")) == ("a", "18999")
-    assert (install.dir / "auth" / "password").read_text() == password
-    state = install.state()
-    assert len(state["containers"]) == len(state["networks"]) == 1
-    assert before[0]["images"].items() <= state["images"].items()  # tags without an ID are not removed
-    for command in (["rollback"], ["update", "marginalia:b"], ["claim"], ["remove"]):
-        assert install.run(*command).returncode == 0, command
-
-
-def test_an_interrupted_claim_can_be_repeated(install):
-    older_layout(install, "marginalia-11112222")
-    install.patch(kill_on_up=True)
-    assert install.run("claim").returncode != 0
-    assert install.run("claim").returncode == 0
-    assert install.running() == "a"
-
-
-@pytest.mark.parametrize("change", ["directory", "image", "neighbour", "courses"])
-def test_claim_refuses_what_it_cannot_verify(install, change):
-    older_layout(install, "marginalia-11112222")
-    state = install.state()
-    [mine] = state["containers"]
-    if change == "directory":
-        mine["labels"][WORKING_DIR] = "/somewhere/else"
-    elif change == "image":
-        mine["image_id"] = "sha256:d"
-    elif change == "neighbour":
-        state["networks"][0]["containers"].append("d" * 64)
-    else:
-        mine["mounts"]["/data/courses"] = "/somewhere/else/courses"
-    install.save(state)
-    before = install.state(), install.files()
-    assert install.run("claim").returncode != 0
-    assert (install.state(), install.files()) == before
-
-
-def test_unhealthy_update_returns_to_the_current_version(install):
-    result = install.run("update", "marginalia:broken")
-    assert result.returncode != 0
-    assert install.running() == "a"
-    assert (install.env("MARGINALIA_IMAGE"), install.env("MARGINALIA_PREVIOUS")) == (f"{install.project}:a", f"{install.project}:z")
-    assert install.run("rollback").returncode == 0
-    assert install.running() == "z"
-
-
-@pytest.mark.parametrize("then", ["update", "rollback", "start"])
-def test_interrupted_update_keeps_the_record_true(install, then):
-    install.patch(kill_on_up=True)
-    assert install.run("update", "marginalia:b").returncode != 0
-    assert install.running() == "a"
-    assert install.env("MARGINALIA_IMAGE").endswith(":a")
-    result = install.run(then, *(["marginalia:b"] if then == "update" else []))
-    assert result.returncode == 0, result.stderr
-    expected = {"update": ("b", "a"), "rollback": ("z", "a"), "start": ("a", "z")}[then]
-    assert install.running() == expected[0]
-    assert install.env("MARGINALIA_IMAGE").endswith(f":{expected[0]}")
-    assert install.env("MARGINALIA_PREVIOUS").endswith(f":{expected[1]}")
-
-
-def test_update_interrupted_after_the_new_container_started_returns_first(install):
-    state = install.state()
-    state["containers"][0]["image"] = f"{install.project}:b"
-    install.save(state)
-    (install.dir / ".pending").write_text(f"{install.project}:b\n")
-    assert install.run("restart").returncode == 0
-    assert install.running() == "a"
-    assert not (install.dir / ".pending").exists()
-
-
-def test_only_one_command_changes_the_installation_at_a_time(install):
-    with subprocess.Popen(["flock", str(install.dir / ".lock"), "cat"], stdin=subprocess.PIPE) as holder:
-        probe = ["flock", "--nonblock", str(install.dir / ".lock"), "true"]
-        while subprocess.run(probe, check=False).returncode == 0:
-            pass  # until the holder has the lock
-        result = install.run("update", "marginalia:b")
-        holder.stdin.close()
-    assert result.returncode != 0
-    assert "Another" in result.stderr
-    assert install.running() == "a"
+def test_new_password_succeeds_after_a_real_restart(install):
+    before = (install.dir / "auth" / "password").read_text()
+    output = install.ok("new-password")
+    password = install.dir / "auth" / "password"
+    assert install.current["started"] == 2
+    assert password.stat().st_mode & 0o777 == 0o600
+    assert password.read_text() != before and password.read_text() not in output
 
 
 def fill_courses(install):
@@ -512,131 +441,77 @@ def fill_courses(install):
     return set(files), recording
 
 
+def restore(backup, target, *copy):
+    subprocess.run(["tar", "-xpzf", backup / "data.tar.gz", "-C", target, "courses"], check=True)
+    subprocess.run([*copy, f"{backup}/media/.", target], check=True)
+
+
+def digest(folder):
+    files = sorted(p for p in folder.rglob("*") if p.is_file())
+    return hashlib.sha256(b"".join(str(p).encode() + p.read_bytes() for p in files)).hexdigest()
+
+
 def test_backup_restores_recordings_and_voiceprints_with_private_modes(install):
-    names, _ = fill_courses(install)
-    (install.dir / "backups").chmod(0o755)
-    (install.docker / "log").write_text("")
-    result = install.run("backup")
-    assert result.returncode == 0, result.stderr
+    names, recording = fill_courses(install)
+    install.clear_log()
+    install.ok("backup")
     [backup] = install.backups()
-    for path in [install.dir / "backups", *(install.dir / "backups").rglob("*")]:
-        if path.is_file() or path in (install.dir / "backups", backup):
-            assert path.stat().st_mode & 0o077 == 0, path
+    for path in [install.dir / "backups", backup, *(p for p in backup.rglob("*") if p.is_file())]:
+        assert path.stat().st_mode & 0o077 == 0, path
     target = install.dir / "restored"
     target.mkdir(mode=0o700)
-    subprocess.run(["tar", "-xzf", backup / "data.tar.gz", "-C", target], check=True)
-    subprocess.run(["cp", "-a", f"{backup}/media/.", target], check=True)
+    restore(backup, target, "cp", "-a")
     restored = {str(p.relative_to(target / "courses")) for p in (target / "courses").rglob("*") if p.is_file()}
     assert restored == names - {"demo/materials/slides.pptx", "demo/generated/decks/deck/slides/001.webp"}
     voice = target / "courses" / ".recordings" / "voiceprints.json"
     assert voice.stat().st_mode & 0o777 == 0o600
     listing = subprocess.run(["tar", "-tzf", backup / "data.tar.gz"], check=True, capture_output=True, text=True).stdout
     assert "auth" not in listing
-    assert install.container["status"] == "running"
-    log = (install.docker / "log").read_text().splitlines()
-    assert [line.split()[0] for line in log if "pause" in line] == ["pause", "unpause"]
-
-
-def test_backup_restores_in_place_over_files_that_still_exist(install):
-    _, recording = fill_courses(install)
-    assert install.run("backup").returncode == 0
-    [backup] = install.backups()
-    courses = install.dir / "courses"
-    kept, lost = courses / ".recordings" / recording / "chunks" / "0", courses / "demo" / "materials" / f"rec-{recording}.webm"
-    before = kept.stat()
-    modified = lost.stat().st_mtime_ns
-    lost.unlink()
-    (courses / "demo" / "notes" / "deck" / "001.md").write_text("changed since")
-    subprocess.run(["tar", "-xpzf", backup / "data.tar.gz", "courses"], check=True, cwd=install.dir)
-    media = f"{backup}/media/"
-    subprocess.run(["rsync", "-a", "--ignore-existing", "--exclude=.marginalia", media, "./"], check=True, cwd=install.dir)
-    assert (kept.stat().st_ino, kept.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
-    assert lost.stat().st_mtime_ns == modified
-    assert (courses / "demo" / "notes" / "deck" / "001.md").read_text() == "demo/notes/deck/001.md"
-
-
-def test_only_backups_made_here_are_rotated(install, tmp_path):
-    _, recording = fill_courses(install)
-    folder = install.dir / "backups"
-    # Nobody but the owner can say what these are: an old date, a leftover, a copy and a link.
-    for name in ("2025-01", ".partial-manual"):
-        (folder / name).mkdir()
-        (folder / name / "foreign.txt").write_text("keep")
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "foreign.txt").write_text("keep")
-    (folder / "2025-02").symlink_to(outside)
-    assert install.run("backup").returncode == 0
-    [first] = [p for p in install.backups() if p.name.startswith("20") and len(p.name) == 15]
-    shutil.copytree(first, folder / "2025-03")
-    made = [first]
-    for n in range(7):  # older ones this script made; the next backup makes nine in all
-        older = folder / f"2026010{n}-000000"
-        shutil.copytree(first, older)
-        owner = (first / ".marginalia").read_text().split()[0]
-        (older / ".marginalia").write_text(f"{owner} {older.stat().st_ino} backups/{older.name}\n")
-        made.append(older)
-    assert install.run("start").returncode == 0
-    assert install.run("backup").returncode == 0
-    kept = install.backups()
-    assert [p.name for p in made if p not in kept] == ["20260100-000000", "20260101-000000"]
-    assert {"2025-01", "2025-02", "2025-03"} <= {p.name for p in kept}
-    assert all((folder / name / "foreign.txt").exists() for name in ("2025-01", "2025-02", ".partial-manual"))
-    media = kept[-1] / "media" / "courses" / "demo" / "materials" / f"rec-{recording}.webm"
+    media = backup / "media" / "courses" / "demo" / "materials" / f"rec-{recording}.webm"
     assert media.samefile(install.dir / "courses" / "demo" / "materials" / f"rec-{recording}.webm")  # no extra space
+    assert install.current["status"] == "running"
+    assert [line.split()[0] for line in install.log() if "pause" in line] == ["pause", "unpause"]
 
 
-def test_an_interrupted_command_leaves_only_its_own_leftovers_to_the_next(install):
-    work = install.dir / ".work"
-    owner = (install.dir / ".install").read_text().split()[0]
-    for name in ("backup.mine", "backup.manual"):
-        (work / name).mkdir()
-        (work / name / "file").touch()
-    (work / "backup.mine" / ".marginalia").write_text(f"{owner} {(work / 'backup.mine').stat().st_ino} backups/x\n")
-    assert install.run("start").returncode == 0
-    assert [p.name for p in work.iterdir()] == ["backup.manual"]
+def test_restoring_in_place_leaves_the_chosen_backup_as_it_was(install):
+    _, recording = fill_courses(install)
+    install.ok("backup")
+    [chosen] = install.backups()
+    before = digest(chosen)
+    courses = install.dir / "courses"
+    note = courses / "demo" / "notes" / "deck" / "001.md"
+    kept, lost = courses / ".recordings" / recording / "chunks" / "0", courses / "demo" / "materials" / f"rec-{recording}.webm"
+    times = kept.stat().st_mtime_ns, lost.stat().st_mtime_ns
+    for n in range(2):
+        note.write_text(f"changed {n}")
+        install.ok("backup")
+    lost.unlink()
+    restore(chosen, install.dir, "rsync", "-a", "--ignore-existing")
+    assert (kept.stat().st_mtime_ns, lost.stat().st_mtime_ns) == times
+    assert note.read_text() == "demo/notes/deck/001.md"
+    lost.write_text("a restored file is a copy")
+    assert digest(chosen) == before
 
 
-def test_failed_backup_stops_the_update_and_leaves_nothing_behind(install):
+def test_failed_backup_stops_the_update(install):
     fill_courses(install)
     (install.dir / "courses" / "demo" / "notes" / "deck" / "002.md").write_bytes(os.urandom(300_000))
-    unrelated = install.dir / "backups" / "my-own-copy"
-    unrelated.mkdir()
-    limit = lambda: __import__("resource").setrlimit(1, (100_000, 100_000))
-    result = install.run("update", "marginalia:b", preexec_fn=limit)
+    result = install.run("update", B, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, 100_000)))
     assert result.returncode != 0
-    assert install.running() == "a"
-    assert list((install.dir / "backups").iterdir()) == [unrelated]
-    assert not any((install.dir / ".work").iterdir())
-    assert install.container["status"] == "running"
+    assert install.running() == [A]
+    assert [b.suffix for b in install.backups()] == [".partial"]  # listed by status, never taken for a backup
 
 
-@pytest.fixture
-def gpu(install):
-    install.set_env(MARGINALIA_GPU=1, MARGINALIA_MIN_FREE_GB=0)
-    (install.dir / "gpu-requirements.txt").write_text("cublas==1\n")
-    return install
-
-
-def test_gpu_libraries_are_fetched_again_only_when_the_list_changes(gpu):
-    downloads = lambda: (gpu.docker / "log").read_text().count("-m pip install")
-    assert gpu.run("update", "marginalia:b").returncode == 0
-    (gpu.dir / "gpu" / "old-library").touch()
-    assert gpu.run("repair").returncode == 0
-    assert downloads() == 1
-    (gpu.dir / "gpu-requirements.txt").write_text("cublas==2\n")
-    assert gpu.run("update", "marginalia:c").returncode == 0
-    assert (gpu.dir / "gpu" / "installed.txt").read_text() == "cublas==2\n"
-    assert not (gpu.dir / "gpu" / "old-library").exists()
-    assert not any((gpu.dir / ".work").iterdir())
+def test_each_gpu_library_gets_its_own_directory(install):
+    downloads = lambda: sum("-m pip install" in line for line in install.log())
+    install.set(".env", MARGINALIA_GPU=1, MARGINALIA_DRIVER_DIR="/driver")
+    install.patch(kill=["after", "run"])  # an unfinished download is never used
+    assert install.run("update", B).returncode != 0
+    install.ok("update", B)
+    install.ok("update", C)
     assert downloads() == 2
-
-
-def test_a_gpu_directory_of_unknown_origin_is_kept(gpu):
-    (gpu.dir / "gpu").mkdir(exist_ok=True)
-    (gpu.dir / "gpu" / "foreign.txt").write_text("keep")
-    result = gpu.run("update", "marginalia:b")
-    assert result.returncode != 0
-    assert "gpu" in result.stderr
-    assert (gpu.dir / "gpu" / "foreign.txt").read_text() == "keep"
-    assert "-m pip install" not in (gpu.docker / "log").read_text()
+    first = install.current["mounts"]["/opt/nvidia/lib"]
+    (install.dir / "gpu-requirements.txt").write_text("cublas==2\n")
+    install.ok("update", A)
+    assert downloads() == 3
+    assert install.current["mounts"]["/opt/nvidia/lib"] != first and Path(first).is_dir()
