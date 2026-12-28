@@ -230,10 +230,8 @@ pub fn link(doc: &str, selection: Range<usize>, text: &str) -> Option<Edit> {
 
 /// Whether `range` is running text: in one paragraph or heading, with no markup in it or right next to it.
 fn plain(doc: &str, range: &Range<usize>) -> bool {
-    // Spaces at the ends of a paragraph are not in its text.
-    let words = doc[range.clone()].trim_end_matches([' ', '\t']);
-    let start = range.end.min(range.start + words.len() - words.trim_start_matches([' ', '\t']).len());
-    let range = &(start..range.start + words.len());
+    // Spaces at the end of a paragraph are not in its text.
+    let range = &(range.start..range.start + doc[range.clone()].trim_end_matches([' ', '\t']).len());
     if range.is_empty() {
         return false;
     }

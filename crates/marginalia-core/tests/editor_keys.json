@@ -334,5 +334,8 @@
   ["Paste https://example.org/usb", "<https://░a█.b>", "<https://https://example.org/usb█.b>"],
   ["Paste https://example.org/usb", "░甲█", "[░甲█](https://example.org/usb)"],
   ["Paste www.example.org", "░甲█", "[░甲█](https://www.example.org)"],
-  ["Paste 那裡", "░甲█", "那裡█"]
+  ["Paste 那裡", "░甲█", "那裡█"],
+  ["Paste https://example.org/usb", "- ░b █", "- [░b █](https://example.org/usb)"],
+  ["Paste https://example.org/usb", "1.░ 甲█", "1.https://example.org/usb█"],
+  ["Paste https://example.org/usb", "#░ 甲█", "#https://example.org/usb█"]
 ]
