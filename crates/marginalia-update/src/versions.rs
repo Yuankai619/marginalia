@@ -247,7 +247,7 @@ impl Versions {
     /// Lists a version whose app folder `fill` makes. For tests, which have no signed archive.
     #[doc(hidden)]
     pub fn add_for_test(&self, version: &Version, fill: impl FnOnce(&Path)) -> Result<String, Error> {
-        let mut space = self.enter(Duration::ZERO)?;
+        let mut space = self.enter(Duration::from_secs(5))?;
         let name = space.prepare(version)?;
         fill(&self.app(&name));
         space.finish(&name)?;
@@ -312,10 +312,15 @@ impl Versions {
     /// The lock that nobody has who [holds](Self::hold) the version.
     fn alone(&self, name: &str) -> Result<File, Error> {
         let file = self.in_use(name)?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(TryLockError::WouldBlock) => Err(Error::Running),
-            Err(TryLockError::Error(error)) => Err(error.into()),
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Err(Error::Running),
+                // A program that is just being started has every open file for a moment, also one closed here since.
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+            }
         }
     }
 
@@ -561,8 +566,9 @@ mod tests {
             Self { versions: Versions::new(dir.path().join("versions"), protected), dir }
         }
 
+        /// Patient, as programs that other tests start have the lock for a moment too.
         fn enter(&self) -> Space {
-            self.versions.enter(Duration::ZERO).unwrap()
+            self.versions.enter(Duration::from_secs(5)).unwrap()
         }
 
         /// A complete version made of empty programs.
