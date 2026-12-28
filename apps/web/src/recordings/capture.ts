@@ -1,5 +1,5 @@
 import { type Recording, RecordingError, request } from "./api";
-import { exclusive, permanent, rememberWriter, spool } from "./spool";
+import { exclusive, permanent, spool } from "./spool";
 
 export type Source = {
   recorder: MediaRecorder;
@@ -131,9 +131,8 @@ export async function record(
     },
     { writer },
   );
-  rememberWriter(recording.id, writer);
   return exclusive(recording.id, async () => {
-    const queue = await spool(recording.id);
+    const queue = await spool(recording.id, { writer });
     let count = 0;
     let writes = Promise.resolve();
     let failed = false;

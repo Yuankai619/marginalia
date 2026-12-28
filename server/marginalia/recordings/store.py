@@ -24,6 +24,7 @@ MAX_CHUNK = 16 * 1024**2
 ID = re.compile("[a-f0-9]{32}")
 lock = RLock()
 ACTIVE_SECONDS = 90
+STARTUP_SECONDS = 15
 
 
 class Session(BaseModel):
@@ -94,18 +95,26 @@ def update(record: dict, **changes) -> None:
 def load(rid: str) -> dict:
     folder(rid)
     try:
-        record = Session.model_validate(
-            read_json(private(rid, "session.json"))
+        record = Session.model_validate_json(
+            private(rid, "session.json").read_bytes()
         ).model_dump()
-    except (ValidationError, UnicodeError):
+    except FileNotFoundError:
+        raise HTTPException(404, "找不到錄製紀錄") from None
+    except ValidationError:
         raise HTTPException(404, "錄製紀錄損壞") from None
     if record["id"] != rid or record["video"] not in (None, f"rec-{rid}"):
         raise HTTPException(404, "找不到錄製紀錄")
     return record
 
 
-def active(rid: str) -> bool:
-    return time.time() - private(rid, "session.json").stat().st_mtime < ACTIVE_SECONDS
+def active(record: dict) -> bool:
+    # Before the second chunk a crash can leave a nearly empty session.
+    lease = STARTUP_SECONDS if record["nextChunk"] < 2 else ACTIVE_SECONDS
+    try:
+        modified = private(record["id"], "session.json").stat().st_mtime
+    except FileNotFoundError:
+        raise HTTPException(404, "找不到錄製紀錄") from None
+    return time.time() - modified < lease
 
 
 def original(record: dict) -> dict | None:
@@ -124,7 +133,7 @@ def describe(record: dict) -> dict:
         rid = record["id"]
         return {
             **record,
-            "active": active(rid),
+            "active": active(record),
             "protected": private(rid, "writer.sha256").exists(),
         }
     if record["state"] == "ready" and (marker := original(record)):
@@ -143,7 +152,7 @@ def check_writer(record: dict, writer: str | None, force: bool = False) -> None:
         and hashlib.sha256(writer.encode()).digest() == digest.read_bytes()
     ):
         return
-    if force and not active(rid):
+    if force and not active(record):
         return
     raise HTTPException(409, "另一台裝置正在錄製。請回到原本的裝置儲存。")
 
