@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import cache
 from importlib.resources import files
 from itertools import pairwise
@@ -20,17 +21,22 @@ def _converter():
     # original character for shared forms such as 余, 于, 干, 后 and 里.
     dictionary = files("opencc").joinpath("dictionary")
     simplified = set()
-    forms_in_use = set("么昵雇霉肴虱")  # Taiwan usages absent from the reverse table.
+    forms_in_use = set("么昵雇霉肴虱迹")  # Taiwan usages absent from the reverse table.
     for line in dictionary.joinpath("STCharacters.txt").read_text("utf-8").splitlines():
         source, *forms = line.split()
         simplified.add(source)
         forms_in_use.update(forms)
-    for line in dictionary.joinpath("TSCharacters.txt").read_text("utf-8").splitlines():
-        forms_in_use.add(line.split()[0])
+    traditional = {
+        line.split()[0]
+        for line in dictionary.joinpath("TSCharacters.txt")
+        .read_text("utf-8")
+        .splitlines()
+    }
+    forms_in_use.update(traditional)
+    traditional -= simplified
     simplified -= forms_in_use
 
-    # Allow shared characters only in attested phrases with a simplified
-    # marker. 台 -> 臺 is an optional spelling change even within such phrases.
+    # Mixed-script lines need local evidence before changing shared characters.
     phrases = {}
     for line in dictionary.joinpath("STPhrases.txt").read_text("utf-8").splitlines():
         phrase, target, *_ = line.split()
@@ -39,28 +45,49 @@ def _converter():
         offsets = [
             i
             for i, (a, b) in enumerate(zip(phrase, target))
-            if a != b and a not in simplified and (a, b) != ("台", "臺")
+            if a != b and a not in simplified
         ]
         if offsets:
             phrases[phrase] = offsets
-    return OpenCC("s2tw"), simplified, phrases, max(map(len, phrases))
+    return OpenCC("s2tw"), simplified, traditional, phrases, max(map(len, phrases))
+
+
+# OpenCC can interpret surnames as common words and 只影 as a classifier.
+_PRESERVE = re.compile(
+    r"(?<=姓).|[余于范干岳云游朴郁涂咸](?=教授|老[师師]|同[学學]|先生|女士|主任|博士|助教|[医醫][生師师])"
+    r"|后里(?!面|边|头)|只(?=影响)"
+)
 
 
 def traditional(text: str) -> str:
-    converter, simplified, phrases, longest = _converter()
-    if simplified.isdisjoint(text):
+    converter, simplified, traditional_only, phrases, longest = _converter()
+    change = {i for i, char in enumerate(text) if char in simplified}
+    # 么 is valid in 么妹, but 怎么 can be the only cue after an English term.
+    change.update(m.end() - 1 for m in re.finditer(r"[什怎这那多]么", text))
+    if not change:
         return text
     converted = converter.convert(text)
     if len(converted) != len(text):
         return text  # Cannot safely align the substitutions to Whisper words.
-    # OpenCC chooses the output in context (頭髮 vs 發展). Copy changes
-    # only at supported positions so mixed-script names survive too.
-    change = {i for i, char in enumerate(text) if char in simplified}
-    for start in range(len(text)):
-        for end in range(start + 2, min(start + longest, len(text)) + 1):
-            if offsets := phrases.get(text[start:end]):
-                change.update(start + i for i in offsets)
-    return "".join(converted[i] if i in change else c for i, c in enumerate(text))
+    # In a simplified line, use the entire context, even for words with
+    # no distinguishing character of their own (然后, 后面, 里面).
+    if traditional_only.isdisjoint(text):
+        # OpenCC sometimes takes 本里 as a district name in 课本里面.
+        converted = converted.replace("里面", "裡面")
+        change = set(range(len(text)))
+    else:
+        for start in range(len(text)):
+            for end in range(start + 2, min(start + longest, len(text)) + 1):
+                if offsets := phrases.get(text[start:end]):
+                    change.update(start + i for i in offsets)
+    for match in _PRESERVE.finditer(text):
+        for i in range(*match.span()):
+            if text[i] not in simplified:
+                change.discard(i)
+    return "".join(
+        converted[i] if i in change and (c, converted[i]) != ("台", "臺") else c
+        for i, c in enumerate(text)
+    )
 
 
 def clips(turns, total):

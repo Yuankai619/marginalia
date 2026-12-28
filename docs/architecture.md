@@ -299,6 +299,8 @@ Every editor (page notes, handout sections) goes through `apps/web/src/lib/draft
 - **Replacing.** Saving names the version it was written on, and a conflict is always the user's choice. Text given up
   there can be brought back only while nothing newer has been typed in its place. Unsaved text of a handout section that
   is gone (the handout was generated again with fewer) moves to a new last section, which is saved like any other.
+  An in-flight save can move its draft only while the original edit is still open. Check before and after refreshing
+  the handout. Reopening the same section starts a new edit.
 
 Mock exam answers and the exam setup form are also kept under the exam's `uid`.
 
@@ -823,6 +825,9 @@ The common fields below include nullable `video`, `mediaUrl` and `job`.
   After a crash, recover the last contiguous prefix. The last incomplete media packet may be lost.
   Show source-specific meters before capture. Missing shared audio must be explicit.
 - `recording → processing → ready`, or `processing → failed` on error, cancellation or restart.
+  Keep reporting `processing` until the recording job leaves the queue and finishes,
+  even when the result is already on disk. This prevents a premature move or delete.
+  A persisted `ready` result remains ready after a restart without the original job.
   Repeating finish with the same count while processing or ready returns current state.
   Use GET recording to poll, and standard `/api/jobs/{job}` or SSE for progress of kind
   `recording`. Finish serializes with the existing CPU jobs. No slide deck, model login or
@@ -837,7 +842,8 @@ The common fields below include nullable `video`, `mediaUrl` and `job`.
   the video there renames the recording.
 - Confirm deletion explicitly. It removes the recording folder, media, generated video
   directory (including transcript), alignment references and manifest entry. Independently
-  enrolled voiceprints, course notes and other materials survive. A changed source is a 409.
+  enrolled voiceprints (including sample source metadata), course notes and other materials
+  survive. A changed source is a 409.
   Only an untouched, empty course created for this recording is automatically removed.
 
 ### Result, corrections and optional enrollment
@@ -870,6 +876,8 @@ confirmation. Only explicit enrollment persists a voice embedding.
 | PATCH | `/api/recordings/{r}/speakers/{s}` | `{dismissSuggestion:string}` | Result. Reject this proposed name without changing the label or library. |
 | PATCH | `/api/recordings/{r}/speakers/{s}` | `{undoConfirmation:string}` | Result. Undo this confirmation and remove only its sample. |
 | GET | `/api/voiceprints` | | Voiceprint[] |
+| GET | `/api/voiceprints/{p}/samples` | | VoiceprintSample[] in enrollment order within each original profile. |
+| DELETE | `/api/voiceprints/{p}/samples/{id}` | | 204. Remove one sample including its microphone variant and provenance. The last removal deletes the profile. An unknown or mismatched profile or sample returns 404. |
 | PATCH | `/api/voiceprints/{p}` | `{name:string}` | Voiceprint |
 | POST | `/api/voiceprints/{p}/merge` | `{source:string}` | Voiceprint. Keep p and its name, combine samples and remove source. |
 | DELETE | `/api/voiceprints/{p}` | | 204. Delete the stored embeddings. Historical recording labels and original media remain. |
@@ -883,6 +891,10 @@ Send it back for that recording and speaker to undo, even after a reload. A stal
 unrelated handle returns 409. Undo keeps later role and manual name edits. Otherwise
 it restores the uncertain label and the suggestion if its entry still exists. It does
 not re-create a deleted voiceprint or remove any other sample after a merge.
+After a 409 on a suggestion or undo, refresh the result before offering another action. Serialize changes to a
+report because each response replaces the whole report. Keep the displayed input and
+consent fixed while saving. After undo, remind the user to check other recordings
+where this sample might have influenced a name. Earlier results are never relabeled.
 
 Check for an exact trimmed name in the library before enrolling. After confirming it is
 the same person, pass the existing id in `addTo` together with `name` and `enroll:true`.
@@ -892,6 +904,13 @@ records can be merged explicitly.
 
 Voiceprint is `{id,name,createdAt,samples:integer}`. A library rename applies to future
 matches. Results are snapshots. Deleted or merged-away references resolve to null.
+VoiceprintSample is `{id,addedAt:string|null,source:{recording,title,recordedAt,speaker}|null}`.
+The opaque sample id survives profile merges. The source is a snapshot at enrollment
+with the recording id, title, capture start time and speaker id (e.g. `s1`). Keep these
+fields and the enrollment time even after renaming or deleting the recording. Old
+samples without this information return null for each unknown field. Explain retention
+when deleting a recording, confirm individual removals and warn before the last one.
+Removing a sample in the library preserves past labels, including the original speaker's.
 Never expose vectors, samples of speech or similarity matrices through the library API.
 
 ### Files
@@ -905,13 +924,18 @@ Never expose vectors, samples of speech or similarity matrices through the libra
 - `voiceprints.json` in this same private root holds versioned model-specific records,
   each with metadata, `vectors` (original samples) and optional `channels` (one simulated
   microphone variant per new sample). Both arrays contain private 192-dimensional unit
-  vectors. An optional `confirmations` object maps an opaque confirmation id to a pair
-  of zero-based offsets into these arrays. Older samples may lack the simulated vector.
-  Adjust both offsets on merge and removal. Only the id and previous label information
-  accompany a confirmation in `result.json`. Write this undo information before adding
-  a sample and remove it after deleting the sample. If the referenced entry exists but
-  lacks that id after an interruption, read the previous label. No backup copy of the
-  sample is needed. Old entries without variants remain readable. Restrict access to the owner. Replace
+  vectors. Each row in `sampleInfo` corresponds to the original at the same index and holds
+  VoiceprintSample plus a private zero-based `channel` index or null. Update indices on
+  merge or removal. Upgrade legacy arrays on read and persist on the next change. Keep
+  the ids and index pairs from legacy `confirmations`, deriving other stable ids from
+  profile id and position. In a partially paired legacy array an omitted channel index
+  means the association is unknown. Removing such a sample also drops unpaired variants.
+  The private speaker row in `result.json` has a `sampleId` for manual enrollment or a
+  `confirmation` with the sample id and previous label for undo. Before confirmation
+  or undo, persist `pending:true` in that object. When interrupted and the profile still
+  exists, recover the old label if the sample is missing. Once confirmed, remove the
+  pending flag so an explicit removal in the library keeps the confirmed name intact.
+  No backup copy of the sample is needed. Restrict access to the owner. Replace
   atomically on edits and deletion. On startup and before rewriting the library, remove
   abandoned atomic writes matching `.tmp-<32 lowercase hex digits>` directly in this root
   under the library lock. Never log vectors or send them to a model service,
@@ -973,12 +997,14 @@ Whisper keeps its existing model setting and cache.
   Short turns can echo a supplied prompt and replace opening words. The recording
   decoder never supplies a title, language hint, slide vocabulary or previous text.
   After decoding, use the OpenCC character dictionaries to find simplified forms
-  that are not also traditional forms. Keep lines without these markers intact.
-  Run s2tw on the whole phrase for context (發展 versus 頭髮). Apply changes only
-  at marked positions or where a dictionary phrase containing a marker supports
-  the change (such as 会后 → 會後). This keeps 余教授 and 干擾 in mixed-script lines. Reuse
-  the same conversion for word labels. Shared spellings alone can remain ambiguous
-  (e.g. 里面), and rare names or historical variants can still be misread. Word times are
+  that are not also traditional forms and include common simplified spellings such as
+  怎么. Keep lines without these markers intact.
+  For a simplified segment with no traditional-only characters, apply s2tw to the
+  whole segment so phrases such as 然后, 后面 and 里面 also convert. Protect common
+  surnames before titles (余教授, 范老師) and after 姓. In mixed-script segments change
+  only marked characters and dictionary phrases containing one (会后 → 會後).
+  Use the same conversion for word labels. Segments made only of shared spellings
+  can remain ambiguous. Rare names or historical variants can still be misread. Word times are
   offset to the media clock. A zero-length word uses the speaker at that instant under
   half-open interval semantics. Keep single-speaker lines intact. For a
   hand-off, assign by word overlap and join consecutive words with the same attribution.

@@ -53,6 +53,9 @@ function Report({
     setCaptions(url);
     return () => URL.revokeObjectURL(url);
   }, [result]);
+  // Each speaker change returns the whole report, so only one may be in flight.
+  const [busy, setBusy] = useState(false);
+  const actions = { recording: recording.id, update, busy, setBusy };
   const [speaker, setSpeaker] = useState("");
   const [limit, setLimit] = useState(150);
   const names = new Map(result.speakers.map((s) => [s.id, s.name]));
@@ -132,18 +135,10 @@ function Report({
                     </p>
                   )}
                   {(s.suggestion || s.undoConfirmation) && (
-                    <Suggestion
-                      recording={recording.id}
-                      speaker={s}
-                      update={update}
-                    />
+                    <Suggestion {...actions} speaker={s} />
                   )}
                 </div>
-                <EditSpeaker
-                  recording={recording.id}
-                  speaker={s}
-                  update={update}
-                />
+                <EditSpeaker {...actions} speaker={s} />
               </li>
             ))}
           </ul>

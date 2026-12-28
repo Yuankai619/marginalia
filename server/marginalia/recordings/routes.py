@@ -211,6 +211,15 @@ def router(jobs) -> APIRouter:
     def voiceprints():
         return [library.public(e) for e in library.read().values()]
 
+    @api.get("/voiceprints/{pid}/samples")
+    def samples(pid: str):
+        return library.samples(pid)
+
+    @api.delete("/voiceprints/{pid}/samples/{sample}", status_code=204)
+    def remove_sample(pid: str, sample: str):
+        library.remove_sample(pid, sample)
+        return Response(status_code=204)
+
     @api.patch("/voiceprints/{pid}")
     def rename(pid: str, body: Rename):
         return library.update(pid, name=body.name)

@@ -97,7 +97,7 @@ function DeleteRecording({
       !(await ask({
         title: `刪除「${item.title}」？`,
         description:
-          "錄製檔、逐字稿、投影片對應和說話者結果都會刪除，無法復原。已存入聲紋庫的樣本會保留。",
+          "錄製檔、逐字稿、投影片對應和說話者結果都會刪除，無法復原。聲紋樣本和錄製名稱、時間會留在聲紋庫，可個別移除。",
         confirm: "刪除",
         danger: true,
       }))

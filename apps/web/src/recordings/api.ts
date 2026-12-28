@@ -41,6 +41,17 @@ export type Result = {
   }[];
 };
 
+export type VoiceprintSample = {
+  id: string;
+  addedAt: string | null;
+  source: {
+    recording: string;
+    title: string;
+    speaker: string;
+    recordedAt: string;
+  } | null;
+};
+
 export type Voiceprint = {
   id: string;
   name: string;
