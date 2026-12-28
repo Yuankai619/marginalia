@@ -1,3 +1,18 @@
+export const platforms = [
+  {
+    name: "Linux",
+    file: "marginalia-desktop-linux-x86_64.tar.gz",
+    "zh-TW": [
+      "Ubuntu 22.04 以上，x86_64",
+      "解壓縮後執行 <code>./install.sh</code>，或直接開啟資料夾裡的 <code>marginalia</code>。",
+    ],
+    en: [
+      "Ubuntu 22.04 or later, x86_64",
+      "Extract the archive and run <code>./install.sh</code> or open <code>marginalia</code> directly.",
+    ],
+  },
+];
+
 export const zh = {
   lang: "zh-TW",
   locale: "zh_TW",
@@ -9,6 +24,13 @@ export const zh = {
   skip: "跳到主要內容",
   theme: "深色模式",
   start: "開始使用",
+  download: "下載桌面版",
+  preview: "這是 0.1.0 預覽版。macOS 和 Windows 版正在準備，完成後會放在這裡。",
+  updates: "這一版不會自動檢查更新，請回到這裡下載新版。",
+  privacy:
+    "課程和錄影留在你的電腦。產生筆記和使用助教需要自己的 Claude 或 Codex 帳號，相關內容會傳送給你選用的服務。",
+  dependencies:
+    "首次開啟時，Marginalia 會檢查需要另裝的 FFmpeg、Poppler 和匯入 .pptx 所需的 LibreOffice，並提供安裝指令。要產生筆記或使用助教，請安裝 Claude Code 並登入。若使用 Codex，請安裝 Codex CLI 並登入。",
   headline: "<span>把上課錄影</span><span>變成<mark>逐頁筆記</mark></span>",
   intro:
     "Marginalia 會比對投影片和錄影，把老師的解說整理在每一頁旁邊。讀到想重聽的地方，點一下筆記裡的時間，就能回到那一秒。",
@@ -54,7 +76,7 @@ export const zh = {
   copied: "已複製",
   selected: "已選取指令",
   tools:
-    "請在 Linux 或 macOS 上安裝，目前不支援直接在 Windows 上執行。準備好 Git、Node.js 22、pnpm 10.17.0、Python 3.12、uv、Poppler 和 FFmpeg。使用 PowerPoint 另需 LibreOffice。安裝 Claude Code 並登入訂閱帳號後，在終端機執行下列指令。",
+    "從原始碼安裝的網頁版目前支援 Linux 和 macOS，尚不支援直接在 Windows 上執行。準備好 Git、Node.js 22、pnpm 10.17.0、Python 3.12、uv、Poppler 和 FFmpeg。使用 PowerPoint 另需 LibreOffice。安裝 Claude Code 並登入訂閱帳號後，在終端機執行下列指令。",
   first:
     "打開 <code>http://localhost:5173</code>，按「新增課程」，輸入名稱後按「建立課程」。把有權交給 Claude 處理的簡報和錄影拖到課程頁，按「產生筆記」，選好簡報後按「開始」。",
   share: "匯出唯讀課程",
@@ -73,6 +95,15 @@ export const en = {
   skip: "Skip to content",
   theme: "Dark mode",
   start: "Get started",
+  download: "Download the desktop app",
+  preview:
+    "Version 0.1.0 is a preview. We’re preparing the macOS and Windows versions and will post them here when they’re ready.",
+  updates:
+    "This version doesn’t check for updates. Come back here to download new versions.",
+  privacy:
+    "Courses and recordings stay on your computer. Generating notes and using the tutor require your own Claude or Codex account. Relevant content goes to the service you choose.",
+  dependencies:
+    "On first launch, Marginalia checks for FFmpeg, Poppler and LibreOffice (for .pptx imports) and shows how to install them. To generate notes or use the tutor, install Claude Code and sign in. If you use Codex, install the Codex CLI and sign in instead.",
   headline: "Lecture notes, <mark>slide by slide</mark>",
   intro:
     "Marginalia matches your slides to a lecture recording and puts the explanation beside each slide. Click a time in your notes to hear it again.",
@@ -119,7 +150,7 @@ export const en = {
   copied: "Copied",
   selected: "Selected",
   tools:
-    "Use Linux or macOS. Running directly on Windows is currently unsupported. You’ll need Git, Node.js 22, pnpm 10.17.0, Python 3.12, uv, Poppler and FFmpeg. For PowerPoint, add LibreOffice. Install Claude Code, sign in with your subscription, then run these commands in a terminal.",
+    "The web app installed from source supports Linux and macOS. It doesn’t currently support running directly on Windows. You’ll need Git, Node.js 22, pnpm 10.17.0, Python 3.12, uv, Poppler and FFmpeg. For PowerPoint, add LibreOffice. Install Claude Code, sign in with your subscription, then run these commands in a terminal.",
   first:
     "Open <code>http://localhost:5173</code>, click 新增課程 (New course), enter a name and click 建立課程 (Create course). Drag a deck and a recording you have permission to share with Claude onto the course page. Click 產生筆記 (Generate notes), select the deck and click 開始 (Start).",
   share: "Export a read-only course",

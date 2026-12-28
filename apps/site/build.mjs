@@ -1,6 +1,6 @@
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { en, zh } from "./content.mjs";
+import { en, platforms, zh } from "./content.mjs";
 
 const base = "/marginalia/";
 const url = `https://yuankai619.github.io${base}`;
@@ -119,6 +119,7 @@ ${head(page, other)}
     <div class="intro">
       <h1>${page.headline}</h1>
       <p>${page.intro}</p>
+      <a class="start" href="#download">${page.download} ${arrow}</a>
       ${orbit}
     </div>
     <fieldset>
@@ -132,6 +133,22 @@ ${head(page, other)}
     <section id="start">
       <h2>${page.before}</h2>
       <dl>${page.facts.map(([q, a]) => `<dt>${q}</dt><dd>${a}</dd>`).join("\n        ")}</dl>
+    </section>
+    <section id="download">
+      <h2>${page.download}</h2>
+      <div>
+        <p>${page.preview}</p>
+        <p>${page.updates}</p>
+        <dl>${platforms
+          .map((platform) => {
+            const [requirements, instructions] = platform[page.lang];
+            return `<dt><a class="start" href="${repo}/releases/download/desktop-v0.1.0-preview.1/${platform.file}">${platform.name} ${external}</a> ${requirements}</dt>
+          <dd>${instructions}</dd>`;
+          })
+          .join("\n        ")}</dl>
+        <p>${page.dependencies}</p>
+        <p>${page.privacy}</p>
+      </div>
     </section>
     <section id="install">
       <div>
