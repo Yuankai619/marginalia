@@ -23,7 +23,7 @@ The interface, generated notes, and agent replies use Traditional Chinese (Taiwa
 
 ## Desktop app
 
-`apps/desktop` is a native app (Rust + GPUI) with the web app's features except recording and speaker recognition, which starts the local backend by itself. Courses stay on your computer; writing notes, exam prep and the assistant send the related content to the Claude or Codex account you are signed in to. There is no release yet: [docs/desktop.md](docs/desktop.md) explains how to build it, and [docs/desktop-parity.md](docs/desktop-parity.md) compares it with the web app.
+`apps/desktop` is a native app (Rust + GPUI) that starts the local backend and supports recording and speaker recognition. Courses stay on your computer; writing notes, exam prep and the assistant send the related content to the Claude or Codex account you are signed in to. There is no release yet: [docs/desktop.md](docs/desktop.md) explains how to build it, and [docs/desktop-parity.md](docs/desktop-parity.md) compares it with the web app.
 
 ![The desktop app with synthetic demo content: slide, note and study assistant side by side](docs/images/desktop.png)
 
@@ -135,18 +135,19 @@ That deck ID is an example: replace it with one in your manifest. Rendering is r
 
 ### Record a class or meeting
 
-In the local web app, open **錄製**. Choose **只錄麥克風** for an in-person class or **畫面與聲音**
-for a meeting. Share the meeting tab with tab audio enabled, speak and play audio to check
-both meters. Availability depends on the browser and OS. Use localhost or a secure origin.
-Get participants' consent before recording or saving a voiceprint.
+Open **錄製** and choose **只錄麥克風** for an in-person class or **畫面與聲音** for a meeting.
+On desktop, select a screen or window and test the inputs. System audio may include other apps.
+See [desktop capture requirements](docs/desktop.md#錄製與說話者). In the local web app, use
+localhost or a secure origin and share the meeting tab with tab audio enabled. Speak and play
+audio to check both meters. Get participants' consent before recording or saving a voiceprint.
 
 Leave the course selector at its default to create a course on start. After stopping, review
 playback and the speaker transcript, correct roles, or opt in to saving a named voiceprint
 for future matching. **聲紋庫** manages names, merges and deletion. **改名或移動** lets you
 move a recording before aligning slides. Add the deck and use the normal note pipeline.
 
-For an interrupted capture, return to **錄製** in the same browser profile and select
-**復原並儲存**. Unsent chunks live in IndexedDB until acknowledged. The last unflushed
+For an interrupted capture, return to **錄製** on the same desktop or browser profile and select
+**復原並儲存**. Unsent chunks stay in the app data folder or browser IndexedDB until acknowledged. The last unflushed
 seconds may be lost. Keep enough disk space for the recording and remux. See the
 [recording contract](docs/architecture.md#local-recording-and-speakers-v1) for recovery,
 local model downloads, privacy and recognition limits. The usual static export **includes

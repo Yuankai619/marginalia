@@ -298,10 +298,18 @@ impl Session {
         &self.folder
     }
 
+    pub fn busy_except_recording(&self) -> bool {
+        self.jobs.values().any(|job| !job.state.finished() && job.kind != "recording")
+            || self.working.iter().any(|(alive, _)| alive.strong_count() > 0)
+    }
+
     /// What quitting now would cut off, in the user's words.
     pub fn busy(&self) -> Option<String> {
         let mut names: Vec<&str> = Vec::new();
-        if self.jobs.values().any(|job| !job.state.finished()) {
+        if self.jobs.values().any(|job| !job.state.finished() && job.kind == "recording") {
+            names.push("整理錄製與逐字稿");
+        }
+        if self.jobs.values().any(|job| !job.state.finished() && job.kind != "recording") {
             names.push("產生筆記或考試的工作");
         }
         for (_, name) in self.working.iter().filter(|(alive, _)| alive.strong_count() > 0) {

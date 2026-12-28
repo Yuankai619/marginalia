@@ -1,5 +1,7 @@
 //! The floating lecture player (apps/web/src/components/VideoPlayer.tsx), with the controls a browser draws itself.
 
+mod projection;
+
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui_kit::{
@@ -70,6 +72,8 @@ pub struct PlayerView {
     speed: f64,
     second: u64,
     progress: Entity<SliderState>,
+    volume: Entity<SliderState>,
+    projection: Option<gpui_kit::AnyWindowHandle>,
     /// Where the handle is while it is dragged.
     dragged: Option<f64>,
     focus: FocusHandle,
@@ -103,7 +107,26 @@ impl PlayerView {
             }
             cx.notify();
         });
-        cx.on_release(|view, cx| view.drop_picture(cx)).detach();
+        let level = settings(cx).volume.min(100);
+        let volume = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(f32::from(level)));
+        cx.subscribe(&volume, |view, _, event: &SliderEvent, cx| {
+            let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+            let level = value.end() as u8;
+            configure(cx, |s| {
+                s.volume = level;
+                s.muted = level == 0;
+            });
+            if let State::Open(player) = &mut view.state {
+                player.set_volume(f32::from(level) / 100.);
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.on_release(|view, cx| {
+            view.drop_picture(cx);
+            view.close_projection(cx);
+        })
+        .detach();
         let mut view = Self {
             second: target.time as u64,
             target,
@@ -117,6 +140,8 @@ impl PlayerView {
             shape: Shape::Usual,
             speed: 1.,
             progress,
+            volume,
+            projection: None,
             dragged: None,
             focus: cx.focus_handle(),
             opening: None,
@@ -175,7 +200,11 @@ impl PlayerView {
                 let size = view.pixels(window);
                 let player = opened.and_then(|(source, output)| {
                     let mut player = Player::new(source, output, view.target.time, size)?;
-                    player.set_volume(if settings(cx).muted { 0. } else { 1. });
+                    player.set_volume(if settings(cx).muted {
+                        0.
+                    } else {
+                        f32::from(settings(cx).volume.min(100)) / 100.
+                    });
                     if view.speed != 1. {
                         player.set_speed(view.speed)?;
                     }
@@ -342,6 +371,16 @@ impl PlayerView {
             .pr_1p5()
             .child(ui::icon(IconName::Film).text_color(t.muted_foreground))
             .child(div().flex_1().min_w_0().ml_1().truncate().font_px(12.5).medium().child(self.title.clone()))
+            .child(
+                ui::tool("picture-in-picture", IconName::ExternalLink, "子母畫面")
+                    .xsmall()
+                    .on_click(cx.listener(|view, _, window, cx| view.project(false, window, cx))),
+            )
+            .child(
+                ui::tool("fullscreen", IconName::Maximize, "全螢幕")
+                    .xsmall()
+                    .on_click(cx.listener(|view, _, window, cx| view.project(true, window, cx))),
+            )
             .child(if small {
                 button("bigger", IconName::Maximize2, "放大播放器", Shape::Usual)
             } else {
@@ -375,6 +414,7 @@ impl PlayerView {
             .w_full()
             .bg(gpui_kit::black())
             .map(|screen| match self.shape {
+                _ if self.projection.is_some() => screen.flex_1().min_h_0(),
                 Shape::Large => screen.flex_1().min_h_0(),
                 Shape::Usual => screen.h(px(247.)),
                 Shape::Small => screen.h(px(146.)),
@@ -427,7 +467,7 @@ impl PlayerView {
             _ => now,
         };
         let muted = settings(cx).muted;
-        let view = cx.entity();
+        let view = cx.weak_entity();
         let speed = self.speed;
         let (icon, label) = if player.playing() {
             (IconName::Pause, "暫停")
@@ -456,7 +496,7 @@ impl PlayerView {
                                 let view = view.clone();
                                 menu.item(PopupMenuItem::new(format!("{choice}×")).checked(choice == speed).on_click(
                                     move |_, window, cx| {
-                                        view.update(cx, |view, cx| {
+                                        let _ = view.update(cx, |view, cx| {
                                             view.speed = choice;
                                             view.act(window, cx, |player| player.set_speed(choice));
                                         });
@@ -470,12 +510,18 @@ impl PlayerView {
                     let (icon, label) =
                         if muted { (IconName::VolumeX, "開啟聲音") } else { (IconName::Volume2, "靜音") };
                     row.child(ui::tool("mute", icon, label).on_click(cx.listener(move |view, _, window, cx| {
+                        if muted && settings(cx).volume == 0 {
+                            view.volume.update(cx, |slider, cx| slider.set_value(100., window, cx));
+                            configure(cx, |s| s.volume = 100);
+                        }
                         configure(cx, |settings| settings.muted = !muted);
+                        let level = f32::from(settings(cx).volume.min(100)) / 100.;
                         view.act(window, cx, |player| {
-                            player.set_volume(if muted { 1. } else { 0. });
+                            player.set_volume(if muted { level } else { 0. });
                             Ok(())
                         });
                     })))
+                    .child(div().w(px(58.)).mx_1().child(Slider::new(&self.volume).accessibility_label("音量")))
                 })
                 .when(!self.captions.is_empty(), |row| {
                     let shown = self.show_captions;
@@ -487,20 +533,22 @@ impl PlayerView {
                         },
                     )))
                 })
-                .child({
-                    let large = self.shape == Shape::Large;
-                    let (icon, label, shape) = if large {
-                        (IconName::Shrink, "離開大畫面", Shape::Usual)
-                    } else {
-                        (IconName::Expand, "大畫面", Shape::Large)
-                    };
-                    Button::new("large")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(icon))
-                        .tooltip(label)
-                        .accessibility_label(label)
-                        .on_click(cx.listener(move |view, _, window, cx| view.reshape(shape, window, cx)))
+                .when(self.projection.is_none(), |row| {
+                    row.child({
+                        let large = self.shape == Shape::Large;
+                        let (icon, label, shape) = if large {
+                            (IconName::Shrink, "離開大畫面", Shape::Usual)
+                        } else {
+                            (IconName::Expand, "大畫面", Shape::Large)
+                        };
+                        Button::new("large")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(icon))
+                            .tooltip(label)
+                            .accessibility_label(label)
+                            .on_click(cx.listener(move |view, _, window, cx| view.reshape(shape, window, cx)))
+                    })
                 })
             })
     }
@@ -509,6 +557,17 @@ impl PlayerView {
 impl Render for PlayerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *tokens(cx);
+        if self.projection.is_some() {
+            return div()
+                .absolute()
+                .right_4()
+                .bottom_4()
+                .child(
+                    ui::outline("bring-back", "收回播放器")
+                        .on_click(cx.listener(|view, _, _, cx| view.close_projection(cx))),
+                )
+                .into_any_element();
+        }
         let ring = t.ring;
         div()
             .id("player")
@@ -536,6 +595,7 @@ impl Render for PlayerView {
             .child(self.header(cx))
             .child(self.screen(cx))
             .child(self.controls(cx))
+            .into_any_element()
     }
 }
 

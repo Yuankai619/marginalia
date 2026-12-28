@@ -4,6 +4,6 @@ mod api;
 mod sse;
 mod types;
 
-pub use api::{Client, Error, Result, UploadFile, encode_segment};
+pub use api::*;
 pub use sse::FrameParser;
 pub use types::*;

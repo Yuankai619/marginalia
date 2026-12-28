@@ -5,6 +5,47 @@ The fast tests generate small signals, exercise FFmpeg, simulate inference and c
 moves, retries, the ambiguity rules, voiceprint deletion and public export. The following
 checks are opt-in. Use a fresh fixture root. Never point them at a personal course library.
 
+## Native desktop
+
+`cargo test --workspace --locked` exercises the native encoder with and without video,
+decodes a prefix with the last part removed, checks writer replay and protected recovery,
+and edits a synthetic speaker in a GPUI test window after cancelling enrollment.
+The capture tests also simulate a slow sync, audio overruns, a suspend gap, device
+errors and loss of the last source. Linux kills a deliberately frozen test encoder.
+Where Xvfb is installed, a disposable server exercises unmap, map and destroy.
+
+To exercise the update and folder guards during live capture, first start an **isolated**
+PulseAudio server with a synthetic default source, set `PULSE_SERVER` to its absolute
+`unix:/...` socket and `MARGINALIA_WHISPER_MODEL` to an empty local directory.
+Leave `MARGINALIA_COURSES` and `MARGINALIA_OPEN` unset so the temporary course is used.
+
+```sh
+MARGINALIA_TEST_PULSE="$PULSE_SERVER" cargo test --locked -p marginalia-desktop an_active_recording_blocks -- --ignored
+```
+
+The opt-in endurance check feeds three hours of synthetic 720p frames and PCM through
+the production muxer, encoder, fragment reader and disk queue at encoder speed. It
+checks both tracks with ffprobe. It does not open a capture device or run a model.
+
+```sh
+cargo test --locked -p marginalia-capture three_hours_of_capture -- --ignored --nocapture
+```
+
+For interactive tests use a separate Xvfb display, window manager, session bus, two
+PulseAudio null sinks and an isolated desktop data directory and course root. Monitor
+one sink as the microphone, leave the other as the default output. Check both meters
+with the generated speech below. Use a window displaying a clock. Check the last
+visible frame while minimized and after changing desktops, then check that the clock
+advances in the recording after each restore. Suspend only the test app and its
+capture children for 12 seconds, then compare the gap notice with the recording length.
+Close only the selected synthetic window and verify
+that its pixels disappear while speech continues. Pause the test backend, force-close
+the test app and restart with the same data. Recover the recording, name a speaker,
+cancel enrollment and open the editor again before opting in. Check the second session
+for a match, inspect and remove the sample, then check that the label was preserved.
+Repeat the interruption to export the unsent tail and compare it with the numbered
+files in the queue before discarding it. Keep screenshots and all media outside git.
+
 ## Synthetic, local speech
 
 From the repository root, with the normal dependencies installed, prepare four optional

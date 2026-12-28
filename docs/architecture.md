@@ -975,10 +975,38 @@ Never expose vectors, samples of speech or similarity matrices through the libra
 
 ### Local processing and privacy
 
-The server mixes no tracks. The recorder uses one media clock and a Web Audio compressor
-feeding one output track. If a microphone, shared audio or video ends, keep the remaining
-live inputs on the same recorder, warn in the UI and tab title, and finish when all inputs end.
-The web client opens IndexedDB `marginalia-recordings` v2. It waits for the strict
+The server mixes no tracks. Both clients use one media clock and one mixed audio track.
+If a microphone, shared audio or video ends, keep the remaining live inputs on the same
+recorder, warn in the UI and window or tab title, and finish when all inputs end.
+
+The desktop client stores a private queue in the app data directory, outside courses.
+Each courses folder has its own `recordings-<folder>` directory. The suffix is the
+desktop note digest (first 16 hex digits of SHA-256) of `recordings|<canonical courses path>|`.
+This keeps a copied course library from consuming another folder's pending media.
+The recording page and the update prompt both use the same queue and recovery rules.
+`recordings-<folder>/<r>/writer` contains the 32 lowercase hex digits of the random writer with
+no newline. It is synced before encoding starts. Files named by decimal chunk index
+(starting at `0`, no padding) are complete fragmented MP4 parts. Each file is synced
+and published atomically before its PUT. Delete only acknowledged parts. On recovery
+read the server cursor, replay any unacknowledged files in numeric order, then finish.
+A forced finish without the writer of a protected recording leaves the local tail intact.
+Local export concatenates only numbered parts, never the writer. A tail without its
+initialization segment may not play by itself. Remove the queue after successful
+completion or explicit discard.
+
+Desktop capture uses a 48 kHz mono mix, a limiter and optional 1280 × 720 video at
+10 frames per second. FFmpeg encodes a continuous AAC and optional H.264 stream.
+Each source buffers at most 300 ms of audio or the latest frame. An eight-fragment
+bounded channel separates FFmpeg output from synchronous disk writes. Only complete
+fragments committed to disk count towards a recoverable prefix. The last fragment
+and any queued but uncommitted data can be lost in a crash. The timer counts written
+100 ms media intervals. Report audio overruns and clock gaps of at least one second
+without backfilling a suspended interval. Request idle sleep inhibition while capturing.
+Allow five seconds for a lost final source to return. Terminate a stuck encoder after
+eight seconds without input progress or five seconds after stop, and finalize the
+complete prefix through the normal writer protocol.
+
+The web client uses a Web Audio compressor and opens IndexedDB `marginalia-recordings` v2. It waits for the strict
 read-write transaction adding the writer under the recording id in `writers` to commit
 before calling `MediaRecorder.start`. When upgrading it preserves the existing `parts`
 store and retires each v1 localStorage writer only after committing the copy. Finishing

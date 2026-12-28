@@ -4490,6 +4490,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "marginalia-capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ashpd 0.14.3",
+ "cpal",
+ "getrandom 0.4.4",
+ "marginalia-client",
+ "screencapturekit",
+ "tempfile",
+ "tokio",
+ "windows-capture",
+ "windows-sys 0.61.2",
+ "x11rb",
+ "zbus 6.9.0",
+]
+
+[[package]]
 name = "marginalia-client"
 version = "0.1.0"
 dependencies = [
@@ -4526,6 +4544,7 @@ dependencies = [
  "jiff 1.1.1",
  "log",
  "marginalia-backend",
+ "marginalia-capture",
  "marginalia-client",
  "marginalia-core",
  "marginalia-media",
@@ -7006,6 +7025,12 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "screencapturekit"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c26aa93dbf2f4edfc3646a9b9c4ab0d7acfb1b0e5938fe2d8d1d9a4e66b3502"
 
 [[package]]
 name = "scrypt"
