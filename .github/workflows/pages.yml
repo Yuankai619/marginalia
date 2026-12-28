@@ -4,6 +4,9 @@ on:
   pull_request:
     paths: &site-files
       - apps/site/**
+      - apps/web/src/**
+      - apps/web/package.json
+      - apps/web/tsconfig.json
       - .github/workflows/pages.yml
       - README.md
       - LICENSE
@@ -34,7 +37,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm --filter @marginalia/site install --frozen-lockfile
+      - run: pnpm --filter "@marginalia/site..." install --frozen-lockfile
       - run: pnpm --filter @marginalia/site build
       - name: Install Chromium and fonts
         run: |

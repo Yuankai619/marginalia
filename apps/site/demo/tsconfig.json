@@ -1,0 +1,14 @@
+{
+  "extends": "../../web/tsconfig.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": null,
+    "baseUrl": ".",
+    "types": ["vite/client"],
+    "paths": {
+      "@/lib/data": ["./data.ts"],
+      "react-router-dom": ["./router.tsx"],
+      "@/*": ["../../web/src/*"]
+    }
+  },
+  "include": ["."]
+}
