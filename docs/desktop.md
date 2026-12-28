@@ -203,6 +203,8 @@ cargo test --workspace --locked
 | macOS 14 以上，Apple 晶片 | `marginalia-desktop-macos-aarch64.zip` | `.tar.gz` |
 | Windows 10 以上，64 位元 | `marginalia-desktop-windows-x86_64.zip` | `.tar.gz` |
 
+Windows 版附上 Microsoft C++ 執行檔，剛裝好的 Windows 也能開。編譯好的程式會放進快取，只改打包時不必重新編譯；標籤一律重新編譯。
+
 沒有 Intel Mac 版：語音辨識用的 onnxruntime 已不提供該平台的套件。
 
 ### 發佈前要準備的金鑰與憑證

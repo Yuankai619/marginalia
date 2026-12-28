@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .. import config, trash
 from ..course_access import check_course
-from ..store import Course, atomic_output, read_json
+from ..store import Course, atomic_output, read_file, read_json
 
 MAX_CHUNK = 16 * 1024**2
 ID = re.compile("[a-f0-9]{32}")
@@ -98,7 +98,7 @@ def load(rid: str) -> dict:
     folder(rid)
     try:
         record = Session.model_validate_json(
-            private(rid, "session.json").read_bytes()
+            read_file(private(rid, "session.json"))
         ).model_dump()
     except FileNotFoundError:
         raise HTTPException(404, "找不到錄製紀錄") from None
