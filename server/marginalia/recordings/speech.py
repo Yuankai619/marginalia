@@ -10,7 +10,7 @@ from itertools import pairwise
 import numpy as np
 from opencc import OpenCC
 
-from .. import cancel, config, gpu, transcribe
+from .. import cancel, config, gpu, speech_model, transcribe
 from ..store import unlink_output, write_json
 from .models import RATE
 
@@ -210,21 +210,21 @@ def decode(course, vid, pcm, turns, progress):
                 partial, {"segments": segments, "sourceFingerprint": fingerprint}
             )
 
-    transcribe.fetch_model(config.WHISPER_MODEL, lambda message: progress(0, message))
+    model = speech_model.fetch(config.WHISPER_MODEL, lambda message: progress(0, message))
     spans = list(clips(turns, total))
     if config.GPU:
         gpu.run(
             _decode,
             np.asarray(pcm),
             spans,
-            config.WHISPER_MODEL,
+            model,
             on_start=start,
             on_item=receive,
             on_wait=lambda: progress(0, "顯示卡忙碌中，排隊等候"),
         )
     else:
         start("auto")
-        for clip in _decode("auto", pcm, spans, config.WHISPER_MODEL):
+        for clip in _decode("auto", pcm, spans, model):
             receive(clip)
 
     cancel.checkpoint()

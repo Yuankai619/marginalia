@@ -105,9 +105,12 @@ def main() -> None:
     for segment in result["segments"]:
         print(segment.get("speaker"), segment["text"])
     text = " ".join(segment["text"] for segment in result["segments"]).lower()
-    missing = [word for word in ("meeting", "network", "server", "message") if word not in text]
-    if len(result["speakers"]) != 2 or missing:
-        raise SystemExit(f"{len(result['speakers'])} speakers instead of 2, words not heard: {missing}")
+    missing = [word for word in ("meeting", "question", "server", "message") if word not in text]
+    speakers = {speaker["id"] for speaker in result["speakers"]}
+    # A few words may stay without a speaker, but both must have said something.
+    heard = {segment.get("speaker") for segment in result["segments"] if segment["text"].strip()} & speakers
+    if len(speakers) != 2 or heard != speakers or missing:
+        raise SystemExit(f"speakers {sorted(speakers)}, with words {sorted(heard)}, words not heard: {missing}")
     print("the packed backend transcribes a recording and tells its speakers apart")
 
 

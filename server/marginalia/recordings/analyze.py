@@ -161,6 +161,8 @@ def process(course, rid: str, progress) -> None:
                     turns,
                     lambda f, msg: progress(0.28 + f * 0.70, msg),
                 )
+            except JobError as exc:
+                raise JobError(f"錄製已保留。{exc}") from exc
             except Exception as exc:
                 raise JobError(
                     "轉錄失敗。錄製已保留，請檢查 Whisper 模型與可用記憶體後重試"

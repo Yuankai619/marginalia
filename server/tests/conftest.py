@@ -1,12 +1,12 @@
 import pytest
 
-from marginalia import config, transcribe
+from marginalia import config, speech_model
 from marginalia.store import Course
 
 
 @pytest.fixture(autouse=True)
 def no_model_download(monkeypatch):
-    monkeypatch.setattr(transcribe, "fetch_model", lambda *_: None)
+    monkeypatch.setattr(speech_model, "fetch", lambda name, _: name)
 
 
 @pytest.fixture
