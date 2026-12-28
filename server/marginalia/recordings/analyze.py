@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import tempfile
 from contextlib import contextmanager
+from uuid import uuid4
 
 import numpy as np
 from fastapi import HTTPException
@@ -167,6 +168,18 @@ def process(course, rid: str, progress) -> None:
     store.update(record, state="ready")
 
 
+def _restore(speaker: dict) -> None:
+    previous = speaker.pop("confirmation")
+    if not previous.get("edited"):
+        speaker.update(
+            name=previous["name"],
+            match="uncertain",
+            suggestion=previous["suggestion"],
+            voiceprint=None,
+            canEnroll=True,
+        )
+
+
 def result(rid: str) -> dict:
     store.folder(rid)
     data = read_json(store.private(rid, "result.json"))
@@ -174,6 +187,13 @@ def result(rid: str) -> dict:
         raise HTTPException(409, "說話者分析尚未完成")
     entries = library.read()
     for s in data["speakers"]:
+        # The undo handle is durable before the sample is added, and removed
+        # after the sample. Recover either interrupted write on the next read.
+        mark = s.get("confirmation")
+        if mark and mark["suggestion"] in entries:
+            entry = entries[mark["suggestion"]]
+            if mark["id"] not in entry.get("confirmations", {}):
+                _restore(s)
         if s["voiceprint"] not in entries:
             s["voiceprint"] = None
         s["canEnroll"] = s["id"] in data["ranges"] and not s["voiceprint"]
@@ -185,6 +205,8 @@ def public(data: dict) -> dict:
     speakers = []
     for speaker in data["speakers"]:
         row = speaker.copy()
+        if mark := row.pop("confirmation", None):
+            row["undoConfirmation"] = mark["id"]
         suggestion = entries.get(row.pop("suggestion", None))
         if suggestion:
             row["suggestion"] = suggestion["name"]
@@ -192,13 +214,34 @@ def public(data: dict) -> dict:
     return {"speakers": speakers, "segments": data["segments"]}
 
 
+def _enrollment_sample(record: dict, data: dict, sid: str):
+    course = store.course(record["course"])
+    vid = record["video"]
+    video = course.video(vid)
+    if (
+        not video
+        or not course.source_path(video["source"]).exists()
+        or course.fingerprint(video) != data["fingerprint"]
+    ):
+        raise HTTPException(409, "原始錄製檔已變更")
+    with samples(course, vid) as pcm:
+        vector = evidence(pcm, data["ranges"][sid])
+        if vector is None:
+            raise HTTPException(422, "聲音不夠一致，無法儲存聲紋")
+        return vector, channel_evidence(pcm, data["ranges"][sid])
+
+
 def correct(
     record: dict,
     sid: str,
-    name: str | None,
-    role: str | None,
-    enroll: bool,
+    name: str | None = None,
+    role: str | None = None,
+    enroll: bool = False,
     add_to: str | None = None,
+    *,
+    confirm: str | None = None,
+    dismiss: str | None = None,
+    undo: str | None = None,
 ) -> dict:
     rid = record["id"]
     with library.lock:
@@ -206,6 +249,23 @@ def correct(
         speaker = next((s for s in data["speakers"] if s["id"] == sid), None)
         if not speaker:
             raise HTTPException(404, "找不到說話者")
+        path = store.private(rid, "result.json")
+        if undo:
+            if speaker.get("confirmation", {}).get("id") != undo:
+                raise HTTPException(409, "確認紀錄已變更，請重新整理")
+            library.remove_confirmation(undo)
+            _restore(speaker)
+            store.persist(path, data)
+            return public(data)
+        if confirm or dismiss:
+            pid = speaker.get("suggestion")
+            entry = library.read().get(pid)
+            if not entry or entry["name"] != (confirm or dismiss):
+                raise HTTPException(409, "建議姓名已變更，請重新整理")
+            if dismiss:
+                speaker.pop("suggestion")
+            else:
+                name, add_to = confirm, pid
         if role is not None:
             speaker.update(role=role, roleInferred=False)
         if add_to is not None and not enroll:
@@ -215,20 +275,22 @@ def correct(
                 raise HTTPException(422, "請輸入姓名並確認有足夠的單人語音")
             before = library.read()
             library.check_name(before, name, add_to)
-            course = store.course(record["course"])
-            vid = record["video"]
-            video = course.video(vid)
-            if (
-                not video
-                or not course.source_path(video["source"]).exists()
-                or course.fingerprint(video) != data["fingerprint"]
-            ):
-                raise HTTPException(409, "原始錄製檔已變更")
-            with samples(course, vid) as pcm:
-                vector = evidence(pcm, data["ranges"][sid])
-                channel = channel_evidence(pcm, data["ranges"][sid])
-            if vector is None:
-                raise HTTPException(422, "聲音不夠一致，無法儲存聲紋")
+            vector, channel = _enrollment_sample(record, data, sid)
+            if confirm:
+                token = uuid4().hex
+                speaker["confirmation"] = {
+                    "id": token,
+                    "name": speaker["name"],
+                    "suggestion": speaker.pop("suggestion"),
+                }
+                speaker.update(
+                    name=name, match="manual", voiceprint=add_to, canEnroll=False
+                )
+                store.persist(path, data)
+                library.enroll(
+                    name, vector, add_to=add_to, channel=channel, confirmation=token
+                )
+                return public(data)
             speaker.update(
                 voiceprint=library.enroll(name, vector, add_to=add_to, channel=channel),
                 canEnroll=False,
@@ -236,10 +298,12 @@ def correct(
         elif name and name != speaker["name"]:
             speaker.update(voiceprint=None, canEnroll=sid in data["ranges"])
         if name:
+            if "confirmation" in speaker and (enroll or name != speaker["name"]):
+                speaker["confirmation"]["edited"] = True
             speaker.pop("suggestion", None)
             speaker.update(name=name, match="manual")
         try:
-            store.persist(store.private(rid, "result.json"), data)
+            store.persist(path, data)
         except Exception:
             if enroll:
                 library.write(before)

@@ -132,15 +132,73 @@ export function EditRecording({
   );
 }
 
-export function EditSpeaker({
-  recording,
-  speaker,
-  update,
-}: {
+type SpeakerProps = {
   recording: string;
   speaker: Speaker;
   update: (result: Result) => void;
-}) {
+};
+
+export function Suggestion({ recording, speaker, update }: SpeakerProps) {
+  const [busy, setBusy] = useState(false);
+  const { suggestion, undoConfirmation } = speaker;
+  async function apply(change: object) {
+    setBusy(true);
+    try {
+      update(
+        await request<Result>(
+          `${sessionPath(recording)}/speakers/${speaker.id}`,
+          "PATCH",
+          change,
+        ),
+      );
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (undoConfirmation) {
+    return (
+      <Button
+        className="mt-1"
+        size="sm"
+        variant="outline"
+        disabled={busy}
+        onClick={() => apply({ undoConfirmation })}
+      >
+        復原確認並移除樣本
+      </Button>
+    );
+  }
+  if (!suggestion) return null;
+  return (
+    <div className="mt-1 grid gap-2 text-[0.8125rem]">
+      <p className="break-words">
+        可能是「{suggestion}」。加入本機聲紋庫前，請先取得本人同意。
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          disabled={busy}
+          onClick={() => apply({ confirmSuggestion: suggestion, enroll: true })}
+        >
+          確認並加入樣本
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={busy}
+          onClick={() => apply({ dismissSuggestion: suggestion })}
+        >
+          不是
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function EditSpeaker({ recording, speaker, update }: SpeakerProps) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState(speaker.name);
   const [role, setRole] = useState(speaker.role);
@@ -188,20 +246,17 @@ export function EditSpeaker({
     }
   }
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(v) => {
-        setOpen(v);
-        setName(speaker.name);
-        setRole(speaker.role);
-        setEnroll(false);
-      }}
-    >
+    <Dialog open={open} onOpenChange={setOpen}>
       <Button
         size="icon-sm"
         variant="ghost"
         aria-label={`編輯${speaker.name}`}
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          setName(speaker.name);
+          setRole(speaker.role);
+          setEnroll(false);
+          setOpen(true);
+        }}
       >
         <Pencil />
       </Button>
