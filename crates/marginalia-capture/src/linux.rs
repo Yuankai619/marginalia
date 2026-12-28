@@ -277,7 +277,8 @@ fn monitor_reports(input: impl Read, device: &str, connected: &AtomicBool) -> bo
         let actual =
             line.strip_prefix(b"Connected to device ").or_else(|| line.strip_prefix(b"Stream moved to device "));
         if let Some(actual) = actual {
-            if actual.split(|&b| b == b' ').next() != Some(device.as_bytes()) {
+            // The name may have spaces on PipeWire. What follows is " (index: …" or " (…".
+            if !actual.strip_prefix(device.as_bytes()).is_some_and(|rest| rest.starts_with(b" (")) {
                 return connected.swap(false, Ordering::AcqRel);
             }
             connected.store(true, Ordering::Release);
@@ -389,6 +390,11 @@ mod tests {
         assert!(live.load(Ordering::Acquire));
         assert!(monitor_reports(moved.as_slice(), monitor, &live), "reopen promptly on a move");
         assert!(!live.load(Ordering::Acquire));
+
+        let spaced = b"Connected to device my sink.monitor (index: 3, suspended: no).\n";
+        assert!(!monitor_reports(spaced.as_slice(), "my sink.monitor", &live));
+        assert!(live.load(Ordering::Acquire));
+        assert!(monitor_reports(spaced.as_slice(), "my", &live));
     }
 
     #[test]

@@ -1,10 +1,10 @@
 """Run model work on a shared GPU without letting it take the server down.
 
-Only used when config.GPU is set (MARGINALIA_GPU=1). Each run gets its own child process: the model is loaded when the
-work starts, and the driver takes back every byte of its memory when the process ends, however it ends. A lock file
-keeps it to one GPU run at a time, including runs started from the CLI. When the card has no room the work waits and
-retries, and after that, or when CUDA is unusable, it runs on the CPU. A cancelled job stops within about a second,
-whether it is waiting, loading or decoding.
+run() is only used when config.GPU is set (MARGINALIA_GPU=1); in_child() also downloads the speech model. Each run
+gets its own child process: the model is loaded when the work starts, and the driver takes back every byte of its
+memory when the process ends, however it ends. A lock file keeps it to one GPU run at a time, including runs started
+from the CLI. When the card has no room the work waits and retries, and after that, or when CUDA is unusable, it runs
+on the CPU. A cancelled job stops within about a second, whether it is waiting, loading or decoding.
 """
 
 from __future__ import annotations
@@ -71,7 +71,8 @@ def _child(pipe, work: Callable[..., Iterator[Any]], device: str, args: tuple) -
         pipe.close()
 
 
-def _items(work: Callable[..., Iterator[Any]], device: str, args: tuple) -> Iterator[Any]:
+def in_child(work: Callable[..., Iterator[Any]], device: str, args: tuple) -> Iterator[Any]:
+    """What `work(device, *args)` yields, from a process of its own that has ended once this generator is closed."""
     cancel.checkpoint()
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
@@ -118,7 +119,7 @@ def run(
         try:
             with _exclusive(on_wait):
                 on_start("cuda")
-                with closing(_items(work, "cuda", args)) as items:
+                with closing(in_child(work, "cuda", args)) as items:
                     for item in items:
                         on_item(item)
             return "cuda"
@@ -134,7 +135,7 @@ def run(
                 time.sleep(min(POLL_SECONDS, RETRY_SECONDS))
     log.warning("Falling back to the CPU")
     on_start("cpu")
-    with closing(_items(work, "cpu", args)) as items:
+    with closing(in_child(work, "cpu", args)) as items:
         for item in items:
             on_item(item)
     return "cpu"

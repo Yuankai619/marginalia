@@ -193,7 +193,7 @@ async def cancel_when(runner, course, message):
 def test_cancelled_while_queued_for_the_gpu_never_starts(recording, monkeypatch):
     monkeypatch.setattr(transcribe, "_decode", one_line)
     started = []
-    monkeypatch.setattr(gpu, "_items", lambda *args: started.append(args) or iter(()))
+    monkeypatch.setattr(gpu, "in_child", lambda *args: started.append(args) or iter(()))
 
     async def run():
         runner = JobRunner()

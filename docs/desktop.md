@@ -203,6 +203,12 @@ cargo test --workspace --locked
 | macOS 14 以上，Apple 晶片 | `marginalia-desktop-macos-aarch64.zip` | `.tar.gz` |
 | Windows 10 以上，64 位元 | `marginalia-desktop-windows-x86_64.zip` | `.tar.gz` |
 
+打包後，每個系統都用包裡的 Python 和後端處理一段當場合成的對話，走過 FFmpeg、最小的 Whisper 模型和說話者分離
+（`apps/desktop/release/try_recording.py`）。沒有通過就不會建立草稿。對話由 `speech.py` 用 Piper 的
+[Kristin](https://huggingface.co/rhasspy/piper-voices/blob/6992629d6fdfcf57cbf19cae34e747a532a390f6/en/en_US/kristin/medium/MODEL_CARD)
+和 [Norman](https://huggingface.co/rhasspy/piper-voices/blob/6992629d6fdfcf57cbf19cae34e747a532a390f6/en/en_US/norman/medium/MODEL_CARD)
+合成，兩個聲音都用公眾領域的 LibriVox 錄音從頭訓練。
+
 Windows 版附上 Microsoft C++ 執行檔，剛裝好的 Windows 也能開。編譯好的程式會放進快取，只改打包時不必重新編譯；標籤一律重新編譯。
 
 沒有 Intel Mac 版：語音辨識用的 onnxruntime 已不提供該平台的套件。

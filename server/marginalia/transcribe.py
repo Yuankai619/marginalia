@@ -12,7 +12,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 
-from . import cancel, config, media
+from . import cancel, config, media, speech_model
 from .store import Course, read_json, unlink_output, write_json
 
 Progress = Callable[[float, str], None]
@@ -96,7 +96,8 @@ def transcribe_video(course: Course, video_id: str, progress: Progress | None = 
         write_json(wav_meta, fingerprint)
 
     model_name = model_name or config.WHISPER_MODEL
-    args = (str(wav), model_name, initial_prompt(course))
+    model = speech_model.fetch(model_name, lambda message: progress(0.01, message))
+    args = (str(wav), model, initial_prompt(course))
     language, total = None, v.get("duration") or 1
     segs = []
     started = time.time()

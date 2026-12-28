@@ -44,6 +44,7 @@ server/                   Python 3.12, uv
     names.py              path names from outside, judged as text before any lookup (rules in its docstring)
     programs.py           finds the programs above and the model CLIs, and where they run (rules in its docstring)
     transcribe.py         faster-whisper, local, multilingual (en + zh)
+    speech_model.py       first download of the speech model: progress, cancelling, what went wrong
     align.py              which slide is on screen when (frame matching + Viterbi)
     pipeline.py           scan -> render -> align -> transcribe -> generate -> review, as a job
     llm/claude.py         one-shot calls through the local Claude Code login (claude-agent-sdk)
@@ -1049,7 +1050,8 @@ from public URLs, with SHA-256 verification. No token, gated download, Python fr
 hosted speech inference or separate speech service is involved. The two downloads total about
 34 MB. The cache defaults to `~/.cache/marginalia/speakers`. Set `MARGINALIA_SPEAKER_MODELS`
 to an alternate directory with `segment.onnx` and `campplus.onnx` to pre-provision them.
-Whisper keeps its existing model setting and cache.
+Whisper keeps its existing model setting and cache. Its first download runs in a child process (`speech_model.py`): a
+job counts as cancelled only after that process has ended, and the part it had is removed.
 
 - A ten-second segmentation window has one second of context on each side. It distinguishes
   silence, individual local speakers and pair overlap. Three local speakers can be represented

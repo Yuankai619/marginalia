@@ -355,3 +355,25 @@ def test_portable_output_refuses_links(tmp_path):
     with pytest.raises(FileExistsError), store_portable.exclusive_output(tmp_path / "dangling", root=tmp_path):
         pass
     assert not (tmp_path / "untouched").exists()
+
+
+def test_children_do_not_get_the_pipe_from_the_app():
+    script = """
+import subprocess, sys
+from marginalia import desktop
+app = desktop._take_stdin()
+print(app.readline().strip(), flush=True)
+subprocess.run([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"], timeout=20, check=True)
+print(app.readline().strip(), flush=True)
+"""
+    process = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        process.stdin.write("first\n")
+        process.stdin.flush()
+        assert process.stdout.readline() == "first\n"
+        assert process.stdout.readline() == "''\n"
+        process.stdin.write("second\n")
+        process.stdin.flush()
+        assert process.stdout.readline() == "second\n"
+    finally:
+        process.kill()
