@@ -11,9 +11,9 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
 import type { Transcript, VideoTime } from "@/lib/types";
-import { useStored } from "@/lib/use-stored";
+import { useStored, useViewportWidth } from "@/lib/use-stored";
 import { cn } from "@/lib/utils";
-import { formatTime } from "@/lib/video";
+import { floatingPlayer, formatTime } from "@/lib/video";
 
 /** Where playback was, so a player that moves to another part of the page carries on. */
 export type PlayerState = { target: VideoTime; time: number; paused: boolean };
@@ -49,6 +49,7 @@ export function VideoPlayer({
   const video = useRef<HTMLVideoElement>(null);
   const [track, setTrack] = useState("");
   const [small, setSmall] = useState(false);
+  const { width, canMove } = floatingPlayer(useViewportWidth(), inset, small);
   const [failed, setFailed] = useState(false);
   const [side, setSide] = useStored<"left" | "right">(
     "marginalia:player-side",
@@ -101,9 +102,9 @@ export function VideoPlayer({
     <aside
       aria-label="上課錄影"
       style={
-        docked || side === "left"
+        docked
           ? undefined
-          : { right: `calc(1rem + ${inset}px)` }
+          : { width, right: side === "right" ? inset + 16 : undefined }
       }
       className={cn(
         "overflow-hidden bg-card",
@@ -111,7 +112,6 @@ export function VideoPlayer({
           ? "shrink-0 border-b border-hairline"
           : "rise-in fixed bottom-4 z-40 rounded-[10px] border border-border shadow-overlay",
         !docked && side === "left" && "left-4",
-        !docked && (small ? "w-[260px]" : "w-[min(440px,calc(100vw-2rem))]"),
       )}
     >
       <header className="flex h-9 items-center gap-1 border-b border-hairline px-2.5 pointer-coarse:h-11">
@@ -124,18 +124,20 @@ export function VideoPlayer({
         </span>
         {!docked && (
           <>
-            <Hint label={side === "left" ? "移到右邊" : "移到左邊"}>
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                onClick={() => setSide(side === "left" ? "right" : "left")}
-                aria-label={
-                  side === "left" ? "播放器移到右邊" : "播放器移到左邊"
-                }
-              >
-                <ArrowLeftRight />
-              </Button>
-            </Hint>
+            {canMove && (
+              <Hint label={side === "left" ? "移到右邊" : "移到左邊"}>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  onClick={() => setSide(side === "left" ? "right" : "left")}
+                  aria-label={
+                    side === "left" ? "播放器移到右邊" : "播放器移到左邊"
+                  }
+                >
+                  <ArrowLeftRight />
+                </Button>
+              </Hint>
+            )}
             <Hint label={small ? "放大" : "縮小"}>
               <Button
                 variant="ghost"

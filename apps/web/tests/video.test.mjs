@@ -8,7 +8,7 @@ const source = readFileSync(new URL("../src/lib/video.ts", import.meta.url), "ut
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
 });
-const { parseVideoLink, safeNoteUrl, videoSource } = await import(
+const { parseVideoLink, safeNoteUrl, videoSource, floatingPlayer } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
 );
 
@@ -74,4 +74,10 @@ test("decoded Unicode IDs select the matching local or static video", () => {
   assert.equal(videoSource(course, "fixture", target.video, false), "https://example.com/chinese.mp4");
   assert.equal(videoSource(course, "fixture", "不存在", true), null);
   assert.equal(videoSource(course, "fixture", "不存在", false), null);
+});
+
+test("the floating player fits beside the assistant and only moves when there is room", () => {
+  assert.deepEqual(floatingPlayer(800, 400, false), { width: 368, canMove: false });
+  assert.deepEqual(floatingPlayer(800, 400, true), { width: 260, canMove: true });
+  assert.deepEqual(floatingPlayer(800, 0, false), { width: 440, canMove: true });
 });

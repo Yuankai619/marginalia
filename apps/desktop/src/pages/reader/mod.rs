@@ -554,9 +554,12 @@ impl ReaderPage {
             agent.set_page(&self.deck_id, self.slide, label, cx);
             agent
         });
-        self._subscriptions.push(cx.subscribe(&agent, |_, _, agent::Close, cx| {
-            configure(cx, |settings| settings.show_agent = Some(false));
-            cx.notify();
+        self._subscriptions.push(cx.subscribe(&agent, |page, _, event, cx| match event {
+            agent::Event::Close => {
+                configure(cx, |settings| settings.show_agent = Some(false));
+                cx.notify();
+            }
+            agent::Event::RegionCleared => page.stage.update(cx, |stage, cx| stage.clear_region(cx)),
         }));
         self.agent = Some(agent.clone());
         cx.notify();
@@ -1461,6 +1464,8 @@ impl Render for ReaderPage {
             }))
         });
         let page = page.when(show_notes, |page| page.child(self.notes_pane(&slide, show_slides.then_some(note), cx)));
+        // Keep the floating assistant above the player, including the expanded view.
+        let page = page.children(self.player.clone());
         let page = match self.agent.clone().filter(|_| show_agent) {
             Some(panel) if docked => page
                 .child(ui::resize_handle("調整助教欄寬度", DragAgent, cx, move |by, _, cx| {
@@ -1494,7 +1499,7 @@ impl Render for ReaderPage {
             };
             player.update(cx, |player, cx| player.set_right_inset(inset, cx));
         }
-        page.children(self.player.clone()).children(self.ask_button(cx))
+        page.children(self.ask_button(cx))
     }
 }
 

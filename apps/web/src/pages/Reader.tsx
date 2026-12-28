@@ -758,6 +758,7 @@ export function Reader() {
           aspect={aspect}
           selectable={data.editable}
           picking={picking}
+          selectedRegion={region}
           onSwipe={(step) => {
             const next = slideIndex + step;
             if (next >= 1 && next <= deck.slides.length) go(next);
@@ -1317,11 +1318,12 @@ export function Reader() {
             className={cn(
               "min-h-0 flex-col",
               agentOpen && "flex",
+              !desktop && "z-45",
               mobile
                 ? "flex-1"
                 : desktop
                   ? "shrink-0"
-                  : "rise-in fixed top-12 right-0 bottom-0 z-30 w-[min(400px,100vw)] border-l border-border shadow-overlay",
+                  : "rise-in fixed top-12 right-0 bottom-0 w-[min(400px,100vw)] border-l border-border shadow-overlay",
             )}
           >
             {agentPane}

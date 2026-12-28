@@ -127,3 +127,65 @@ fn an_image_can_be_dropped_directly_after_typing(cx: &mut TestAppContext) {
     });
     driver.close();
 }
+
+#[gpui_kit::test]
+fn a_narrow_player_leaves_the_assistant_room(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.cx.simulate_window_resize(driver.window.into(), size(px(800.), px(700.)));
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.click(("range", 0usize));
+    driver.click("pane-agent");
+    driver.until("the player", |window, _| window.try_find("close-player"));
+    driver.act(|window, _| {
+        assert!(window.try_find("close-player").unwrap().bounds().right() <= px(400.));
+        assert!(window.try_find("move-player").is_none());
+    });
+    driver.click("smaller");
+    driver.until("room to move the small player", |window, _| window.try_find("move-player"));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn removing_or_sending_a_region_erases_its_outline(cx: &mut TestAppContext) {
+    use crate::accounts::accounts;
+    use marginalia_client::{Account, Model};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.until("the slide", |window, _| window.try_find("slide"));
+    driver.until("the account check", |_, cx| accounts(cx).read(cx).list.as_ref().map(|_| ()));
+    // Show the composer with a made-up account the server will reject.
+    driver.act(|_, cx| {
+        accounts(cx).update(cx, |list, cx| {
+            list.list = Some(Ok(vec![Account {
+                id: "reader-test-only".into(),
+                logged_in: true,
+                models: vec![Model { id: "fake".into(), label: "Demo".into() }],
+                ..Default::default()
+            }]));
+            cx.notify();
+        })
+    });
+    for remove in [true, false] {
+        driver.act(|window, cx| {
+            let start = window.try_find("slide").unwrap().bounds().center();
+            window.drag(start, start + gpui_kit::point(px(60.), px(40.)), cx);
+        });
+        driver.until("a selected region", |window, _| window.try_find(("chip-region", 1usize)));
+        assert!(driver.act(|window, _| window.try_find("slide-region").is_some()));
+        if remove {
+            driver.click(("chip-region", 1usize));
+        } else {
+            driver.act(|window, cx| window.input("這是什麼", cx));
+            driver.click("send");
+        }
+        driver.act(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("chip-region", 1usize)).is_none());
+            assert!(window.try_find("slide-region").is_none());
+        });
+    }
+    driver.close();
+}

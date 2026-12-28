@@ -2,7 +2,8 @@
 
 use gpui_kit::{
     AnyElement, Bounds, Context, EventEmitter, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, Point, Render, SharedString, Size, Styled as _, StyledImage as _, Window,
+    ParentElement as _, Pixels, Point, Render, SharedString, Size, Styled as _, StyledImage as _, TestSupportExt as _,
+    Window,
     assets::IconName,
     component::{ElementExt as _, Icon},
     div, point,
@@ -35,6 +36,11 @@ impl Stage {
     pub fn show(&mut self, image: Option<String>, label: String, cx: &mut Context<Self>) {
         *self =
             Self { image: image.map(Into::into), label: label.into(), bounds: self.bounds, origin: None, region: None };
+        cx.notify();
+    }
+
+    pub(super) fn clear_region(&mut self, cx: &mut Context<Self>) {
+        self.region = None;
         cx.notify();
     }
 
@@ -100,6 +106,7 @@ impl Render for Stage {
         };
         div()
             .id("slide")
+            .test_support()
             .role(gpui_kit::Role::Image)
             .aria_label(self.label.clone())
             .relative()
@@ -134,6 +141,8 @@ impl Render for Stage {
             .child(slide)
             .children(self.region.map(|region| {
                 div()
+                    .id("slide-region")
+                    .test_support()
                     .absolute()
                     .left(relative(region.x))
                     .top(relative(region.y))

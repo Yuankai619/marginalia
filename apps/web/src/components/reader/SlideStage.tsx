@@ -19,6 +19,7 @@ export function SlideStage({
   aspect,
   selectable,
   picking,
+  selectedRegion,
   onRegion,
   onSwipe,
   below,
@@ -29,6 +30,7 @@ export function SlideStage({
   /** Touch only: a finger draws a region instead of turning pages. */
   picking: boolean;
   onSwipe: (step: 1 | -1) => void;
+  selectedRegion?: Region;
   onRegion: (region: Region) => void;
   below?: ReactNode;
 }) {
@@ -39,7 +41,8 @@ export function SlideStage({
     spare: number;
   } | null>(null);
   const [origin, setOrigin] = useState<{ x: number; y: number } | null>(null);
-  const [region, setRegion] = useState<Region | null>(null);
+  const [preview, setPreview] = useState<Region | null>(null);
+  const region = origin ? preview : selectedRegion;
   const [failed, setFailed] = useState(false);
   const swipe = useRef<{ x: number; y: number } | null>(null);
 
@@ -106,10 +109,10 @@ export function SlideStage({
             if (!selectable || event.button !== 0) return;
             event.currentTarget.setPointerCapture(event.pointerId);
             setOrigin(point(event));
-            setRegion(null);
+            setPreview(null);
           }}
           onPointerMove={(event) => {
-            if (origin) setRegion(rectangle(point(event)));
+            if (origin) setPreview(rectangle(point(event)));
           }}
           onPointerUp={(event) => {
             const from = swipe.current;
@@ -122,16 +125,12 @@ export function SlideStage({
               return;
             }
             const next = rectangle(point(event));
-            if (next && next.w > 0.01 && next.h > 0.01) {
-              setRegion(next);
-              onRegion(next);
-            } else setRegion(null);
+            if (next && next.w > 0.01 && next.h > 0.01) onRegion(next);
             setOrigin(null);
           }}
           onPointerCancel={() => {
             swipe.current = null;
             setOrigin(null);
-            setRegion(null);
           }}
         >
           {slide.image && !failed ? (
