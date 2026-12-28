@@ -90,9 +90,10 @@ impl RecordingPage {
         let target = VideoTime { video: video.clone(), time };
         let player = cx.new(|cx| PlayerView::new(target, record.title.clone(), file, ffmpeg, window, cx));
         player.update(cx, |view, cx| view.set_captions(captions(report), cx));
-        let close = cx.subscribe(&player, |page, _, event, cx| {
+        let close = cx.subscribe_in(&player, window, |page, _, event, window, cx| {
             if let crate::player::Event::Close = event {
                 page.player = None;
+                page.focus.focus(window, cx);
                 cx.notify();
             }
         });

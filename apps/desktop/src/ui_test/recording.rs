@@ -31,6 +31,7 @@ fn cancelling_an_edit_forgets_voiceprint_consent(cx: &mut TestAppContext) {
     driver.act(|window, cx| window.click("enroll", cx));
     driver.act(|window, cx| window.click("cancel-edit", cx));
     driver.until("cancelled", |window, _| window.try_find("enroll").is_none().then_some(()));
+    check_shortcut(&mut driver);
     driver.act(|window, cx| window.click(("edit-speaker", 0usize), cx));
     driver.until("the name", |window, _| window.try_find("speaker-name"));
     driver.act(|window, cx| {
@@ -44,7 +45,15 @@ fn cancelling_an_edit_forgets_voiceprint_consent(cx: &mut TestAppContext) {
         let speaker = &data["speakers"][0];
         (speaker["name"] == "Ada" && speaker["voiceprint"].is_null()).then_some(())
     });
+    driver.until("the editor closed", |window, _| window.try_find("save-speaker").is_none().then_some(()));
+    check_shortcut(&mut driver);
     driver.close();
+}
+
+fn check_shortcut(driver: &mut Driver<'_>) {
+    let before = driver.act(|_, cx| crate::theme::tokens(cx).dark);
+    driver.act(|window, cx| window.press("secondary-shift-d", cx));
+    driver.act(|_, cx| assert_ne!(crate::theme::tokens(cx).dark, before, "the main window lost keyboard focus"));
 }
 
 #[gpui_kit::test]

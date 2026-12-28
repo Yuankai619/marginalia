@@ -10,8 +10,8 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    Styled as _, Subscription, Task, Window,
+    App, AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, Styled as _, Subscription, Task, Window,
     assets::IconName,
     component::{
         Disableable as _, Sizable as _,
@@ -97,6 +97,7 @@ enum Form {
 }
 
 pub struct RecordingPage {
+    focus: FocusHandle,
     queue: Queue,
     library: Library,
     view: View,
@@ -187,6 +188,7 @@ impl RecordingPage {
     pub fn new(course: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let queue = queue(cx);
         let mut page = Self {
+            focus: cx.focus_handle(),
             queue,
             library: Library::default(),
             view: View::Record,
@@ -270,7 +272,8 @@ impl RecordingPage {
             }));
     }
 
-    fn show(&mut self, view: View, cx: &mut Context<Self>) {
+    fn show(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
         self.preview = None;
         self.form = None;
         self.player = None;
@@ -300,6 +303,9 @@ impl RecordingPage {
         self.working = Some(Working::start("錄製紀錄的變更", cx));
         self.request = Some(net::load(window, cx, work, |page, result, window, cx| {
             page.end_work(cx);
+            if page.form.is_some() {
+                page.focus.focus(window, cx);
+            }
             match result {
                 Ok(Change::Refresh(text)) => {
                     page.form = None;
@@ -315,7 +321,7 @@ impl RecordingPage {
                         page.view = View::Result(record, report);
                         page.form = None;
                     } else {
-                        page.show(View::Result(record, report), cx);
+                        page.show(View::Result(record, report), window, cx);
                     }
                     page.reload(window, cx);
                     if !text.is_empty() {
@@ -335,7 +341,7 @@ impl RecordingPage {
                         && let View::Result(record, _) = &page.view
                     {
                         let record = record.clone();
-                        page.show(View::Record, cx);
+                        page.show(View::Record, window, cx);
                         page.open_report(*record, window, cx);
                     }
                 }
@@ -345,8 +351,9 @@ impl RecordingPage {
     }
 
     fn cancel(&self, cx: &Context<Self>) -> Button {
-        ui::ghost("cancel-edit", "取消").disabled(self.busy()).on_click(cx.listener(|page, _, _, cx| {
+        ui::ghost("cancel-edit", "取消").disabled(self.busy()).on_click(cx.listener(|page, _, window, cx| {
             page.form = None;
+            page.focus.focus(window, cx);
             cx.notify();
         }))
     }
@@ -366,7 +373,7 @@ impl Render for RecordingPage {
             .when(!home, |bar| {
                 bar.child(ui::outline("history", "回到錄製紀錄").disabled(self.busy()).on_click(cx.listener(
                     |page, _, window, cx| {
-                        page.show(View::Record, cx);
+                        page.show(View::Record, window, cx);
                         page.reload(window, cx);
                     },
                 )))
@@ -374,7 +381,7 @@ impl Render for RecordingPage {
             .when(!library && !self.recording(), |bar| {
                 bar.child(ui::outline("voices", "聲紋庫").disabled(self.busy()).on_click(cx.listener(
                     |page, _, window, cx| {
-                        page.show(View::Voices, cx);
+                        page.show(View::Voices, window, cx);
                         page.reload(window, cx);
                     },
                 )))
@@ -397,6 +404,7 @@ impl Render for RecordingPage {
             "report"
         };
         div()
+            .track_focus(&self.focus)
             .relative()
             .flex()
             .flex_col()
