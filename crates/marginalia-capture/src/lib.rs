@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -141,6 +141,7 @@ impl Drop for Preview {
 struct Progress {
     timeline: timing::Timeline,
     end: Option<End>,
+    disk_wait: Option<Instant>,
     sleep_possible: bool,
     warning: Option<Warning>,
     done: Option<Result<Recording>>,
@@ -151,6 +152,7 @@ pub enum End {
     Stopped,
     NoSources,
     EncoderTimeout,
+    DiskTimeout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +212,10 @@ impl Active {
 
     pub fn warning(&self) -> Option<Warning> {
         self.progress.lock().unwrap().warning
+    }
+
+    pub fn waiting_for_disk(&self) -> bool {
+        self.progress.lock().unwrap().disk_wait.is_some()
     }
 
     pub fn take_result(&self) -> Option<Result<Recording>> {

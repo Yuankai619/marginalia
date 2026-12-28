@@ -185,6 +185,7 @@ impl RecordingPage {
             let reason = match active.end() {
                 Some(End::NoSources) => Some("所有來源都已中斷，錄製已結束"),
                 Some(End::EncoderTimeout) => Some("編碼器沒有回應，錄製已結束"),
+                Some(End::DiskTimeout) => Some("磁碟寫入逾時，錄製已結束"),
                 _ => None,
             };
             let gaps = interruptions(active);
@@ -252,6 +253,9 @@ impl RecordingPage {
                         ),
                 )
                 .when(!stopping, |v| v.child(self.meters(levels.unwrap(), cx)))
+                .when(active.waiting_for_disk(), |v| {
+                    v.child(div().text_color(t.warning).child("正在等候磁碟寫入，請檢查儲存裝置。"))
+                })
                 .when(active.sleep_possible(), |v| v.child(hint("系統無法暫停自動睡眠，請保持電腦喚醒。", cx)))
                 .when(active.dropped_audio() || !active.missing().is_zero(), |v| {
                     v.child(div().text_color(t.warning).child(interruptions(active)))

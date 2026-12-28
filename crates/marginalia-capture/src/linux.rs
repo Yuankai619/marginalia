@@ -22,7 +22,10 @@ use x11rb::{
     },
 };
 
-use crate::{Bus, HEIGHT, Source, WIDTH, inputs::MIC};
+use crate::{
+    Bus, HEIGHT, Source, WIDTH,
+    inputs::{MIC, SYSTEM},
+};
 
 fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -225,7 +228,7 @@ async fn portal(source: Source, bus: Arc<Bus>, stop: &AtomicBool) -> Result<()> 
     .await
 }
 
-fn audio(source: usize, bus: Arc<Bus>) -> Result<Process> {
+fn audio(source: usize) -> Result<Process> {
     let device = if source == MIC {
         "@DEFAULT_SOURCE@".to_string()
     } else {
@@ -233,7 +236,7 @@ fn audio(source: usize, bus: Arc<Bus>) -> Result<Process> {
         ensure!(sink.status.success(), "cannot find monitor");
         format!("{}.monitor", String::from_utf8(sink.stdout)?.trim())
     };
-    let mut child = Process(
+    Ok(Process(
         tool("parec")
             .args([
                 "--raw",
@@ -246,30 +249,41 @@ fn audio(source: usize, bus: Arc<Bus>) -> Result<Process> {
                 &device,
             ])
             .spawn()?,
-    );
-    let mut pcm = child.0.stdout.take().unwrap();
-    thread::spawn(move || {
-        let mut buf = [0; 1920];
-        while pcm.read_exact(&mut buf).is_ok() {
-            bus.samples(
-                source,
-                buf.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.),
-            );
+    ))
+}
+
+fn listen_audio(source: usize, bus: &Arc<Bus>, stop: &AtomicBool, mut open: impl FnMut() -> Result<Process>) {
+    while !stop.load(Ordering::Acquire) {
+        if let Ok(mut child) = open() {
+            let mut pcm = child.0.stdout.take().unwrap();
+            let feed = bus.clone();
+            let reader = thread::spawn(move || {
+                let mut buf = [0; 1920];
+                while pcm.read_exact(&mut buf).is_ok() {
+                    feed.samples(
+                        source,
+                        buf.as_chunks::<2>().0.iter().map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.),
+                    );
+                }
+            });
+            // Dropping the process on stop also unblocks a reader waiting for sound.
+            while !reader.is_finished() {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
         }
         bus.lost(source);
-    });
-    Ok(child)
+        thread::sleep(Duration::from_secs(1));
+    }
 }
 
 pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
-    let mut devices = Vec::new();
-    for channel in 0..=usize::from(source.is_some()) {
-        match audio(channel, bus.clone()) {
-            Ok(device) => devices.push(device),
-            Err(_) => bus.lost(channel),
-        }
-    }
     if let Some(source) = source {
+        let system = bus.clone();
+        let done = stop.clone();
+        thread::spawn(move || listen_audio(SYSTEM, &system, &done, || audio(SYSTEM)));
         let screen = bus.clone();
         let done = stop.clone();
         thread::spawn(move || {
@@ -283,14 +297,61 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
             screen.screen_lost();
         });
     }
-    while !stop.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(50));
-    }
+    listen_audio(MIC, &bus, &stop, || audio(MIC));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_for(test: &dyn Fn() -> bool) {
+        for _ in 0..100 {
+            if test() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("capture did not reach expected state");
+    }
+
+    #[test]
+    fn audio_reconnects_after_eof_even_if_the_first_retry_fails() {
+        use crate::{Preview, State};
+        use std::{io::Write as _, sync::mpsc, time::Instant};
+
+        // Substitute a pipe for parec. Closing its input ends just this source.
+        let bus = Arc::new(Bus::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let preview = Preview { bus: bus.clone(), stop: stop.clone(), video: false };
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut attempts = 0;
+            listen_audio(MIC, &bus, &stop, || {
+                attempts += 1;
+                if attempts == 2 {
+                    anyhow::bail!("audio service still restarting");
+                }
+                let mut pipe = Process(tool("cat").stdin(Stdio::piped()).spawn()?);
+                tx.send(pipe.0.stdin.take().unwrap()).unwrap();
+                Ok(pipe)
+            });
+            attempts
+        });
+        let connect = || {
+            let mut pipe = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            pipe.write_all(&[32; 1920]).unwrap();
+            wait_for(&|| preview.levels().mic == State::Live);
+            pipe
+        };
+        let first = connect();
+        let lost = Instant::now();
+        drop(first);
+        wait_for(&|| preview.levels().mic == State::Lost);
+        let _second = connect();
+        assert!(lost.elapsed() >= Duration::from_secs(2));
+        drop(preview);
+        assert_eq!(worker.join().unwrap(), 3);
+    }
 
     #[test]
     fn a_hidden_window_resumes_after_mapping_and_stops_on_destroy() {
@@ -335,15 +396,6 @@ mod tests {
         let bus = Arc::new(Bus::default());
         let receiver = bus.clone();
         let worker = thread::spawn(move || x11_on(conn, capture, &receiver, &AtomicBool::new(false)));
-        let wait_for = |test: &dyn Fn() -> bool| {
-            for _ in 0..100 {
-                if test() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            panic!("capture did not reach expected state");
-        };
         wait_for(&|| bus.frame().is_some_and(|frame| frame[0] == 0x33));
         ctrl.unmap_window(id).unwrap().check().unwrap();
         thread::sleep(Duration::from_millis(300));
