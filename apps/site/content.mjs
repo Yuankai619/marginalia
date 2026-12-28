@@ -60,7 +60,7 @@ export const zh = {
     poster:
       "Marginalia 的閱讀畫面。左邊是月相投影片和老師的逐字稿，右邊是附有錄影時間的筆記。",
     note: "示範內容，回答是預先寫好的，錄影和錄音沒有聲音。畫面來自網頁版，你輸入的東西不會離開這一頁。黃色底的逐字稿是示範標出來的，產品用錄影字幕顯示同一句。",
-    loading: "正在準備示範",
+    next: "用在自己的課",
     pause: "暫停示範",
     resume: "繼續示範",
     play: "播放示範",
@@ -136,13 +136,13 @@ export const zh = {
     {
       scene: "record",
       title: "上課當場錄音",
-      text: "想專心聽課的學生，先徵得老師同意，用筆電錄下來。下課後就有逐字稿，老師和同學的話分開列。只錄聲音不會對應到投影片，要對應就連畫面一起錄。",
+      text: "想專心聽課的學生，先徵得老師同意，用筆電錄下來。下課後就有逐字稿，老師和同學的話分開列。只錄聲音不會對應到投影片，要對應就連畫面一起錄。錄製目前只有網頁版。",
       alt: "新增錄製的畫面，可以選「只錄麥克風」或「畫面與聲音」。",
     },
     {
       scene: "meeting",
       title: "在 Google Meet 或 Teams 開會",
-      text: "開會的人想留下紀錄，又不想請機器人加入會議。用瀏覽器開會，分享那個分頁並勾選分頁音訊，就能一起錄下兩邊的聲音。電腦版 Chrome 和 Edge 最穩定。",
+      text: "開會的人想留下紀錄，又不想請機器人加入會議。用瀏覽器開會，分享那個分頁並勾選分頁音訊，就能一起錄下兩邊的聲音。電腦版 Chrome 和 Edge 最穩定，桌面版還不能錄。",
       alt: "錄製前的測試，麥克風和共享聲音各有一個音量表。",
     },
     {
@@ -242,7 +242,7 @@ export const en = {
     poster:
       "The Marginalia reader in Traditional Chinese: a slide on moon phases with the teacher’s transcript, beside notes with timestamps.",
     note: "This is sample content with answers written in advance. The recordings are silent. It shows the web app, and nothing you type leaves this page. The yellow line in the transcript is added by the demo; the app shows the same sentence as a video caption.",
-    loading: "Getting the demo ready",
+    next: "Use it with your own course",
     pause: "Pause demo",
     resume: "Resume demo",
     play: "Play demo",
@@ -336,13 +336,13 @@ export const en = {
     {
       scene: "record",
       title: "Recording a lecture in the room",
-      text: "You’d rather listen than type. With the teacher’s permission, record on your laptop. Afterwards the transcript separates the teacher from the students. Sound alone can’t be matched to slides, so record the screen too if you need that.",
+      text: "You’d rather listen than type. With the teacher’s permission, record on your laptop. Afterwards the transcript separates the teacher from the students. Sound alone can’t be matched to slides, so record the screen too if you need that. Recording is in the web app only for now.",
       alt: "The new recording screen, with a choice of microphone only or screen and sound.",
     },
     {
       scene: "meeting",
       title: "Meeting on Google Meet or Teams",
-      text: "You want a record of the call without inviting a bot. Join from the browser, share that tab and tick its audio option to capture both sides. Chrome and Edge on a computer work best.",
+      text: "You want a record of the call without inviting a bot. Join from the browser, share that tab and tick its audio option to capture both sides. Chrome and Edge on a computer work best. The desktop app can’t record yet.",
       alt: "The sound check before recording, with one meter for the microphone and one for the call.",
     },
     {

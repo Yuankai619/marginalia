@@ -384,15 +384,6 @@ mark::before {
   font-size: 1rem;
   max-width: 58em;
 }
-/* Nothing here works without scripts; the pictures and the words still do. */
-@media (scripting: none) {
-  .tabs,
-  .guide,
-  .open,
-  .note {
-    display: none;
-  }
-}
 @media (width > 40rem) {
   .poster img[src*="mobile"] {
     display: none;
@@ -557,6 +548,10 @@ footer a:last-child svg {
   h1 span {
     display: inline-block;
   }
+  /* Room for the longest, so the demo stays put while they change. */
+  .caption {
+    min-height: 3.4rem;
+  }
   section {
     grid-template-columns: 1fr;
     gap: 1.5rem;
@@ -613,11 +608,28 @@ footer a:last-child svg {
     font-size: 0.9rem;
   }
   .guide {
-    gap: 0.4rem 0.75rem;
+    display: flow-root;
+    padding-bottom: 0.4rem;
   }
   .caption {
     font-size: 1rem;
+    margin-bottom: 0.4rem;
+    min-height: 3.2rem;
+  }
+  :lang(en) .caption {
     min-height: 4.8rem;
+  }
+  /* The shortcuts run around the two round buttons. */
+  .controls {
+    float: right;
+    margin-left: 0.5rem;
+  }
+  .chips {
+    display: block;
+  }
+  .chip {
+    margin: 0 0.5rem 0.5rem 0;
+    text-align: left;
   }
   .chip {
     font-size: 0.92rem;
@@ -675,5 +687,14 @@ footer a:last-child svg {
   .tabs [aria-selected="true"]::after,
   .screen iframe {
     transition: none;
+  }
+}
+/* Nothing here works without scripts; the pictures and the words still do. */
+@media (scripting: none) {
+  .tabs,
+  .guide,
+  .open,
+  .note {
+    display: none;
   }
 }

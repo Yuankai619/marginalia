@@ -215,6 +215,28 @@ describe("the page", { concurrency: 6, timeout: 70_000 }, () => {
     assert.ok(size <= 150 * 1024, `${size} bytes`);
   });
 
+  test("no caption of a tour moves the demo", async (t) => {
+    for (const { path } of [zh, en])
+      for (const width of [360, 390, 768, 1440]) {
+        const page = await localPage(t, {
+          reducedMotion: "reduce",
+          viewport: { width, height: 800 },
+        });
+        await page.goto(base + path);
+        const heights = await page.evaluate(() => {
+          const { steps } = JSON.parse(
+            document.querySelector("#demo-text").textContent,
+          );
+          const node = document.querySelector(".caption");
+          return Object.values(steps).map((words) => {
+            node.textContent = words;
+            return document.querySelector(".guide").offsetHeight;
+          });
+        });
+        assert.equal(new Set(heights).size, 1, `${path} ${width}: ${heights}`);
+      }
+  });
+
   for (const page_ of [zh, en]) {
     const { lang, path } = page_;
     for (const [width, height, colorScheme] of [

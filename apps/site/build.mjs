@@ -118,6 +118,7 @@ function demo(page) {
         </div>
       </div>
       <p class="note">${text.note}</p>
+      <a href="#start">${text.next} ${arrow}</a>
       <script type="application/json" id="demo-text">${script}</script>
     </section>`;
 }
