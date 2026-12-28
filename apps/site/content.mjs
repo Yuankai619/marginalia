@@ -54,7 +54,7 @@ export const zh = {
   privacy:
     "課程和錄影留在你的電腦。產生筆記和使用助教需要自己的 Claude 或 Codex 帳號，相關內容會傳送給你選用的服務。",
   dependencies:
-    "首次開啟時，Marginalia 會檢查需要另裝的 FFmpeg、Poppler 和匯入 .pptx 所需的 LibreOffice，並提供安裝指令。",
+    "首次開啟時，Marginalia 會檢查需要另裝的 FFmpeg、Poppler 和匯入 .pptx 所需的 LibreOffice，並提供安裝指令。要產生筆記或使用助教，請安裝 Claude Code 並登入。若使用 Codex，請安裝 Codex CLI 並登入。",
   headline: "<span>把上課錄影</span><span>變成<mark>逐頁筆記</mark></span>",
   intro:
     "Marginalia 會比對投影片和錄影，把老師的解說整理在每一頁旁邊。讀到想重聽的地方，點一下筆記裡的時間，就能回到那一秒。",
@@ -100,7 +100,7 @@ export const zh = {
   copied: "已複製",
   selected: "已選取指令",
   tools:
-    "請在 Linux 或 macOS 上安裝，目前不支援直接在 Windows 上執行。準備好 Git、Node.js 22、pnpm 10.17.0、Python 3.12、uv、Poppler 和 FFmpeg。使用 PowerPoint 另需 LibreOffice。安裝 Claude Code 並登入訂閱帳號後，在終端機執行下列指令。",
+    "從原始碼安裝的網頁版目前支援 Linux 和 macOS，尚不支援直接在 Windows 上執行。準備好 Git、Node.js 22、pnpm 10.17.0、Python 3.12、uv、Poppler 和 FFmpeg。使用 PowerPoint 另需 LibreOffice。安裝 Claude Code 並登入訂閱帳號後，在終端機執行下列指令。",
   first:
     "打開 <code>http://localhost:5173</code>，按「新增課程」，輸入名稱後按「建立課程」。把有權交給 Claude 處理的簡報和錄影拖到課程頁，按「產生筆記」，選好簡報後按「開始」。",
   share: "匯出唯讀課程",
@@ -127,7 +127,7 @@ export const en = {
   privacy:
     "Courses and recordings stay on your computer. Generating notes and using the tutor require your own Claude or Codex account. Relevant content goes to the service you choose.",
   dependencies:
-    "On first launch, Marginalia checks for FFmpeg, Poppler and LibreOffice (for .pptx imports) and shows how to install them.",
+    "On first launch, Marginalia checks for FFmpeg, Poppler and LibreOffice (for .pptx imports) and shows how to install them. To generate notes or use the tutor, install Claude Code and sign in. If you use Codex, install the Codex CLI and sign in instead.",
   headline: "Lecture notes, <mark>slide by slide</mark>",
   intro:
     "Marginalia matches your slides to a lecture recording and puts the explanation beside each slide. Click a time in your notes to hear it again.",
@@ -174,7 +174,7 @@ export const en = {
   copied: "Copied",
   selected: "Selected",
   tools:
-    "Use Linux or macOS. Running directly on Windows is currently unsupported. You’ll need Git, Node.js 22, pnpm 10.17.0, Python 3.12, uv, Poppler and FFmpeg. For PowerPoint, add LibreOffice. Install Claude Code, sign in with your subscription, then run these commands in a terminal.",
+    "The web app installed from source supports Linux and macOS. It doesn’t currently support running directly on Windows. You’ll need Git, Node.js 22, pnpm 10.17.0, Python 3.12, uv, Poppler and FFmpeg. For PowerPoint, add LibreOffice. Install Claude Code, sign in with your subscription, then run these commands in a terminal.",
   first:
     "Open <code>http://localhost:5173</code>, click 新增課程 (New course), enter a name and click 建立課程 (Create course). Drag a deck and a recording you have permission to share with Claude onto the course page. Click 產生筆記 (Generate notes), select the deck and click 開始 (Start).",
   share: "Export a read-only course",
