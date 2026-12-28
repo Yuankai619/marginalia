@@ -1,4 +1,8 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::StreamExt as _;
@@ -8,6 +12,7 @@ use reqwest::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 
 use crate::{FrameParser, types::*};
 
@@ -22,6 +27,12 @@ pub enum Error {
     Decode(String),
     #[error("讀不到檔案 {name}")]
     File {
+        name: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("寫不進 {name}")]
+    Write {
         name: String,
         #[source]
         source: std::io::Error,
@@ -125,10 +136,52 @@ impl Client {
         if status.is_success() {
             return Ok(response);
         }
+        Err(Self::refused(status, &response.json().await.unwrap_or_default()))
+    }
+
+    fn refused(status: StatusCode, body: &Value) -> Error {
         // FastAPI's own validation errors carry a list, which says nothing to a reader.
-        let detail = response.json::<Value>().await.ok();
-        let detail = detail.as_ref().and_then(|body| body["detail"].as_str()).unwrap_or("本機後端無法完成這個動作");
-        Err(Error::Status { status: status.as_u16(), detail: detail.into() })
+        let detail = body["detail"].as_str().unwrap_or("本機後端無法完成這個動作");
+        Error::Status { status: status.as_u16(), detail: detail.into() }
+    }
+
+    /// Saves a text that was written on `version` (`None`: there was nothing yet).
+    async fn save<M: DeserializeOwned + Default>(
+        &self,
+        path: &str,
+        markdown: &str,
+        version: Option<&str>,
+    ) -> Result<Outcome<M>> {
+        #[derive(Deserialize)]
+        struct Done<M> {
+            meta: M,
+            version: Option<String>,
+        }
+        let request = self.request(Method::PUT, path).json(&json!({ "markdown": markdown, "version": version }));
+        let response = request.send().await.map_err(Error::Connection)?;
+        let status = response.status();
+        let mut body: Value = response.json().await.map_err(|error| Error::Decode(error.to_string()))?;
+        let unreadable = |error: serde_json::Error| Error::Decode(error.to_string());
+        if status.is_success() {
+            let Done { meta, version } = serde_json::from_value(body).map_err(unreadable)?;
+            return Ok(Outcome::Saved { meta, version });
+        }
+        // Other refusals are a 409 too (the course is being deleted); only this one says what is there now.
+        match body.get_mut("current").map(Value::take) {
+            Some(current) if status == StatusCode::CONFLICT => {
+                Ok(Outcome::Conflict(serde_json::from_value(current).map_err(unreadable)?))
+            }
+            _ => Err(Self::refused(status, &body)),
+        }
+    }
+
+    /// Deletes what is at `path` and returns the token that restores it.
+    async fn delete(&self, path: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Deleted {
+            trash: String,
+        }
+        Ok(Self::json::<Deleted>(self.request(Method::DELETE, path)).await?.trash)
     }
 
     async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
@@ -181,8 +234,72 @@ impl Client {
         self.get(&path!("/api/courses/{}", course)).await
     }
 
-    pub async fn upload_materials(&self, course: &str, files: Vec<UploadFile>) -> Result<()> {
-        self.upload::<Value>(&path!("/api/courses/{}/upload", course), "files", files).await.map(drop)
+    pub async fn rename_course(&self, course: &str, title: &str) -> Result<CourseInfo> {
+        self.call(Method::PUT, &path!("/api/courses/{}", course), &json!({ "title": title })).await
+    }
+
+    pub async fn set_video_urls(&self, course: &str, urls: &BTreeMap<String, String>) -> Result<CourseInfo> {
+        self.call(Method::PUT, &path!("/api/courses/{}", course), &json!({ "videoUrls": urls })).await
+    }
+
+    pub async fn delete_course(&self, course: &str) -> Result<String> {
+        self.delete(&path!("/api/courses/{}", course)).await
+    }
+
+    pub async fn rename_material(&self, course: &str, kind: Material, id: &str, title: &str) -> Result<()> {
+        let path = format!("{}/{}/{}", path!("/api/courses/{}", course), kind.folder(), encode_segment(id));
+        self.call::<Value>(Method::PUT, &path, &json!({ "title": title })).await.map(drop)
+    }
+
+    pub async fn delete_material(&self, course: &str, kind: Material, id: &str) -> Result<String> {
+        self.delete(&format!("{}/{}/{}", path!("/api/courses/{}", course), kind.folder(), encode_segment(id))).await
+    }
+
+    pub async fn delete_exam(&self, course: &str, exam: &str) -> Result<String> {
+        self.delete(&path!("/api/courses/{}/exams/{}", course, exam)).await
+    }
+
+    /// What was deleted in the last 30 days, newest first.
+    pub async fn trash(&self) -> Result<Vec<TrashEntry>> {
+        self.get("/api/trash").await
+    }
+
+    pub async fn restore(&self, token: &str) -> Result<()> {
+        self.call::<Value>(Method::POST, &path!("/api/trash/{}/restore", token), &json!({})).await.map(drop)
+    }
+
+    pub async fn export_offer(&self, course: &str) -> Result<ExportOffer> {
+        self.get(&path!("/api/courses/{}/export", course)).await
+    }
+
+    /// 409 when the course would publish something else by now; returns the job id.
+    pub async fn start_export(&self, course: &str, options: &ExportOptions) -> Result<String> {
+        self.create_job(course, json!({ "kind": "export", "options": options })).await
+    }
+
+    /// Writes a finished export's ZIP to `file`, which must not exist. Nothing is left there when it fails.
+    pub async fn download_export(&self, course: &str, job: &str, file: &Path) -> Result<()> {
+        let mut chunks = Self::send(self.request(Method::GET, &path!("/api/courses/{}/export/{}", course, job)))
+            .await?
+            .bytes_stream();
+        let wrap = |source| Error::Write { name: file.display().to_string(), source };
+        let mut out = tokio::fs::File::create_new(file).await.map_err(wrap)?;
+        let written = async {
+            while let Some(chunk) = chunks.next().await {
+                out.write_all(&chunk.map_err(Error::Connection)?).await.map_err(wrap)?;
+            }
+            out.flush().await.map_err(wrap)
+        }
+        .await;
+        if written.is_err() {
+            drop(out);
+            let _ = tokio::fs::remove_file(file).await;
+        }
+        written
+    }
+
+    pub async fn upload_materials(&self, course: &str, files: Vec<UploadFile>) -> Result<Uploaded> {
+        self.upload(&path!("/api/courses/{}/upload", course), "files", files).await
     }
 
     pub async fn scan(&self, course: &str) -> Result<()> {
@@ -198,13 +315,16 @@ impl Client {
         Ok(self.find(&path).await?.unwrap_or_else(Note::missing))
     }
 
-    pub async fn save_note(&self, course: &str, deck: &str, slide: u32, markdown: &str) -> Result<NoteMeta> {
-        #[derive(Deserialize)]
-        struct Saved {
-            meta: NoteMeta,
-        }
-        let path = path!("/api/courses/{}/decks/{}/notes/{}", course, deck, &slide.to_string());
-        Ok(self.call::<Saved>(Method::PUT, &path, &json!({ "markdown": markdown })).await?.meta)
+    pub async fn save_note(
+        &self,
+        course: &str,
+        deck: &str,
+        slide: u32,
+        markdown: &str,
+        version: Option<&str>,
+    ) -> Result<Outcome<NoteMeta>> {
+        self.save(&path!("/api/courses/{}/decks/{}/notes/{}", course, deck, &slide.to_string()), markdown, version)
+            .await
     }
 
     async fn asset(&self, path: &str, file: UploadFile) -> Result<String> {
@@ -240,9 +360,10 @@ impl Client {
         Ok(self.call::<Created>(Method::POST, &path!("/api/courses/{}/jobs", course), &body).await?.id)
     }
 
-    /// Renders, aligns, transcribes and writes notes for `decks`; returns the job id.
-    pub async fn start_pipeline(&self, course: &str, decks: &[String]) -> Result<String> {
-        self.create_job(course, json!({ "kind": "pipeline", "decks": decks })).await
+    /// Renders, aligns, transcribes and writes notes for `decks`, then has them checked if `review`; returns the job id.
+    pub async fn start_pipeline(&self, course: &str, decks: &[String], review: bool) -> Result<String> {
+        let options = json!({ "review": review });
+        self.create_job(course, json!({ "kind": "pipeline", "decks": decks, "options": options })).await
     }
 
     pub async fn jobs(&self) -> Result<Vec<Job>> {
@@ -341,20 +462,24 @@ impl Client {
         self.call(Method::POST, &path, &json!({ "text": text })).await
     }
 
-    pub async fn delete_exam_upload(&self, course: &str, exam: &str, name: &str) -> Result<Vec<ExamUpload>> {
-        let path = path!("/api/courses/{}/exams/{}/uploads/{}", course, exam, name);
-        Ok(Self::json::<Uploads>(self.request(Method::DELETE, &path)).await?.uploads)
+    pub async fn delete_exam_upload(&self, course: &str, exam: &str, name: &str) -> Result<String> {
+        self.delete(&path!("/api/courses/{}/exams/{}/uploads/{}", course, exam, name)).await
     }
 
     pub async fn handout(&self, course: &str, exam: &str) -> Result<Vec<Section>> {
         self.get(&path!("/api/courses/{}/exams/{}/handout", course, exam)).await
     }
 
-    /// Saves a section and returns its title as the backend now has it.
-    pub async fn save_section(&self, course: &str, exam: &str, section: u32, markdown: &str) -> Result<String> {
+    pub async fn save_section(
+        &self,
+        course: &str,
+        exam: &str,
+        section: u32,
+        markdown: &str,
+        version: Option<&str>,
+    ) -> Result<Outcome<SectionInfo>> {
         let path = path!("/api/courses/{}/exams/{}/handout/{}", course, exam, &section.to_string());
-        let saved: Value = self.call(Method::PUT, &path, &json!({ "markdown": markdown })).await?;
-        Ok(saved["meta"]["title"].as_str().unwrap_or_default().to_owned())
+        self.save(&path, markdown, version).await
     }
 
     pub async fn upload_exam_asset(&self, course: &str, exam: &str, file: UploadFile) -> Result<String> {

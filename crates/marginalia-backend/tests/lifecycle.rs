@@ -6,13 +6,19 @@ use std::{
 };
 
 use marginalia_backend::{Backend, Error, Launch, Runtime, tools};
-use marginalia_client::Client;
+use marginalia_client::{Client, ExportOptions, JobState, Material, Outcome, UploadFile};
 
 fn launch(dir: &Path) -> Launch {
     let server = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server");
     let runtime = Runtime::checkout(&server);
     assert!(runtime.exists(), "run `uv sync` in server/ first");
-    Launch { runtime, courses: dir.join("courses"), path: tools::search_path(), log: dir.join("backend.log") }
+    Launch {
+        runtime,
+        courses: dir.join("courses"),
+        path: tools::search_path(),
+        log: dir.join("backend.log"),
+        reader: dir.join("reader"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -35,6 +41,74 @@ async fn serves_only_the_token_holder_and_stops() {
     assert!(begun.elapsed() < Duration::from_secs(6), "took {:?}", begun.elapsed());
     assert!(matches!(client.courses().await, Err(marginalia_client::Error::Connection(_))));
     assert!(dir.path().join("courses").join(&course.id).join("course.json").is_file());
+}
+
+/// The parts of the contract that keep the user's work: versions, the trash and the confirmed export.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_lost_or_published_unasked() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("reader")).unwrap();
+    std::fs::write(dir.path().join("reader/index.html"), "/__marginalia_base__/").unwrap();
+    let backend = Backend::start(&launch(dir.path())).unwrap();
+    let client = Client::new(backend.port, backend.token.clone());
+    let course = client.create_course("作業系統").await.unwrap().id;
+    let file = |name: &str, data: &'static [u8]| UploadFile::Bytes { name: name.into(), data: data.into() };
+
+    let uploaded =
+        client.upload_materials(&course, vec![file("第一章.pdf", b"%PDF"), file("a.exe", b"MZ")]).await.unwrap();
+    assert_eq!((uploaded.saved.len(), uploaded.rejected.len()), (1, 1));
+    assert_eq!(uploaded.rejected[0].name, "a.exe");
+    let again = client.upload_materials(&course, vec![file("第一章.pdf", b"%PDF")]).await.unwrap();
+    assert_eq!((again.saved.len(), again.unchanged.len()), (0, 1));
+    let deck = client.course(&course).await.unwrap().decks[0].clone();
+    assert_eq!(deck.title, "第一章");
+
+    client.rename_material(&course, Material::Deck, &deck.id, "排程").await.unwrap();
+    let token = client.delete_material(&course, Material::Deck, &deck.id).await.unwrap();
+    assert_eq!(client.course(&course).await.unwrap().decks, []);
+    assert_eq!(client.trash().await.unwrap()[0].title, "排程");
+    client.restore(&token).await.unwrap();
+    assert_eq!(client.course(&course).await.unwrap().decks[0].title, "排程");
+
+    let exam = client.create_exam(&course, "期中考").await.unwrap().id;
+    let Outcome::Saved { version: first, .. } = client.save_section(&course, &exam, 1, "一", None).await.unwrap()
+    else {
+        panic!("the first text has nothing to conflict with")
+    };
+    let second = client.save_section(&course, &exam, 1, "二", first.as_deref()).await.unwrap();
+    assert!(matches!(second, Outcome::Saved { .. }));
+    // Written on the first text, which is not there any more.
+    let Outcome::Conflict(Some(current)) =
+        client.save_section(&course, &exam, 1, "三", first.as_deref()).await.unwrap()
+    else {
+        panic!("the second text would be overwritten")
+    };
+    assert_eq!(current.markdown.trim(), "二");
+    assert!(matches!(
+        client.save_section(&course, &exam, 1, "三", current.version.as_deref()).await.unwrap(),
+        Outcome::Saved { .. }
+    ));
+
+    let offer = client.export_offer(&course).await.unwrap();
+    assert_eq!(offer.contents.unconverted, ["排程"]);
+    let options = ExportOptions { version: offer.version, base: "/os/".into(), ..Default::default() };
+    client.rename_course(&course, "作業系統二").await.unwrap();
+    assert_eq!(client.start_export(&course, &options).await.unwrap_err().status(), Some(409));
+    let version = client.export_offer(&course).await.unwrap().version;
+    let id = client.start_export(&course, &ExportOptions { version, ..options }).await.unwrap();
+    let job = loop {
+        let job = client.jobs().await.unwrap().into_iter().find(|job| job.id == id).unwrap();
+        if job.state.finished() {
+            break job;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let zip = dir.path().join("site.zip");
+    client.download_export(&course, &id, &zip).await.unwrap();
+    assert!(std::fs::read(&zip).unwrap().starts_with(b"PK"));
+    assert!(client.download_export(&course, &id, &zip).await.is_err(), "an existing file is never replaced");
+    assert!(zip.is_file());
 }
 
 #[test]

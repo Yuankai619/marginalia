@@ -33,6 +33,9 @@ pub struct CourseInfo {
     pub title: String,
     pub subtitle: Option<String>,
     pub hidden_decks: Vec<String>,
+    /// Never used again by another course; see "Unsaved text" in docs/architecture.md.
+    pub uid: Option<String>,
+    pub video_urls: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -46,6 +49,10 @@ pub struct Deck {
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub rendered: Option<bool>,
+    /// How many pages have a note.
+    pub note_count: u32,
+    /// The pictures are from an older file.
+    pub stale: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -118,6 +125,8 @@ pub struct Note {
     pub markdown: String,
     pub meta: NoteMeta,
     pub review: Option<Value>,
+    /// Names this exact text; `None` when there is no note yet.
+    pub version: Option<String>,
 }
 
 impl Note {
@@ -125,6 +134,130 @@ impl Note {
     pub fn missing() -> Self {
         Self { meta: NoteMeta { status: Some(NoteStatus::Skipped) }, ..Self::default() }
     }
+}
+
+/// A text as it is saved now, and the name of that text.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SavedText<M> {
+    pub markdown: String,
+    pub meta: M,
+    pub version: Option<String>,
+}
+
+/// What became of a save that named the version it was written on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome<M> {
+    Saved {
+        meta: M,
+        version: Option<String>,
+    },
+    /// Something else was saved meanwhile, and nothing was written. `None`: the text was deleted.
+    Conflict(Option<SavedText<M>>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Rejected {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Uploaded {
+    pub saved: Vec<String>,
+    pub rejected: Vec<Rejected>,
+    /// Files the course already had, byte for byte.
+    pub unchanged: Vec<String>,
+    /// The files are saved; only the scan has to be repeated.
+    pub scan_failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    Deck,
+    Video,
+}
+
+impl Material {
+    pub(crate) fn folder(self) -> &'static str {
+        match self {
+            Self::Deck => "decks",
+            Self::Video => "videos",
+        }
+    }
+}
+
+/// Something deleted that can still be restored, or (`damaged`) an entry nobody can read.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrashEntry {
+    pub token: String,
+    pub kind: String,
+    pub title: String,
+    pub course: String,
+    pub deleted_at: String,
+    pub damaged: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportedExam {
+    pub id: String,
+    pub title: String,
+    pub sections: u32,
+    pub edited_sections: u32,
+    pub questions: u32,
+    /// Parts that stay out because of the slides they came from.
+    pub withheld: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Named {
+    pub id: String,
+    pub title: String,
+}
+
+/// What an export would publish now.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportContents {
+    pub decks: u32,
+    pub slides: u32,
+    pub notes: u32,
+    pub edited_notes: u32,
+    pub speaker_notes: u32,
+    pub transcripts: u32,
+    pub unconverted: Vec<String>,
+    pub exams: Vec<ExportedExam>,
+    pub videos: Vec<Named>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct ExportOffer {
+    pub contents: ExportContents,
+    /// Names exactly these contents; an export has to send it back.
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportExclude {
+    pub transcripts: bool,
+    pub speaker_notes: bool,
+    pub edited: bool,
+    pub edited_sections: bool,
+    pub exams: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOptions {
+    pub version: String,
+    pub video_urls: BTreeMap<String, String>,
+    pub base: String,
+    pub exclude: ExportExclude,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -539,6 +672,7 @@ pub struct ExamOptions {
 #[serde(default)]
 pub struct ExamInfo {
     pub id: String,
+    pub uid: Option<String>,
     pub title: String,
     pub scope: ExamScope,
     pub options: ExamOptions,
@@ -582,6 +716,13 @@ pub struct Section {
     pub section: u32,
     pub title: String,
     pub markdown: String,
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SectionInfo {
+    pub title: String,
 }
 
 #[cfg(test)]

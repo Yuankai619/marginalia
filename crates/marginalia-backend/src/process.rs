@@ -97,6 +97,8 @@ pub struct Launch {
     pub courses: PathBuf,
     pub path: OsString,
     pub log: PathBuf,
+    /// The built web reader that exports start from.
+    pub reader: PathBuf,
 }
 
 /// A running backend. Dropping it stops the process.
@@ -129,6 +131,7 @@ impl Backend {
         }
         let token = new_token();
         let mut command = launch.runtime.command(&launch.courses, &launch.path);
+        command.env("MARGINALIA_READER", &launch.reader);
         command.arg("desktop").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(File::create(&launch.log)?);
         let mut child = command.spawn()?;
         #[cfg(windows)]
