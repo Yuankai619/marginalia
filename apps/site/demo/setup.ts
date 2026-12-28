@@ -96,6 +96,12 @@ window.clearTimeout = (id) => {
   late.delete(Number(id));
   drop(id);
 };
+// The recordings are silent. Saying so lets them play before anyone has pressed anything.
+const { play } = HTMLMediaElement.prototype;
+HTMLMediaElement.prototype.play = function () {
+  this.muted = true;
+  return play.call(this);
+};
 const playing = new Set<HTMLMediaElement>();
 const stop = (media: HTMLMediaElement) => {
   playing.add(media);

@@ -5,7 +5,6 @@ import { LoadingState } from "@/components/ui/states";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { applyTheme } from "@/lib/theme";
 import { asks } from "./course";
-import { limit } from "./limits";
 import { address, jump, Params, useAddress } from "./router";
 import { hold, storage } from "./setup";
 import { Toaster } from "./toast";
@@ -38,36 +37,39 @@ const Results = lazy(() => import("@/recordings/Results"));
 const Library = lazy(() => import("@/recordings/Library"));
 
 const routes = [
-  [/^\/record$/, Recordings],
-  [/^\/record\/(?<id>[^/]+)$/, Results],
-  [/^\/voiceprints$/, Library],
-  [/^\/c\/(?<courseId>[^/]+)$/, CourseHome],
-  [/^\/c\/(?<courseId>[^/]+)\/d\/(?<deckId>[^/]+)\/(?<slide>\d+)$/, Reader],
-  [/^\/c\/(?<courseId>[^/]+)\/exam\/(?<examId>[^/]+)(\/(?<tab>\w+))?$/, Exam],
+  [/^\/record$/, Recordings, "record"],
+  [/^\/record\/(?<id>[^/]+)$/, Results, "result"],
+  [/^\/voiceprints$/, Library, "voiceprints"],
+  [/^\/c\/(?<courseId>[^/]+)$/, CourseHome, "course"],
+  [
+    /^\/c\/(?<courseId>[^/]+)\/d\/(?<deckId>[^/]+)\/(?<slide>\d+)$/,
+    Reader,
+    "reader",
+  ],
+  [
+    /^\/c\/(?<courseId>[^/]+)\/exam\/(?<examId>[^/]+)(\/(?<tab>\w+))?$/,
+    Exam,
+    "exam",
+  ],
 ] as const;
 
 function App() {
   const [path] = useAddress().split(/[?#]/);
-  for (const [pattern, Page] of routes) {
-    const match = pattern.exec(path);
-    if (match)
-      return (
-        <Params value={{ ...match.groups }}>
-          <Suspense fallback={<LoadingState className="h-dvh" />}>
-            <Page />
-          </Suspense>
-        </Params>
-      );
-  }
+  const found = routes.find(([pattern]) => pattern.test(path));
+  const [pattern, Page, name] = found ?? [/^/, Courses, "courses"];
   return (
-    <Suspense fallback={<LoadingState className="h-dvh" />}>
-      <Courses />
-    </Suspense>
+    <Params value={{ ...pattern.exec(path)?.groups }}>
+      <Suspense fallback={<LoadingState className="h-dvh" />}>
+        {/* For demo.css, which hides a few buttons by page. */}
+        <div className="contents" data-page={name}>
+          <Page />
+        </div>
+      </Suspense>
+    </Params>
   );
 }
 
 const root = document.getElementById("root") as HTMLElement;
-limit(document.body);
 const hand = document.createElement("div");
 hand.id = "hand";
 hand.hidden = true;

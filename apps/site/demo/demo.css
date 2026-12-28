@@ -45,3 +45,16 @@ li[data-demo-now] {
 video::cue {
   font-size: 1.15rem;
 }
+
+/*
+ * Buttons that need the server and are not a component of their own (those are in vite.config.mjs): a new course, generating
+ * notes, the course a recording goes to, checking a note again, adding a picture, earlier conversations.
+ */
+[data-page="courses"] button:has(.lucide-plus),
+[data-page="course"] button:has(+ [aria-haspopup="menu"]),
+[data-page="record"] label:has(> select),
+[data-page="reader"] [role="tabpanel"] button:has(.lucide-clipboard-check),
+[data-page="reader"] button:has(+ input[type="file"]),
+[data-page="reader"] button:has(.lucide-history) {
+  display: none;
+}

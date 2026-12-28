@@ -67,7 +67,8 @@ function note(deck: string, index: number): Note {
   if (!found) return emptyNote();
   return {
     markdown: found.note,
-    meta: { status: "reviewed", updatedAt: DAY },
+    // Nobody checked it, and the tab for the checks says so too.
+    meta: { status: "generated", updatedAt: DAY },
     review: null,
     version: "first",
   };
@@ -258,7 +259,8 @@ export const data: DataAdapter = {
   updateSegment: limited,
   createCourse: limited,
   // The export window saves the addresses of the videos before it starts.
-  updateCourse: async () => course(),
+  updateCourse: async (_course, patch) =>
+    "title" in patch ? limited() : course(),
   deleteCourse: limited,
   renameMaterial: limited,
   deleteMaterial: limited,
@@ -285,7 +287,7 @@ export const data: DataAdapter = {
       provider: "claude",
       label: "Claude Code",
       loggedIn: true,
-      models: [{ id: "demo", label: "（示範，不呼叫模型）" }],
+      models: [{ id: "demo", label: "示範" }],
       efforts: [],
     },
   ],

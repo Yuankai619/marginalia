@@ -115,7 +115,8 @@ export const zh = {
     },
     scenes: {
       replay: "請假那堂課的錄影停在 02:16，字幕是老師當時說的話。",
-      handout: "講義把考試範圍整理成幾節，重點配上投影片。上方可以切到模擬考。",
+      handout:
+        "講義把考試範圍整理成幾節，重點配上投影片。示範的考試範圍是固定的。",
       meeting: "兩個音量表分別是你的麥克風和會議的聲音。都會動，就能開始錄製。",
       speakers: "現在只看柏宇說的話。用右上的選單換人，或看全部發言。",
       voiceprint: "填上名字。勾選同意才會存聲紋，不勾也能改名。",
@@ -317,7 +318,7 @@ export const en = {
       replay:
         "The missed lecture, opened at 02:16. The caption is what the teacher said.",
       handout:
-        "The handout turns the exam scope into a few sections with the key slides. 模擬考 at the top opens the mock exam.",
+        "The handout turns the exam scope into a few sections with the key slides. The scope is fixed in this demo.",
       meeting:
         "One meter is your microphone, the other is the call. When both move, you can start.",
       speakers:

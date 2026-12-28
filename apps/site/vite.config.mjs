@@ -11,15 +11,25 @@ const web = here("../web/src/");
  * microphone, the address bar. Heavy parts of the note renderer that the demo's notes do not use stay out too.
  */
 const files = {
+  "components/agent/ModelMenu.tsx": "demo/missing.tsx",
+  "components/course/ImportZone.tsx": "demo/missing.tsx",
+  "components/ui/menu.tsx": "demo/menu.tsx",
   "lib/assets.ts": "demo/assets.ts",
   "lib/data.ts": "demo/data.ts",
   "lib/session.ts": "demo/session.ts",
   "lib/video.ts": "demo/video.ts",
+  "recordings/Edits.tsx": "demo/edits.tsx",
   "recordings/api.ts": "demo/recordings.ts",
   "recordings/capture.ts": "demo/recordings.ts",
   "recordings/spool.ts": "demo/recordings.ts",
   "components/notes/Mermaid.tsx": "demo/stubs.tsx",
 };
+/** These see a course they cannot change. */
+const readers = [
+  "components/course/AlignmentView.tsx",
+  "components/exam/ExamList.tsx",
+  "components/exam/Handout.tsx",
+].map((file) => web + file);
 const packages = {
   "react-router-dom": "demo/router.tsx",
   sonner: "demo/toast.tsx",
@@ -54,7 +64,11 @@ const standIns = {
       ...options,
       skipSelf: true,
     });
-    const own = found?.id.startsWith(web) && files[found.id.slice(web.length)];
+    const file = found?.id.startsWith(web) && found.id.slice(web.length);
+    const own =
+      file === "lib/data.ts" && readers.includes(importer)
+        ? "demo/read-only.ts"
+        : files[file];
     // A stand-in may still use the file it replaces.
     return own && importer !== here(own) ? here(own) : found;
   },

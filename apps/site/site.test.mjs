@@ -419,10 +419,8 @@ describe("the demo by hand", { concurrency: 6, timeout: 70_000 }, () => {
       await tab(page, zh.demo.tabs.record.name).click();
       await button(page, zh.demo.tabs.record.more.meeting).click();
       await showing(button(demo, "開始錄製"));
-      // One course, and nothing that would make another.
-      const course = demo.getByLabel("存入課程");
-      assert.ok(await course.isDisabled());
-      assert.equal(await course.inputValue(), "astronomy");
+      // One course, so nothing to choose.
+      assert.ok(await demo.getByLabel("存入課程").isHidden());
       await demo.getByLabel("錄製名稱").fill("研究所討論");
       await button(demo, "開始錄製").click();
       await button(demo, "停止並儲存").click();
@@ -441,9 +439,6 @@ describe("the demo by hand", { concurrency: 6, timeout: 70_000 }, () => {
         await video.evaluate((node) => node.currentSrc),
         /meeting\.webm$/,
       );
-      // What needs the server is off, not a way into an error.
-      for (const name of ["產生筆記", "新增考試", "選擇檔案"])
-        assert.ok(await button(demo, name).isDisabled(), name);
     });
 
     test(`recording twice, ${device}`, async (t) => {
@@ -651,6 +646,61 @@ describe("the demo by hand", { concurrency: 6, timeout: 70_000 }, () => {
     }
     assert.fail("The focus never left the demo");
   });
+
+  for (const [device, viewport] of Object.entries({ desktop, phone }))
+    test(`only what works is there, ${device}`, async (t) => {
+      const { page, demo } = await withDemo(t, { viewport });
+      const names = (...roles) =>
+        demo.locator("main").evaluate(
+          (main, roles) =>
+            [...document.querySelectorAll(roles.join())]
+              .filter((node) => node.checkVisibility())
+              .filter((node) => main.contains(node) || node.role)
+              .map((node) => (node.ariaLabel ?? node.textContent).trim()),
+          roles,
+        );
+      const home = ["課程的更多動作", "播放「第三堂課」", "列出每一段"];
+      const course = async () => {
+        await demo.getByText("錄影和投影片的對應").click();
+        assert.deepEqual(
+          await names("button:enabled", "input", "select"),
+          home,
+        );
+        await button(demo, home[0]).click();
+        assert.deepEqual(await names("[role=menuitem]"), ["匯出網站"]);
+        await page.keyboard.press("Escape");
+      };
+      await page.locator('.open[data-scene="export"]').press("Enter");
+      await showing(demo.getByRole("dialog", { name: "匯出網站" }));
+      await intoView(page);
+      await button(demo, "取消").click();
+      await showing(demo.getByText(/安裝後，可以在這裡加入投影片和錄影/));
+      await course();
+
+      // The exam pages have English controls, which the list of exams takes over.
+      await page.locator('.open[data-scene="handout"]').press("Enter");
+      const contents = await names("button", "summary");
+      assert.ok(!contents.some((name) => /編輯|新增/.test(name)), contents);
+      await button(demo, "English").click();
+      await showing(demo.getByRole("link", { name: "Handout" }));
+      const english = await names("button", "summary");
+      assert.ok(!english.some((name) => /Edit|Add/.test(name)), english);
+      if (viewport === phone) await demo.locator("header a").nth(1).click();
+      else await demo.getByRole("link", { name: "天文學入門" }).click();
+      await showing(demo.getByRole("heading", { name: "Exam prep" }));
+      await course();
+
+      // The label of a note and the tab for its checks agree.
+      await tab(page, zh.demo.tabs.read.name).click();
+      await demo.getByRole("tab", { name: "筆記檢查" }).click();
+      await showing(demo.getByText("這頁還沒檢查過"));
+      assert.ok(await demo.getByText("AI 初稿", { exact: true }).isVisible());
+      assert.equal(await button(demo, "檢查這頁筆記").count(), 0);
+      assert.equal(await button(demo, "這頁筆記的更多動作").count(), 0);
+      await button(demo, "編輯").click();
+      await demo.locator(".cm-content").waitFor({ timeout: 15_000 });
+      assert.equal(await button(demo, "插入圖片").count(), 0);
+    });
 
   test("a demo that does not arrive can be loaded again", async (t) => {
     const page = await localPage(t, {
