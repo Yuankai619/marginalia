@@ -11,9 +11,12 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use marginalia_client::Course;
+use marginalia_client::{Course, TrashEntry};
 
-use super::prompt::{self, Wording};
+use super::{
+    prompt::{self, Wording},
+    trash,
+};
 use crate::{
     net,
     session::client,
@@ -24,20 +27,29 @@ use crate::{
 
 pub struct CoursesPage {
     courses: Option<Result<Vec<Course>, String>>,
+    deleted: Vec<TrashEntry>,
     query: Entity<InputState>,
-    _loading: Option<Task<()>>,
+    loading: Option<Task<()>>,
 }
 
 impl CoursesPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜尋課程"));
         cx.observe(&query, |_, _, cx| cx.notify()).detach();
-        let loading = client(cx).map(|client| {
-            net::load(window, cx, async move { client.courses().await }, |page: &mut Self, result, _, _| {
-                page.courses = Some(result.map_err(|error| error.to_string()));
-            })
-        });
-        Self { courses: None, query, _loading: loading }
+        let mut page = Self { courses: None, deleted: Vec::new(), query, loading: None };
+        page.load(window, cx);
+        page
+    }
+
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = client(cx) else { return };
+        let work = async move { tokio::join!(client.courses(), client.trash()) };
+        self.loading = Some(net::load(window, cx, work, |page: &mut Self, (courses, trash), _, _| {
+            page.courses = Some(courses.map_err(|error| error.to_string()));
+            // There is no telling which course a damaged entry came from, so they are listed here.
+            page.deleted = trash.unwrap_or_default();
+            page.deleted.retain(|entry| entry.damaged || entry.kind == "course");
+        }));
     }
 
     fn create(window: &mut Window, cx: &mut gpui_kit::App) {
@@ -146,6 +158,10 @@ impl Render for CoursesPage {
             Some(Err(error)) => Empty::failed("無法讀取課程", error.clone()).render(cx).into_any_element(),
             Some(Ok(courses)) => self.list(courses, cx).into_any_element(),
         };
+        let page = cx.entity().downgrade();
+        let changed: trash::Changed = std::rc::Rc::new(move |window, cx| {
+            let _ = page.update(cx, |page, cx| page.load(window, cx));
+        });
         div().id("courses").flex_1().min_h_0().overflow_y_scroll().child(
             div()
                 .w_full()
@@ -184,7 +200,8 @@ impl Render for CoursesPage {
                         ),
                     )
                 })
-                .child(div().mt_8().child(content)),
+                .child(div().mt_8().child(content))
+                .children(trash::button(&self.deleted, changed).map(|button| div().mt_6().flex().child(button))),
         )
     }
 }

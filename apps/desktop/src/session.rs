@@ -1,7 +1,7 @@
 //! What every page shares: the backend process and its client, running jobs, and the settings.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -135,6 +135,7 @@ impl Session {
             courses: self.courses(),
             path: self.path.clone(),
             log: self.paths.log("backend.log"),
+            reader: self.paths.reader(),
         };
         let old = self.backend.take();
         self.running = Some(cx.spawn(async move |this, cx| {
@@ -145,9 +146,13 @@ impl Session {
                     Backend::start(&launch)
                 })
                 .await;
+            let known: HashSet<String>;
             let client = match started {
                 Ok(backend) => {
                     let client = Client::new(backend.port, backend.token.clone());
+                    let asked = client.clone();
+                    let old = net::send(async move { asked.jobs().await }).await.unwrap_or_default();
+                    known = old.into_iter().map(|job| job.id).collect();
                     let ready = this.update(cx, |this, cx| {
                         this.ffmpeg = backend.ffmpeg.clone();
                         this.backend = Some(backend);
@@ -174,13 +179,26 @@ impl Session {
                     return;
                 }
             };
-            Self::follow(this, client, cx).await;
+            Self::follow(this, client, known, cx).await;
         }));
     }
 
-    /// Listens for job updates and notices when the backend ends.
-    async fn follow(this: gpui_kit::WeakEntity<Self>, client: Client, cx: &mut gpui_kit::AsyncApp) {
+    /// Listens for job updates and notices when the backend ends. `known`: the jobs from before it started.
+    async fn follow(
+        this: gpui_kit::WeakEntity<Self>,
+        client: Client,
+        known: HashSet<String>,
+        cx: &mut gpui_kit::AsyncApp,
+    ) {
         let (sender, receiver) = std::sync::mpsc::channel::<Job>();
+        // The stream starts with nothing, and a job may begin before it is open: catch up once it is.
+        let (first, jobs) = (client.clone(), sender.clone());
+        let _begun = net::send(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for job in first.jobs().await.unwrap_or_default().into_iter().filter(|job| !known.contains(&job.id)) {
+                let _ = jobs.send(job);
+            }
+        });
         let _events = net::send(async move {
             loop {
                 let jobs = sender.clone();
@@ -188,7 +206,7 @@ impl Session {
                     log::debug!("job events: {error}");
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                // The stream starts with nothing: catch up on what happened while it was down.
+                // The same after an interruption.
                 for job in client.jobs().await.unwrap_or_default() {
                     let _ = sender.send(job);
                 }
@@ -198,7 +216,9 @@ impl Session {
             cx.background_executor().timer(Duration::from_millis(200)).await;
             let alive = this.update(cx, |this, cx| {
                 for job in receiver.try_iter() {
-                    if this.jobs.get(&job.id) == Some(&job) {
+                    // A list may arrive after the news it does not have yet; no job begins again once it is finished.
+                    let stale = |known: &Job| known == &job || (known.state.finished() && !job.state.finished());
+                    if this.jobs.get(&job.id).is_some_and(stale) {
                         continue;
                     }
                     this.jobs.insert(job.id.clone(), job.clone());

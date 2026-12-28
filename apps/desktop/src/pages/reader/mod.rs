@@ -24,11 +24,13 @@ use gpui_kit::{
     px,
 };
 use marginalia_client::{
-    Client, CourseDetail, DeckDetail, Line, Note, NoteStatus, Range, Region, Selection, SelectionSource, Slide,
+    Client, CourseDetail, DeckDetail, Line, Note, NoteMeta, NoteStatus, Outcome, Range, Region, SavedText, Selection,
+    SelectionSource, Slide,
 };
 use marginalia_core::{
     images::{ImageSource, file_url, has_placeholder},
     review::{Review, note_digest},
+    strings::ZH,
     time::{VideoTime, format_time},
 };
 
@@ -40,6 +42,8 @@ use self::{
 use crate::{
     agent::{self, AgentPanel},
     clock,
+    conflict::{self, Choice},
+    drafts::{self, Draft},
     editor::{self, NoteEditor},
     images::{self, course_image},
     markdown::{Kind, Markdown, Play, Selected},
@@ -83,6 +87,9 @@ struct DragAgent;
 
 struct Editing {
     editor: Entity<NoteEditor>,
+    /// The saved text this is written on, and its version.
+    base: String,
+    version: Option<String>,
     saving: bool,
     saved_at: Option<String>,
     _subscription: Subscription,
@@ -117,6 +124,8 @@ pub struct ReaderPage {
     playable: Arc<HashSet<String>>,
     tab: Tab,
     editing: Option<Editing>,
+    /// The text on screen could not be kept on disk, and the user was told.
+    unkept: bool,
     ask: Option<Ask>,
     agent: Option<Entity<AgentPanel>>,
     player: Option<Entity<PlayerView>>,
@@ -181,6 +190,7 @@ impl ReaderPage {
             playable: Arc::default(),
             tab: Tab::Note,
             editing: None,
+            unkept: false,
             ask: None,
             agent: None,
             player: None,
@@ -257,6 +267,12 @@ impl ReaderPage {
             return;
         };
         self.slide = slide.index;
+        let place = format!("{}/{}", self.course_id, self.deck_id);
+        if session::settings(cx).places.get(&place) != Some(&slide.index) {
+            configure(cx, |settings| {
+                settings.places.insert(place, slide.index);
+            });
+        }
         self.ask = None;
         let label = format!("第 {} 頁：{}", slide.index, slide.title);
         self.stage.update(cx, |stage, cx| stage.show(slide.image.clone(), label, cx));
@@ -277,9 +293,10 @@ impl ReaderPage {
         let Some(client) = client(cx) else { return };
         let (course, deck, slide) = (self.course_id.clone(), self.deck_id.clone(), self.slide);
         let request = async move { client.note(&course, &deck, slide).await };
-        self.loading_note = Some(net::load(window, cx, request, |page: &mut Self, note, _, cx| {
+        self.loading_note = Some(net::load(window, cx, request, |page: &mut Self, note, window, cx| {
             page.note = Some(note.map_err(|error| error.to_string()));
             page.show_note(cx);
+            page.restore_draft(window, cx);
         }));
     }
 
@@ -359,7 +376,12 @@ impl ReaderPage {
         ui::ask_unsaved(
             self.unsaved_text(cx),
             move |window, cx| save.update(cx, |page, cx| page.save(window, cx)),
-            std::rc::Rc::new(move |window, cx| page.update(cx, |page, cx| page.turn_now(slide, window, cx))),
+            std::rc::Rc::new(move |window, cx| {
+                page.update(cx, |page, cx| {
+                    page.discard(cx);
+                    page.turn_now(slide, window, cx);
+                })
+            }),
             window,
             cx,
         );
@@ -487,9 +509,7 @@ impl ReaderPage {
     }
 
     pub fn unsaved(&self, cx: &App) -> bool {
-        self.editing
-            .as_ref()
-            .is_some_and(|editing| editing.saving || editing.editor.read(cx).text(cx) != self.saved_text())
+        self.editing.as_ref().is_some_and(|editing| editing.saving || editing.editor.read(cx).text(cx) != editing.base)
     }
 
     pub fn unsaved_text(&self, cx: &App) -> &'static str {
@@ -500,8 +520,65 @@ impl ReaderPage {
         }
     }
 
+    /// What the text of this page is called among the drafts.
+    fn draft_key(&self) -> String {
+        let course = self.course.as_ref().and_then(|course| course.info.uid.as_deref()).unwrap_or(&self.course_id);
+        format!("note/{course}/{}/{}", self.deck_id, self.slide)
+    }
+
+    fn keep_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else { return };
+        let (markdown, key) = (editing.editor.read(cx).lasting_text(cx), self.draft_key());
+        if markdown == editing.base {
+            return drafts::forget(&key, cx);
+        }
+        let kept = drafts::keep(&Draft { key, markdown, version: editing.version.clone() }, cx);
+        if !kept && !self.unkept {
+            ui::notify_error(ZH.draft_unkept, "", window, cx);
+        }
+        self.unkept = !kept;
+    }
+
+    /// Reopens text that was never saved because the app ended.
+    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Ok(note)) = self.note.as_ref().filter(|_| self.editing.is_none()) else {
+            return;
+        };
+        let Some(draft) = drafts::get(&self.draft_key(), cx) else {
+            return;
+        };
+        if draft.markdown == note.markdown {
+            return drafts::forget(&draft.key, cx);
+        }
+        let changed = draft.version != note.version;
+        self.edit_text(draft.markdown, note.markdown.clone(), draft.version, window, cx);
+        ui::notify_done(if changed { ZH.draft_changed } else { ZH.draft_restored }, window, cx);
+    }
+
+    /// The user gave the text up.
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            drafts::forget(&self.draft_key(), cx);
+        }
+    }
+
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.saved_text().to_owned();
+        let version = match &self.note {
+            Some(Ok(note)) => note.version.clone(),
+            _ => None,
+        };
+        self.edit_text(text.clone(), text, version, window, cx);
+    }
+
+    fn edit_text(
+        &mut self,
+        text: String,
+        base: String,
+        version: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (images, playable) = (self.images(), self.playable.clone());
         let at = self.player.as_ref().map(|player| player.read(cx).at());
         let editor = cx.new(|cx| {
@@ -511,12 +588,16 @@ impl ReaderPage {
             editor
         });
         let subscription = cx.subscribe_in(&editor, window, |page, _, event, window, cx| match event {
-            editor::Event::Changed => cx.notify(),
+            editor::Event::Changed => {
+                page.keep_draft(window, cx);
+                cx.notify();
+            }
             editor::Event::Save => page.save(window, cx).detach(),
         });
         self.ask = None;
         self.tab = Tab::Note;
-        self.editing = Some(Editing { editor, saving: false, saved_at: None, _subscription: subscription });
+        self.editing =
+            Some(Editing { editor, base, version, saving: false, saved_at: None, _subscription: subscription });
         cx.notify();
     }
 
@@ -535,6 +616,7 @@ impl ReaderPage {
             cx,
             move |window, cx| {
                 page.update(cx, |page, cx| {
+                    page.discard(cx);
                     page.editing = None;
                     page.focus.focus(window, cx);
                     cx.notify();
@@ -564,7 +646,9 @@ impl ReaderPage {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
             }
             let text = editor.read_with(cx, |editor, cx| editor.text(cx));
-            let unchanged = page.read_with(cx, |page, _| page.saved_text() == text);
+            let (unchanged, version) = page.read_with(cx, |page, _| {
+                page.editing.as_ref().map_or((true, None), |editing| (editing.base == text, editing.version.clone()))
+            });
             let result = if has_placeholder(&text) {
                 Err(("筆記裡還有沒上傳完成的圖片", "刪掉「上傳中」那一行，或重新貼上圖片後再儲存。".to_owned()))
             } else if unchanged {
@@ -572,7 +656,7 @@ impl ReaderPage {
                 Ok(None)
             } else {
                 let body = text.clone();
-                net::send(async move { client.save_note(&course, &deck, slide, &body).await })
+                net::send(async move { client.save_note(&course, &deck, slide, &body, version.as_deref()).await })
                     .await
                     .map(Some)
                     .map_err(|error| ("儲存失敗", error.to_string()))
@@ -583,11 +667,14 @@ impl ReaderPage {
                 }
                 cx.notify();
                 match result {
-                    Ok(meta) => {
-                        if let Some(meta) = meta {
-                            page.saved(text, meta, cx);
-                        }
+                    Ok(None) => true,
+                    Ok(Some(Outcome::Saved { meta, version })) => {
+                        page.saved(text, meta, version, window, cx);
                         true
+                    }
+                    Ok(Some(Outcome::Conflict(current))) => {
+                        page.ask_which(text, current, window, cx);
+                        false
                     }
                     Err((title, why)) => {
                         ui::notify_error(title, why, window, cx);
@@ -599,23 +686,113 @@ impl ReaderPage {
         })
     }
 
-    fn saved(&mut self, text: String, meta: marginalia_client::NoteMeta, cx: &mut Context<Self>) {
+    /// Someone else saved another text since this edit began.
+    fn ask_which(
+        &mut self,
+        mine: String,
+        current: Option<SavedText<NoteMeta>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (page, slide) = (cx.entity(), self.slide);
+        let theirs = current.as_ref().map(|current| current.markdown.clone());
+        conflict::ask(&ZH, mine.clone(), theirs, window, cx, move |choice, window, cx| {
+            page.update(cx, |page, cx| {
+                if page.slide == slide && page.editing.is_some() {
+                    page.settle(choice, &mine, current.clone(), window, cx);
+                }
+            });
+        });
+    }
+
+    fn settle(
+        &mut self,
+        choice: Choice,
+        mine: &str,
+        current: Option<SavedText<NoteMeta>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let review = match &self.note {
+            Some(Ok(note)) => note.review.clone(),
+            _ => None,
+        };
+        let now = current.map_or_else(Note::missing, |SavedText { markdown, meta, version }| Note {
+            markdown,
+            meta,
+            review,
+            version,
+        });
+        let Some(editing) = &mut self.editing else { return };
+        (editing.base, editing.version) = (now.markdown.clone(), now.version.clone());
+        let editor = editing.editor.clone();
+        self.note = Some(Ok(now.clone()));
+        self.mark_slide(now.meta.status);
+        self.show_note(cx);
+        match choice {
+            Choice::Mine => {
+                self.keep_draft(window, cx);
+                self.save(window, cx).detach();
+            }
+            Choice::Both => {
+                let text = conflict::both(mine, &now.markdown, &ZH);
+                editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+                self.keep_draft(window, cx);
+            }
+            Choice::Theirs => {
+                self.discard(cx);
+                self.editing = None;
+                self.focus.focus(window, cx);
+                let (page, slide, mine) = (cx.entity(), self.slide, mine.to_owned());
+                conflict::offer_undo(ZH.replaced, ZH.take_back, true, window, cx, move |window, cx| {
+                    page.update(cx, |page, cx| {
+                        if page.slide != slide || page.editing.is_some() {
+                            return ui::notify_error("沒有換回", "請先回到那一頁，並結束正在進行的編輯。", window, cx);
+                        }
+                        page.edit(window, cx);
+                        if let Some(editing) = &page.editing {
+                            let mine = mine.clone();
+                            editing.editor.clone().update(cx, |editor, cx| editor.set_text(mine, window, cx));
+                        }
+                        page.keep_draft(window, cx);
+                    });
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn saved(
+        &mut self,
+        text: String,
+        meta: NoteMeta,
+        version: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let review = match &self.note {
             Some(Ok(note)) => note.review.clone(),
             _ => None,
         };
         let status = meta.status;
-        self.note = Some(Ok(Note { markdown: text, meta, review }));
+        self.note = Some(Ok(Note { markdown: text.clone(), meta, review, version: version.clone() }));
         if let Some(editing) = &mut self.editing {
             editing.saved_at = Some(clock::time_now());
+            (editing.base, editing.version) = (text, version);
         }
+        // What was typed while this was under way is still unsaved, now on top of the new version.
+        self.keep_draft(window, cx);
+        self.mark_slide(status);
+        self.show_note(cx);
+    }
+
+    fn mark_slide(&mut self, status: Option<NoteStatus>) {
         let index = self.slide;
         if let Some(Ok(deck)) = &mut self.deck
             && let Some(slide) = deck.slides.iter_mut().find(|slide| slide.index == index)
         {
             slide.note = Some(marginalia_client::SlideNote { status });
         }
-        self.show_note(cx);
     }
 
     // ---- drawing --------------------------------------------------------------------------------------------------
@@ -1184,7 +1361,7 @@ impl ReaderPage {
 }
 
 /// The backend serves only files inside the course folder.
-fn playable(video: &marginalia_client::Video) -> bool {
+pub fn playable(video: &marginalia_client::Video) -> bool {
     video.source.as_ref().is_some_and(|source| !source.starts_with('/') && !source.split('/').any(|part| part == ".."))
 }
 

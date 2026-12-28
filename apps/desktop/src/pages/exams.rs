@@ -13,13 +13,14 @@ use marginalia_client::ExamSummary;
 use super::{
     exam::Tab,
     prompt::{self, Wording},
+    trash::{self, Changed},
 };
 use crate::{
     net,
     session::{client, strings},
     shell::{self, Route},
     theme::tokens,
-    ui::{self, Look as _},
+    ui::{self, Action, Look as _},
 };
 
 fn create(course: String, window: &mut Window, cx: &mut App) {
@@ -49,7 +50,41 @@ fn create(course: String, window: &mut Window, cx: &mut App) {
     );
 }
 
-pub fn section(course: &str, exams: &[ExamSummary], cx: &App) -> impl IntoElement + use<> {
+fn actions(course: &str, exam: &ExamSummary, changed: &Changed) -> Vec<Action> {
+    let rename = {
+        let (course, id, title, changed) = (course.to_owned(), exam.id.clone(), exam.title.clone(), changed.clone());
+        move |window: &mut Window, cx: &mut App| {
+            let (course, id, changed) = (course.clone(), id.clone(), changed.clone());
+            prompt::open(
+                Wording::rename("重新命名", "名稱"),
+                &title,
+                move |title, _, cx| {
+                    let (course, id) = (course.clone(), id.clone());
+                    client(cx).map(|client| net::send(async move { client.rename_exam(&course, &id, &title).await }))
+                },
+                move |_, window, cx| changed(window, cx),
+                window,
+                cx,
+            );
+        }
+    };
+    let delete = {
+        let (course, id, title, changed) = (course.to_owned(), exam.id.clone(), exam.title.clone(), changed.clone());
+        move |window: &mut Window, cx: &mut App| {
+            let (course, id) = (course.clone(), id.clone());
+            let request = move |client: marginalia_client::Client| {
+                let (course, id) = (course.clone(), id.clone());
+                net::send(async move { client.delete_exam(&course, &id).await })
+            };
+            let goes = "的講義、題目和作答紀錄會一起刪除。";
+            trash::delete(title.clone(), goes, request, changed.clone(), changed.clone(), window, cx);
+        }
+    };
+    vec![Action::new("重新命名", IconName::Pencil, rename), Action::new("刪除", IconName::Trash, delete).danger()]
+}
+
+/// `changed` runs after an exam was renamed, deleted or restored.
+pub fn section(course: &str, exams: &[ExamSummary], changed: &Changed, cx: &App) -> impl IntoElement + use<> {
     let t = *tokens(cx);
     let s = strings(cx);
     let id = course.to_owned();
@@ -90,7 +125,12 @@ pub fn section(course: &str, exams: &[ExamSummary], cx: &App) -> impl IntoElemen
             .gap_3()
             .children(exams.iter().map(|exam| {
                 let route = Route::Exam { course: course.to_owned(), exam: exam.id.clone(), tab: None };
-                ui::pressable(
+                let menu = ui::more(
+                    SharedString::from(format!("exam-menu-{}", exam.id)).into(),
+                    format!("「{}」的更多動作", exam.title).into(),
+                    actions(course, exam, changed),
+                );
+                let card = ui::pressable(
                     SharedString::from(format!("exam-{}", exam.id)),
                     exam.title.clone(),
                     cx,
@@ -101,6 +141,7 @@ pub fn section(course: &str, exams: &[ExamSummary], cx: &App) -> impl IntoElemen
                 .items_center()
                 .gap_3()
                 .p_3p5()
+                .pr(px(48.))
                 .hover(|style| style.border_color(t.foreground.opacity(0.35)))
                 .child(
                     div()
@@ -128,6 +169,16 @@ pub fn section(course: &str, exams: &[ExamSummary], cx: &App) -> impl IntoElemen
                                 .child(s.sections(exam.section_count))
                                 .child(s.questions(exam.question_count)),
                         ),
+                );
+                div().relative().child(card).child(
+                    div()
+                        .absolute()
+                        .right_2()
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(div().occlude().child(menu)),
                 )
             }))
             .into_any_element()

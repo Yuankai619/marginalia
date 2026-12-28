@@ -98,9 +98,9 @@ def main() -> None:
     course.save_manifest({
         "decks": [
             {"id": "ch5", "title": "第五章 CPU 排程", "date": "2026-11-03", "source": "materials/ch5.pdf",
-             "slideCount": len(TITLES)},
-            {"id": "ch6", "title": "第六章 同步", "date": "2026-11-10", "source": "materials/ch6.pdf", "slideCount": 2},
-            {"id": "syllabus", "title": "課程說明", "source": "materials/syllabus.pdf", "slideCount": 1},
+             "slideCount": len(TITLES), "rendered": True},
+            {"id": "ch6", "title": "第六章 同步", "date": "2026-11-10", "source": "materials/ch6.pdf", "slideCount": 2, "rendered": True},
+            {"id": "syllabus", "title": "課程說明", "source": "materials/syllabus.pdf", "slideCount": 1, "rendered": True},
         ],
         "videos": [{"id": "lecture-1", "title": "第五週上課錄影", "duration": 60, "date": "2026-11-03",
                     "source": "materials/lecture-1.mp4"}],

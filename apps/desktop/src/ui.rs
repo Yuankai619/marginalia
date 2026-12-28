@@ -7,6 +7,7 @@ use gpui_kit::{
     component::{
         Icon, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        menu::{DropdownMenu as _, PopupMenuItem},
         notification::Notification,
         spinner::Spinner,
     },
@@ -65,6 +66,50 @@ pub fn ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button
 pub fn tool(id: impl Into<ElementId>, name: IconName, label: impl Into<SharedString>) -> Button {
     let label = label.into();
     Button::new(id).ghost().small().icon(Icon::new(name)).tooltip(label.clone()).accessibility_label(label)
+}
+
+/// What a「更多動作」button offers.
+#[derive(Clone)]
+pub struct Action {
+    label: &'static str,
+    icon: IconName,
+    danger: bool,
+    disabled: bool,
+    run: Then,
+}
+
+impl Action {
+    pub fn new(label: &'static str, icon: IconName, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        Self { label, icon, danger: false, disabled: false, run: std::rc::Rc::new(run) }
+    }
+
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+/// `label` says what the actions are for.
+pub fn more(id: ElementId, label: SharedString, actions: Vec<Action>) -> impl IntoElement + use<> {
+    tool(id, IconName::Ellipsis, label).dropdown_menu(move |menu, _, _| {
+        actions.iter().fold(menu, |menu, action| {
+            let run = action.run.clone();
+            let item = PopupMenuItem::new(action.label)
+                .icon(Icon::new(action.icon))
+                .disabled(action.disabled)
+                // The menu gives the focus back when it closes; a dialog has to open after that.
+                .on_click(move |_, window, cx| {
+                    let run = run.clone();
+                    window.defer(cx, move |window, cx| run(window, cx));
+                });
+            menu.item(if action.danger { item.danger() } else { item })
+        })
+    })
 }
 
 pub fn loading(label: &str, cx: &App) -> AnyElement {

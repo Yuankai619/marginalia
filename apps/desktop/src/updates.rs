@@ -4,7 +4,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
-use marginalia_update::{Error, Release, Source, Staged, install};
+use marginalia_update::{Error, Release, Source, Staged, Versions, install};
 
 use crate::{
     net,
@@ -58,16 +58,29 @@ pub fn releases_page() -> &'static str {
     RELEASES
 }
 
+/// The app the user installed starts the newest version downloaded since, and is what is left without one.
+pub fn start_newest(paths: &crate::paths::Paths) {
+    if let (Some(root), Some(install)) = (Versions::usual_root(), &paths.install) {
+        install::start_newest(&Versions::new(root, vec![paths.data.clone()]), &version(), install);
+    }
+}
+
 pub fn init(cx: &mut App) {
-    let install = session(cx).read(cx).paths.install.clone();
+    let paths = session(cx).read(cx).paths.clone();
+    let install = paths.install.clone();
     // Another address, for trying updates against a local server; the signature has to match all the same.
     let base = std::env::var("MARGINALIA_UPDATE_URL").unwrap_or_else(|_| RELEASES.to_owned());
     let source = KEY.filter(|key| !key.is_empty()).map(|key| Source::new(base, key));
-    // Right after an update the updater still works in that folder.
-    if let Some(install) = install.clone()
+    // Right after an update the updater does this itself.
+    if let (Some(versions), Some(install)) = (versions(cx), install.clone())
         && std::env::var_os(install::READY_VARIABLE).is_none()
     {
-        cx.background_spawn(async move { marginalia_update::clean_up(&install) }).detach();
+        cx.background_spawn(async move {
+            if let Err(error) = versions.clean(&install) {
+                log::warn!("old versions stay: {error}");
+            }
+        })
+        .detach();
     }
     let updates = cx.new(|cx| Updates {
         state: State::default(),
@@ -92,6 +105,12 @@ pub fn init(cx: &mut App) {
         }),
     });
     cx.set_global(Shared(updates));
+}
+
+/// Where new versions go; never where the user's data is.
+fn versions(cx: &App) -> Option<Versions> {
+    let session = session(cx).read(cx);
+    Some(Versions::new(Versions::usual_root()?, vec![session.paths.data.clone(), session.courses()]))
 }
 
 pub fn version() -> semver::Version {
@@ -137,7 +156,8 @@ impl Updates {
             State::Available(release) | State::Failed(_, Some(release)) => release.clone(),
             _ => return,
         };
-        let (Some(source), Some(install)) = (self.source.clone(), self.install.clone()) else {
+        let (Some(source), Some(install), Some(versions)) = (self.source.clone(), self.install.clone(), versions(cx))
+        else {
             return;
         };
         self.state = State::Downloading(release.clone(), 0.);
@@ -146,7 +166,7 @@ impl Updates {
         let wanted = release.clone();
         let request = net::send(async move {
             source
-                .download(&wanted, &install, |share| {
+                .download(&wanted, &versions, &install, |share| {
                     let _ = sender.send(share);
                 })
                 .await
@@ -181,12 +201,12 @@ impl Updates {
         }));
     }
 
-    /// Starts the updater. The caller quits the app next; until it has quit nothing is replaced.
+    /// Starts the updater. The caller quits the app next; the new version is only used once it works.
     pub fn hand_over(&mut self, cx: &mut Context<Self>) -> bool {
-        let (State::Ready(staged), Some(install)) = (&self.state, &self.install) else {
+        let (State::Ready(staged), Some(install), Some(versions)) = (&self.state, &self.install, versions(cx)) else {
             return false;
         };
-        match install::hand_over(staged, install) {
+        match install::hand_over(staged, &versions, install) {
             Ok(()) => true,
             Err(error) => {
                 log::error!("update: {error}");
@@ -217,7 +237,10 @@ fn explain(error: &Error) -> String {
         Error::Signature(_) | Error::Manifest(_) => "新版本的簽章不符，為了安全沒有安裝",
         Error::Damaged(_) => "下載的檔案有損壞，沒有安裝，請再試一次",
         Error::Unusable(_) => "新版本在這台電腦上無法執行，沒有安裝",
-        Error::Io(_) => "沒有辦法寫入安裝位置，請到下載頁手動安裝",
+        Error::Shared(_) => "放新版本的資料夾可以被別人修改，為了安全沒有安裝，請到下載頁手動安裝",
+        Error::Overlap(_) => "課程或設定的資料夾和放新版本的資料夾重疊，沒有安裝，請先換一個課程資料夾",
+        Error::Busy => "另一個更新還在進行，請稍後再試",
+        Error::Io(_) => "沒有辦法寫入新版本，請確認磁碟空間，或到下載頁手動安裝",
     }
     .to_owned()
 }

@@ -79,6 +79,11 @@ impl CourseDetail {
         deck.hidden || self.info.hidden_decks.contains(&deck.id)
     }
 
+    /// Decks no page can be shown of yet, or whose notes are not all there.
+    pub fn unfinished(deck: &Deck) -> bool {
+        deck.rendered != Some(true) || deck.stale || deck.slide_count.is_none_or(|slides| deck.note_count < slides)
+    }
+
     pub fn visible_decks(&self) -> Vec<Deck> {
         self.decks.iter().filter(|deck| !self.is_hidden(deck)).cloned().collect()
     }
@@ -240,6 +245,15 @@ pub struct ExportOffer {
     pub contents: ExportContents,
     /// Names exactly these contents; an export has to send it back.
     pub version: String,
+    pub latest: Option<LatestExport>,
+}
+
+/// The last export, while the course would still publish the same.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestExport {
+    pub job: String,
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -333,7 +347,7 @@ pub struct JobStep {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Job {
     pub id: String,
     pub course: String,
@@ -343,6 +357,7 @@ pub struct Job {
     pub message: String,
     pub error: Option<String>,
     pub steps: Vec<JobStep>,
+    pub started_at: Option<String>,
     /// What the job was created with; `params.options.exam` names the exam of an `exam` job.
     pub params: Value,
 }

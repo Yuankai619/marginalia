@@ -247,8 +247,14 @@ impl Client {
         self.get(&path!("/api/courses/{}", course)).await
     }
 
-    pub async fn rename_course(&self, course: &str, title: &str) -> Result<CourseInfo> {
-        self.call(Method::PUT, &path!("/api/courses/{}", course), &json!({ "title": title })).await
+    pub async fn rename_course(&self, course: &str, title: &str, subtitle: &str) -> Result<CourseInfo> {
+        let body = json!({ "title": title, "subtitle": subtitle });
+        self.call(Method::PUT, &path!("/api/courses/{}", course), &body).await
+    }
+
+    /// Which decks get no notes and are left out of the lecture: a syllabus and the like.
+    pub async fn set_hidden_decks(&self, course: &str, decks: &[String]) -> Result<CourseInfo> {
+        self.call(Method::PUT, &path!("/api/courses/{}", course), &json!({ "hiddenDecks": decks })).await
     }
 
     pub async fn set_video_urls(&self, course: &str, urls: &BTreeMap<String, String>) -> Result<CourseInfo> {
@@ -388,6 +394,17 @@ impl Client {
         self.create_job(course, json!({ "kind": "pipeline", "decks": decks, "options": options })).await
     }
 
+    /// Asks for the same work again; what the first run finished is not redone. Returns the new job's id.
+    pub async fn repeat_job(&self, job: &Job) -> Result<String> {
+        let mut body = json!({ "kind": job.kind });
+        for part in ["decks", "videos", "slides", "options"] {
+            if let Some(value) = job.params.get(part).filter(|value| !value.is_null()) {
+                body[part] = value.clone();
+            }
+        }
+        self.create_job(&job.course, body).await
+    }
+
     pub async fn jobs(&self) -> Result<Vec<Job>> {
         self.get("/api/jobs").await
     }
@@ -472,6 +489,10 @@ impl Client {
     ) -> Result<ExamInfo> {
         let body = json!({ "scope": scope, "options": options });
         self.call(Method::PUT, &path!("/api/courses/{}/exams/{}", course, exam), &body).await
+    }
+
+    pub async fn rename_exam(&self, course: &str, exam: &str, title: &str) -> Result<ExamInfo> {
+        self.call(Method::PUT, &path!("/api/courses/{}/exams/{}", course, exam), &json!({ "title": title })).await
     }
 
     pub async fn upload_exam_files(&self, course: &str, exam: &str, files: Vec<UploadFile>) -> Result<Vec<ExamUpload>> {

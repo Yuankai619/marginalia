@@ -5,6 +5,8 @@
 mod accounts;
 mod agent;
 mod clock;
+mod conflict;
+mod drafts;
 mod editor;
 mod export;
 mod images;
@@ -40,6 +42,10 @@ fn main() -> std::process::ExitCode {
     }
     let paths = Paths::find();
     logging::init(&paths.log("app.log"));
+    // `--installed`: this version, whatever has been downloaded since.
+    if std::env::args().nth(1).as_deref() != Some("--installed") {
+        updates::start_newest(&paths);
+    }
     let _lock = match instance::claim(&paths.data) {
         Ok(lock) => lock,
         Err(error) => {

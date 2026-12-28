@@ -1,6 +1,6 @@
 //! Scope, past papers, question settings and generating (apps/web/src/components/exam/ExamSetup.tsx).
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, ExternalPaths, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions,
@@ -23,6 +23,7 @@ use crate::{
     images::course_image,
     markdown::lightbox,
     net,
+    pages::trash,
     session::{client, session, strings},
     theme::tokens,
     ui::{self, Look as _},
@@ -39,7 +40,7 @@ pub struct Setup {
     text: Entity<TextareaState>,
     /// The generation started here, or one still running from before.
     job: Option<String>,
-    saving: Option<Task<bool>>,
+    saving: Option<Task<()>>,
     uploading: Option<Task<()>>,
     starting: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -63,16 +64,16 @@ impl Setup {
         let placeholder = strings(cx).paste_placeholder;
         let text = cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder(placeholder));
         let subscriptions = vec![
-            cx.subscribe(&count, |setup: &mut Self, input, event, cx| {
+            cx.subscribe_in(&count, window, |setup: &mut Self, input, event, window, cx| {
                 if let InputEvent::Change = event {
                     setup.options.question_count = whole_number(&input.read(cx).value(), 100);
-                    cx.notify();
+                    setup.autosave(window, cx);
                 }
             }),
-            cx.subscribe(&minutes, |setup: &mut Self, input, event, cx| {
+            cx.subscribe_in(&minutes, window, |setup: &mut Self, input, event, window, cx| {
                 if let InputEvent::Change = event {
                     setup.options.minutes = whole_number(&input.read(cx).value(), 600);
-                    cx.notify();
+                    setup.autosave(window, cx);
                 }
             }),
             cx.subscribe(&text, |_, _, event, cx| {
@@ -116,7 +117,7 @@ impl Setup {
         self.scope != self.detail.exam.scope.decks || self.options != self.detail.exam.options
     }
 
-    /// Resolves to whether the settings are saved.
+    /// Resolves to whether the settings are saved. Says so only when they are not.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
         let Some(client) = client(cx) else {
             return Task::ready(false);
@@ -135,7 +136,6 @@ impl Setup {
                     match result {
                         Ok(exam) => {
                             setup.detail.exam = exam;
-                            ui::notify_done(s.saved, window, cx);
                             true
                         }
                         Err(error) => {
@@ -148,17 +148,36 @@ impl Setup {
         })
     }
 
-    fn save_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let saved = self.save(window, cx);
-        self.saving = Some(cx.spawn(async move |setup, cx| {
-            let saved = saved.await;
+    /// Saves after a change, one request at a time, until nothing is left to save.
+    fn autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.saving.is_some() {
+            return;
+        }
+        self.saving = Some(cx.spawn_in(window, async move |setup, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let next = setup.update_in(cx, |setup, window, cx| setup.dirty().then(|| setup.save(window, cx)));
+                let Ok(Some(saved)) = next else { break };
+                if !saved.await {
+                    break;
+                }
+            }
             let _ = setup.update(cx, |setup, cx| {
                 setup.saving = None;
                 cx.notify();
             });
-            saved
         }));
-        cx.notify();
+    }
+
+    /// Whether leaving now would drop a change.
+    pub fn unsaved(&self) -> bool {
+        self.dirty()
+    }
+
+    pub fn save_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.saving = None;
+        self.save(window, cx)
     }
 
     fn choose_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -207,7 +226,30 @@ impl Setup {
             return;
         };
         let (course, exam) = (self.course_id.clone(), self.detail.exam.id.clone());
-        self.change_uploads(async move { client.delete_exam_upload(&course, &exam, &name).await }, false, window, cx);
+        let title = name.clone();
+        let work = async move { client.delete_exam_upload(&course, &exam, &name).await };
+        self.uploading = Some(net::load(window, cx, work, move |setup: &mut Self, result, window, cx| {
+            setup.uploading = None;
+            match result {
+                Ok(token) => {
+                    setup.detail.uploads.retain(|upload| upload.name != title);
+                    let setup = cx.entity().downgrade();
+                    let changed = std::rc::Rc::new(move |window: &mut Window, cx: &mut gpui_kit::App| {
+                        let _ = setup.update(cx, |setup, cx| setup.reload_uploads(window, cx));
+                    });
+                    trash::deleted(title, token, changed, window, cx);
+                }
+                Err(error) => ui::notify_error("沒有移除", error, window, cx),
+            }
+        }));
+        cx.notify();
+    }
+
+    fn reload_uploads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = client(cx) else { return };
+        let (course, exam) = (self.course_id.clone(), self.detail.exam.id.clone());
+        let work = async move { client.exam(&course, &exam).await.map(|detail| detail.uploads) };
+        self.change_uploads(work, false, window, cx);
     }
 
     fn change_uploads(
@@ -283,13 +325,13 @@ impl Setup {
                             Checkbox::new(SharedString::from(format!("scope-{id}")))
                                 .label(deck.title.clone())
                                 .checked(self.scope.contains(&id))
-                                .on_change(cx.listener(move |setup, checked: &bool, _, cx| {
+                                .on_change(cx.listener(move |setup, checked: &bool, window, cx| {
                                     let (decks, old) = (&setup.decks, &setup.scope);
                                     let wanted = |deck: &&Deck| {
                                         if deck.id == id { *checked } else { old.contains(&deck.id) }
                                     };
                                     setup.scope = decks.iter().filter(wanted).map(|deck| deck.id.clone()).collect();
-                                    cx.notify();
+                                    setup.autosave(window, cx);
                                 })),
                         ),
                     )
@@ -439,7 +481,7 @@ impl Setup {
         let types = QuestionType::ALL.map(|kind| {
             let chosen = chosen.clone();
             Checkbox::new(("type", kind as usize)).label(s.type_name(kind)).checked(chosen.contains(&kind)).on_change(
-                cx.listener(move |setup, checked: &bool, _, cx| {
+                cx.listener(move |setup, checked: &bool, window, cx| {
                     let next: Vec<_> = QuestionType::ALL
                         .into_iter()
                         .filter(|&other| if other == kind { *checked } else { chosen.contains(&other) })
@@ -448,7 +490,7 @@ impl Setup {
                     if !next.is_empty() {
                         setup.options.types = Some(next);
                     }
-                    cx.notify();
+                    setup.autosave(window, cx);
                 }),
             )
         });
@@ -462,14 +504,6 @@ impl Setup {
             )
             .child(div().mt_3().mb_1p5().font_px(12.5).medium().child(s.types))
             .child(div().flex().flex_wrap().gap_x_4().gap_y_2().children(types))
-            .child(
-                div().mt_4().flex().justify_end().child(
-                    ui::outline("save-setup", s.save)
-                        .small()
-                        .disabled(!self.dirty() || self.saving.is_some())
-                        .on_click(cx.listener(|setup, _, window, cx| setup.save_only(window, cx))),
-                ),
-            )
     }
 
     fn generate(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

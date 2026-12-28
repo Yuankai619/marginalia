@@ -12,10 +12,12 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use marginalia_client::{CourseDetail, ExamDetail, Section};
+use marginalia_client::{CourseDetail, ExamDetail, Outcome, SavedText, Section, SectionInfo};
 use marginalia_core::images::{ImageSource, has_placeholder};
 
 use crate::{
+    conflict::{self, Choice},
+    drafts::{self, Draft},
     editor::{self, NoteEditor, SlidePick},
     markdown::{Kind, Markdown},
     net,
@@ -32,9 +34,11 @@ struct Shown {
     view: Entity<Markdown>,
 }
 
-struct Draft {
+struct Editing {
     section: u32,
-    saved: String,
+    /// The saved text this is written on, and its version.
+    base: String,
+    version: Option<String>,
     editor: Entity<NoteEditor>,
     saving: bool,
     _subscription: Subscription,
@@ -47,7 +51,11 @@ pub struct Handout {
     decks: Vec<String>,
     slides: Vec<SlidePick>,
     sections: Option<Result<Vec<Shown>, String>>,
-    draft: Option<Draft>,
+    draft: Option<Editing>,
+    /// Names the exam for its drafts; never used again by another one.
+    uid: String,
+    /// The text on screen could not be kept on disk, and the user was told.
+    unkept: bool,
     list: ListState,
     loading: Option<Task<()>>,
     loading_slides: Option<Task<()>>,
@@ -65,11 +73,13 @@ impl Handout {
         let scope = detail.exam.scope.decks;
         let mut handout = Self {
             course_id,
+            uid: detail.exam.uid.unwrap_or_else(|| detail.exam.id.clone()),
             exam_id: detail.exam.id,
             decks: if scope.is_empty() { course.decks.iter().map(|deck| deck.id.clone()).collect() } else { scope },
             slides: Vec::new(),
             sections: None,
             draft: None,
+            unkept: false,
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             loading: None,
             loading_slides: None,
@@ -94,7 +104,7 @@ impl Handout {
         let Some(client) = client(cx) else { return };
         let (course, exam) = (self.course_id.clone(), self.exam_id.clone());
         let request = async move { client.handout(&course, &exam).await };
-        self.loading = Some(net::load(window, cx, request, |handout: &mut Self, sections, _, cx| {
+        self.loading = Some(net::load(window, cx, request, |handout: &mut Self, sections, window, cx| {
             // Editing may have started while this was under way.
             if handout.draft.is_some() {
                 return;
@@ -105,6 +115,7 @@ impl Handout {
                 Err(error) => Err(error.to_string()),
             });
             handout.list.reset(handout.rows());
+            handout.restore_draft(window, cx);
         }));
     }
 
@@ -123,7 +134,7 @@ impl Handout {
     pub fn unsaved(&self, cx: &App) -> bool {
         self.draft.as_ref().is_some_and(|draft| {
             let editor = draft.editor.read(cx);
-            draft.saving || editor.uploading() || editor.text(cx) != draft.saved
+            draft.saving || editor.uploading() || editor.text(cx) != draft.base
         })
     }
 
@@ -132,13 +143,86 @@ impl Handout {
             let s = strings(cx);
             let handout = cx.entity();
             return ui::confirm_or(s.edit, s.unsaved_leave, s.edit, s.cancel, window, cx, move |window, cx| {
-                handout.update(cx, |handout, cx| handout.open_now(section, text.clone(), window, cx));
+                handout.update(cx, |handout, cx| {
+                    handout.discard(cx);
+                    handout.open_now(section, text.clone(), window, cx);
+                });
             });
         }
         self.open_now(section, text, window, cx);
     }
 
+    fn draft_key(&self, section: u32) -> String {
+        format!("section/{}/{section}", self.uid)
+    }
+
+    fn keep_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &self.draft else { return };
+        let (markdown, key) = (draft.editor.read(cx).lasting_text(cx), self.draft_key(draft.section));
+        if markdown == draft.base {
+            return drafts::forget(&key, cx);
+        }
+        let kept = drafts::keep(&Draft { key, markdown, version: draft.version.clone() }, cx);
+        if !kept && !self.unkept {
+            ui::notify_error(strings(cx).draft_unkept, "", window, cx);
+        }
+        self.unkept = !kept;
+    }
+
+    /// Reopens text that was never saved because the app ended.
+    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.is_some() || !matches!(self.sections, Some(Ok(_))) {
+            return;
+        }
+        // One more than there are: a section that was being added.
+        let next = self.next_section();
+        for number in 1..=next {
+            let Some(kept) = drafts::get(&self.draft_key(number), cx) else {
+                continue;
+            };
+            let saved = self.sections().iter().find(|shown| shown.section.section == number);
+            let (base, version) = saved
+                .map_or_else(Default::default, |shown| (shown.section.markdown.clone(), shown.section.version.clone()));
+            if kept.markdown == base {
+                drafts::forget(&kept.key, cx);
+                continue;
+            }
+            let s = strings(cx);
+            let changed = kept.version != version;
+            self.edit(number, kept.markdown, base, kept.version, window, cx);
+            let at = self.sections().iter().position(|shown| shown.section.section == number);
+            self.list.scroll_to_reveal_item(at.unwrap_or(self.sections().len()));
+            return ui::notify_done(if changed { s.draft_changed } else { s.draft_restored }, window, cx);
+        }
+    }
+
+    /// The user gave the text up.
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = &self.draft {
+            drafts::forget(&self.draft_key(draft.section), cx);
+        }
+    }
+
+    fn next_section(&self) -> u32 {
+        self.sections().last().map_or(1, |shown| shown.section.section + 1)
+    }
+
+    /// `text` is the saved one, or what a new section starts with.
     fn open_now(&mut self, section: u32, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.sections().iter().find(|shown| shown.section.section == section);
+        let version = saved.and_then(|shown| shown.section.version.clone());
+        self.edit(section, text.clone(), text, version, window, cx);
+    }
+
+    fn edit(
+        &mut self,
+        section: u32,
+        text: String,
+        base: String,
+        version: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (images, slides, labels) = (self.images(), self.slides.clone(), self.labels(cx));
         let editor = cx.new(|cx| {
             let mut editor = NoteEditor::new(&text, Markdown::new(Kind::Note, text.clone()), images, window, cx);
@@ -146,10 +230,13 @@ impl Handout {
             editor
         });
         let subscription = cx.subscribe_in(&editor, window, |handout, _, event, window, cx| match event {
-            editor::Event::Changed => cx.notify(),
+            editor::Event::Changed => {
+                handout.keep_draft(window, cx);
+                cx.notify();
+            }
             editor::Event::Save => handout.save(false, window, cx).detach(),
         });
-        self.draft = Some(Draft { section, saved: text, editor, saving: false, _subscription: subscription });
+        self.draft = Some(Editing { section, base, version, editor, saving: false, _subscription: subscription });
         self.list.remeasure();
         self.load_slides(window, cx);
         cx.notify();
@@ -201,7 +288,10 @@ impl Handout {
         let s = strings(cx);
         let handout = cx.entity();
         ui::confirm_or(s.cancel, s.unsaved_leave, s.done, s.edit, window, cx, move |_, cx| {
-            handout.update(cx, |handout, cx| handout.close(cx));
+            handout.update(cx, |handout, cx| {
+                handout.discard(cx);
+                handout.close(cx);
+            });
         });
     }
 
@@ -237,7 +327,11 @@ impl Handout {
                 Err("刪掉「上傳中」那一行，或重新貼上圖片後再儲存。".to_owned())
             } else {
                 let markdown = text.clone();
-                let request = net::send(async move { client.save_section(&course, &exam, section, &markdown).await });
+                let version =
+                    handout.read_with(cx, |handout, _| handout.draft.as_ref().and_then(|draft| draft.version.clone()));
+                let request = net::send(async move {
+                    client.save_section(&course, &exam, section, &markdown, version.as_deref()).await
+                });
                 request.await.map_err(|error| error.to_string())
             };
             handout
@@ -248,9 +342,14 @@ impl Handout {
                     draft.saving = false;
                     cx.notify();
                     match result {
-                        Ok(title) => {
-                            draft.saved = text.clone();
-                            handout.saved(section, title, text, cx);
+                        Ok(Outcome::Conflict(current)) => {
+                            handout.ask_which(text, current, close, window, cx);
+                            false
+                        }
+                        Ok(Outcome::Saved { meta, version }) => {
+                            (draft.base, draft.version) = (text.clone(), version.clone());
+                            handout.keep_draft(window, cx);
+                            handout.saved(section, meta.title, text, version, cx);
                             if close && !handout.unsaved(cx) {
                                 handout.close(cx);
                             }
@@ -266,24 +365,104 @@ impl Handout {
         })
     }
 
-    fn saved(&mut self, number: u32, title: String, markdown: String, cx: &mut Context<Self>) {
+    /// Someone else saved another text since this edit began.
+    fn ask_which(
+        &mut self,
+        mine: String,
+        current: Option<SavedText<SectionInfo>>,
+        close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handout = cx.entity();
+        let Some(section) = self.draft.as_ref().map(|draft| draft.section) else {
+            return;
+        };
+        let theirs = current.as_ref().map(|current| current.markdown.clone());
+        conflict::ask(strings(cx), mine.clone(), theirs, window, cx, move |choice, window, cx| {
+            handout.update(cx, |handout, cx| {
+                if handout.draft.as_ref().is_some_and(|draft| draft.section == section) {
+                    handout.settle(choice, &mine, current.clone(), close, window, cx);
+                }
+            });
+        });
+    }
+
+    fn settle(
+        &mut self,
+        choice: Choice,
+        mine: &str,
+        current: Option<SavedText<SectionInfo>>,
+        close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = strings(cx);
+        let Some(draft) = &mut self.draft else { return };
+        let (section, editor) = (draft.section, draft.editor.clone());
+        let base = current.as_ref().map(|current| current.markdown.clone()).unwrap_or_default();
+        (draft.base, draft.version) = (base.clone(), current.as_ref().and_then(|current| current.version.clone()));
+        match current {
+            Some(SavedText { markdown, meta, version }) => self.saved(section, meta.title, markdown, version, cx),
+            None => {
+                if let Some(Ok(sections)) = &mut self.sections
+                    && let Some(at) = sections.iter().position(|shown| shown.section.section == section)
+                {
+                    sections.remove(at);
+                    self.list.splice(at..at + 1, 0);
+                }
+            }
+        }
+        match choice {
+            Choice::Mine => {
+                self.keep_draft(window, cx);
+                self.save(close, window, cx).detach();
+            }
+            Choice::Both => {
+                editor.update(cx, |editor, cx| editor.set_text(conflict::both(mine, &base, s), window, cx));
+                self.keep_draft(window, cx);
+            }
+            Choice::Theirs => {
+                self.discard(cx);
+                self.close(cx);
+                let (handout, mine) = (cx.entity(), mine.to_owned());
+                conflict::offer_undo(s.replaced, s.take_back, true, window, cx, move |window, cx| {
+                    handout.update(cx, |handout, cx| {
+                        if handout.draft.is_some() {
+                            return ui::notify_error(strings(cx).save_failed, strings(cx).unsaved_leave, window, cx);
+                        }
+                        handout.open_now(section, base.clone(), window, cx);
+                        if let Some(draft) = &handout.draft {
+                            let mine = mine.clone();
+                            draft.editor.clone().update(cx, |editor, cx| editor.set_text(mine, window, cx));
+                        }
+                        handout.keep_draft(window, cx);
+                    });
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn saved(&mut self, number: u32, title: String, markdown: String, version: Option<String>, cx: &mut Context<Self>) {
         let images = self.images();
         let Some(Ok(sections)) = &mut self.sections else {
             return;
         };
         if let Some(shown) = sections.iter_mut().find(|shown| shown.section.section == number) {
             shown.section.markdown = markdown.clone();
+            shown.section.version = version;
             shown.view.update(cx, |view, cx| view.set_text(markdown, cx));
         } else {
             let at = sections.partition_point(|shown| shown.section.section < number);
-            sections.insert(at, show(Section { section: number, title, markdown }, &images, cx));
+            sections.insert(at, show(Section { section: number, title, markdown, version }, &images, cx));
             self.list.splice(at..at, 1);
         }
         self.list.remeasure();
     }
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.sections().last().map_or(1, |shown| shown.section.section + 1);
+        let next = self.next_section();
         let text = format!("## {}\n\n", strings(cx).add_section);
         self.open(next, text, window, cx);
         self.list.scroll_to_reveal_item(self.sections().len());

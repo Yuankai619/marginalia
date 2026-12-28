@@ -32,6 +32,11 @@ impl Paths {
         self.data.join("logs").join(name)
     }
 
+    /// Text typed but not saved yet.
+    pub fn drafts(&self) -> PathBuf {
+        self.data.join("drafts")
+    }
+
     /// The backend packed with the app, or this checkout's.
     pub fn runtime(&self) -> Runtime {
         match &self.install {
@@ -56,9 +61,12 @@ fn resources(install: &Path) -> PathBuf {
 fn checkout(variable: &str, below: &str) -> PathBuf {
     std::env::var_os(variable).map_or_else(
         || {
-            // The build machine's path is only meant for the build machine.
-            let root = if cfg!(debug_assertions) { concat!(env!("CARGO_MANIFEST_DIR"), "/../..") } else { "." };
-            Path::new(root).join(below)
+            // The build machine's path is only meant for the build machine. Never the working directory: code would run
+            // from wherever the app was opened.
+            let program = std::env::current_exe().unwrap_or_default();
+            let beside = program.parent().unwrap_or(Path::new("/"));
+            let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+            if cfg!(debug_assertions) { root } else { beside }.join(below)
         },
         PathBuf::from,
     )

@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    GoBack, Quit, ToggleTheme,
+    GoBack, Quit, ToggleTheme, net,
     pages::{
         course::CoursePage,
         courses::CoursesPage,
@@ -72,6 +72,7 @@ impl Route {
     }
 }
 
+#[derive(Clone)]
 enum Page {
     Courses(Entity<CoursesPage>),
     Settings(Entity<SettingsPage>),
@@ -154,6 +155,15 @@ impl Page {
         }
     }
 
+    /// The user gave the unsaved text up.
+    fn discard(&self, cx: &mut App) {
+        match self {
+            Self::Reader(page) => page.update(cx, |page, cx| page.discard(cx)),
+            Self::Exam(page) => page.update(cx, |page, cx| page.discard(cx)),
+            _ => {}
+        }
+    }
+
     /// Where the page is by now: the reader turns slides by itself.
     fn route(&self, cx: &App) -> Option<Route> {
         match self {
@@ -188,6 +198,8 @@ pub struct Shell {
     page: Option<Page>,
     history: Vec<Route>,
     leaving: bool,
+    /// Asking the backend whether an update may end it.
+    updating: Option<Task<()>>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -254,7 +266,15 @@ impl Shell {
         }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        Self { route, page: None, history: Vec::new(), leaving: false, focus, _subscriptions: subscriptions }
+        Self {
+            route,
+            page: None,
+            history: Vec::new(),
+            leaving: false,
+            updating: None,
+            focus,
+            _subscriptions: subscriptions,
+        }
     }
 
     #[cfg(test)]
@@ -290,6 +310,12 @@ impl Shell {
         let shell = cx.entity();
         let save = move |window: &mut Window, cx: &mut App| {
             shell.update(cx, |shell, cx| shell.page.as_ref().map_or(Task::ready(true), |page| page.save(window, cx)))
+        };
+        // Reached with everything saved, or with「不儲存」: either way no draft is wanted.
+        let left = page.clone();
+        let then = move |window: &mut Window, cx: &mut App| {
+            left.discard(cx);
+            then(window, cx);
         };
         ui::ask_unsaved(page.unsaved_text(cx), save, std::rc::Rc::new(then), window, cx);
     }
@@ -338,7 +364,7 @@ impl Shell {
         );
     }
 
-    fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(work) = session(cx).read(cx).busy() {
             return ui::notify_error("還不能更新", format!("{work}還在進行，完成後再更新。"), window, cx);
         }
@@ -352,14 +378,48 @@ impl Shell {
     }
 
     fn update_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.updating.is_some() {
+            return;
+        }
         // A save just before may have taken a while.
         if session(cx).read(cx).busy().is_some() {
             return self.restart_to_update(window, cx);
         }
-        if updates(cx).update(cx, |updates, cx| updates.hand_over(cx)) {
-            self.leaving = true;
-            cx.quit();
-        }
+        // The backend has the last word: from its yes on, nothing new begins that the update would cut off.
+        let client = session::client(cx);
+        let asked = client.clone().map(|client| net::send(async move { client.pause().await }));
+        self.updating = Some(cx.spawn_in(window, async move |shell, window| {
+            if let Some(asked) = asked
+                && let Err(error) = asked.await
+            {
+                let _ = shell.update_in(window, |shell, window, cx| {
+                    shell.updating = None;
+                    ui::notify_error("還不能更新", error.to_string(), window, cx);
+                });
+                return;
+            }
+            let leaving = shell.update_in(window, |shell, _, cx| {
+                // Something may have been typed or begun while it answered.
+                let free = session(cx).read(cx).busy().is_none() && !shell.unsaved(cx);
+                shell.leaving = free && updates(cx).update(cx, |updates, cx| updates.hand_over(cx));
+                if shell.leaving {
+                    cx.quit();
+                }
+                shell.leaving
+            });
+            if !matches!(leaving, Ok(true))
+                && let Some(client) = client
+                && let Err(error) = net::send(async move { client.resume().await }).await
+            {
+                log::error!("the backend stays paused: {error}");
+            }
+            let _ = shell.update(window, |shell, _| shell.updating = None);
+        }));
+    }
+
+    #[cfg(test)]
+    pub fn updating(&self) -> bool {
+        self.updating.is_some()
     }
 
     /// Only there when there is something to do about it.

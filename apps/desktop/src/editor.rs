@@ -161,6 +161,21 @@ impl NoteEditor {
         self.state.read(cx).value().to_string()
     }
 
+    /// The text to keep in case the app ends: an image still uploading is the text it replaced, as the upload is gone
+    /// by then.
+    pub fn lasting_text(&self, cx: &App) -> String {
+        self.without_uploads(self.text(cx))
+    }
+
+    fn without_uploads(&self, text: String) -> String {
+        self.uploads.iter().fold(text, |text, (marker, upload)| text.replace(marker.as_str(), &upload.original))
+    }
+
+    pub fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| state.set_value(text, window, cx));
+        self.changed(window, cx);
+    }
+
     #[cfg(test)]
     pub fn state(&self) -> Entity<EditorState> {
         self.state.clone()
@@ -258,7 +273,7 @@ impl NoteEditor {
                 continue;
             }
             let marker = upload_placeholder(&name);
-            let original = self.state.read(cx).selected_value().to_string();
+            let original = self.without_uploads(self.state.read(cx).selected_value().to_string());
             self.apply(|_, selection| edit::insert(selection, marker.clone()), window, cx);
             let request = net::send(send_image(client.clone(), self.images.clone(), file));
             let task = cx.spawn_in(window, {

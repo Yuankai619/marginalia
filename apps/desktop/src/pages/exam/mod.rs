@@ -160,17 +160,35 @@ impl ExamPage {
 
     pub fn unsaved(&self, cx: &App) -> bool {
         self.handout.as_ref().is_some_and(|handout| handout.read(cx).unsaved(cx))
+            || self.setup.as_ref().is_some_and(|setup| setup.read(cx).unsaved())
     }
 
-    pub fn unsaved_text(&self, _: &App) -> &'static str {
-        "離開這份講義前，要先儲存剛剛的修改嗎？"
+    pub fn unsaved_text(&self, cx: &App) -> &'static str {
+        if self.handout.as_ref().is_some_and(|handout| handout.read(cx).unsaved(cx)) {
+            "離開這份講義前，要先儲存剛剛的修改嗎？"
+        } else {
+            "離開前，要先儲存剛剛改的設定嗎？"
+        }
+    }
+
+    pub fn discard(&self, cx: &mut App) {
+        if let Some(handout) = &self.handout {
+            handout.update(cx, |handout, cx| handout.discard(cx));
+        }
     }
 
     pub fn save(&self, window: &mut Window, cx: &mut App) -> Task<bool> {
-        match &self.handout {
-            Some(handout) => handout.update(cx, |handout, cx| handout.save(false, window, cx)),
-            None => Task::ready(true),
-        }
+        let handout = self.handout.as_ref().filter(|handout| handout.read(cx).unsaved(cx)).cloned();
+        let handout = handout.map(|handout| handout.update(cx, |handout, cx| handout.save(false, window, cx)));
+        let setup = self.setup.as_ref().filter(|setup| setup.read(cx).unsaved()).cloned();
+        let setup = setup.map(|setup| setup.update(cx, |setup, cx| setup.save_before_leaving(window, cx)));
+        cx.spawn(async move |_| {
+            let mut saved = true;
+            for task in [handout, setup].into_iter().flatten() {
+                saved &= task.await;
+            }
+            saved
+        })
     }
 }
 

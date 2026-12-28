@@ -50,6 +50,10 @@ pub struct Settings {
     pub edit_width: f32,
     pub agent_width: f32,
     pub agent: AgentChoice,
+    /// Have new notes checked once they are written.
+    pub review_after: bool,
+    /// The page each deck was last open on, by `<course>/<deck>`.
+    pub places: BTreeMap<String, u32>,
     /// The lecture player's sound is off.
     pub muted: bool,
     pub drafts: BTreeMap<String, Draft>,
@@ -72,6 +76,8 @@ impl Default for Settings {
             edit_width: 760.,
             agent_width: 380.,
             agent: AgentChoice::default(),
+            review_after: false,
+            places: BTreeMap::new(),
             muted: false,
             drafts: BTreeMap::new(),
             welcomed: false,

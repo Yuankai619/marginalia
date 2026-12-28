@@ -9,7 +9,7 @@ use std::{
 
 use gpui_kit::{
     App, AppContext as _, ElementInputHandler, Entity, TestAppContext, Window, WindowHandle,
-    component::Root,
+    component::{Root, WindowExt as _},
     px, size,
     test::{TestInput, TestWindowExt as _},
 };
@@ -28,10 +28,11 @@ fn make_course(courses: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     };
+    make("materials/ch1.pdf", "%PDF");
     make("course.json", r#"{"title": "合成課程"}"#);
     make(
         "generated/manifest.json",
-        r#"{"decks": [{"id": "ch1", "title": "排程", "source": "materials/ch1.pdf", "slideCount": 2}], "videos": [{"id": "v1", "title": "第一週", "duration": 20, "source": "materials/v1.mp4"}]}"#,
+        r#"{"decks": [{"id": "ch1", "title": "排程", "source": "materials/ch1.pdf", "slideCount": 2}], "videos": [{"id": "v1", "title": "第一週", "date": "2026-11-04", "duration": 20, "source": "materials/v1.mp4"}]}"#,
     );
     make("generated/decks/ch1/slides.json", r#"[{"index": 1, "title": "先到先服務"}, {"index": 2, "title": "輪轉"}]"#);
     make("notes/ch1/001.md", NOTE);
@@ -72,7 +73,10 @@ impl Driver<'_> {
             if Instant::now() >= deadline {
                 panic!("waited too long for {what}\n{}", fs::read_to_string(&self.log).unwrap_or_default());
             }
-            std::thread::sleep(Duration::from_millis(20));
+            // Animations and timers go by the test's own clock.
+            let step = Duration::from_millis(20);
+            std::thread::sleep(step);
+            self.cx.executor().advance_clock(step);
         }
     }
 }
@@ -80,7 +84,9 @@ impl Driver<'_> {
 /// The app over the made-up course in `dir`, connected to its backend.
 fn open<'a>(dir: &Path, cx: &'a mut TestAppContext) -> (Driver<'a>, Entity<Shell>) {
     let courses = dir.join("courses");
-    make_course(&courses);
+    if !courses.exists() {
+        make_course(&courses);
+    }
     cx.executor().allow_parking();
     let settings = Settings { welcomed: true, check_updates: false, courses: Some(courses), ..Settings::default() };
     let paths = Paths { data: dir.join("data"), install: None };
@@ -156,5 +162,129 @@ fn a_wrong_slide_of_a_recording_is_corrected(cx: &mut TestAppContext) {
             .find(|segment| segment["manual"] == true && segment["slide"] == 2)
             .map(drop)
     });
+    driver.close();
+}
+
+fn reader_page(slide: u32) -> Route {
+    Route::Reader { course: "demo".into(), deck: "ch1".into(), slide }
+}
+
+/// Opens the first page's note and puts `text` in the editor, without saving.
+fn type_into_note(driver: &mut Driver, shell: &Entity<Shell>, text: &str) -> Entity<crate::editor::NoteEditor> {
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.until("the note", |window, _| window.try_find("edit"));
+    driver.act(|window, cx| window.click("edit", cx));
+    let editor = driver.until("the editor", |_, cx| shell.read(cx).reader()?.read(cx).editor());
+    driver.act(|window, cx| window.input(text, cx));
+    driver.until("the text", |_, cx| editor.read(cx).text(cx).contains(text).then_some(()));
+    editor
+}
+
+#[gpui_kit::test]
+fn a_note_saved_elsewhere_is_not_overwritten(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let editor = type_into_note(&mut driver, &shell, "mine ");
+    let file = dir.path().join("courses/demo/notes/ch1/001.md");
+    fs::write(&file, NOTE.replace("先到先做", "theirs")).unwrap();
+
+    driver.act(|window, cx| window.press("secondary-s", cx));
+    driver.until("the question", |window, _| window.try_find("use-both"));
+    assert!(!fs::read_to_string(&file).unwrap().contains("mine"), "nothing is written before an answer");
+    driver.act(|window, cx| window.click("use-both", cx));
+    driver.until("both texts", |_, cx| {
+        let text = editor.read(cx).text(cx);
+        (text.contains("mine") && text.contains("theirs")).then_some(())
+    });
+    driver.act(|window, cx| {
+        let page = shell.read(cx).reader().unwrap();
+        page.update(cx, |page, cx| page.save(window, cx)).detach();
+    });
+    driver.until("both to be saved", |_, _| {
+        let text = fs::read_to_string(&file).unwrap();
+        (text.contains("mine") && text.contains("theirs")).then_some(())
+    });
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn text_not_saved_is_there_after_a_crash(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let drafts = || fs::read_dir(dir.path().join("data/drafts")).map_or(0, |files| files.count());
+    let (mut driver, shell) = open(dir.path(), cx);
+    type_into_note(&mut driver, &shell, "not saved ");
+    assert_eq!(drafts(), 1);
+    // Gone without a question, as when the power fails.
+    driver.close();
+
+    let (mut driver, shell) = open(dir.path(), cx);
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    let editor = driver.until("the editor", |_, cx| shell.read(cx).reader()?.read(cx).editor());
+    assert!(driver.act(|_, cx| editor.read(cx).text(cx)).contains("not saved"));
+    assert!(driver.act(|_, cx| shell.read(cx).reader().unwrap().read(cx).unsaved(cx)));
+    driver.act(|window, cx| {
+        let page = shell.read(cx).reader().unwrap();
+        page.update(cx, |page, cx| page.save(window, cx)).detach();
+    });
+    driver.until("the draft to go", |_, _| (drafts() == 0).then_some(()));
+    let file = dir.path().join("courses/demo/notes/ch1/001.md");
+    assert!(fs::read_to_string(file).unwrap().contains("not saved"));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn deleted_slides_come_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(Route::Course("demo".into()), window, cx));
+    driver.until("the course", |window, _| window.try_find("deck-ch1"));
+    driver.act(|window, cx| window.click("deck-menu-ch1", cx));
+    driver.act(|window, cx| {
+        window.press("up", cx);
+        window.press("enter", cx);
+    });
+    driver.until("the question", |window, cx| window.has_active_dialog(cx).then_some(()));
+    // 「取消」has the focus first.
+    driver.act(|window, cx| {
+        window.press("tab", cx);
+        window.press("enter", cx);
+    });
+    driver.until("the slides to go", |window, _| window.try_find("deck-ch1").is_none().then_some(()));
+    // It slides in from above.
+    driver.until("the offer to undo", |window, _| window.try_find("undo").filter(|undo| undo.bounds().top() > px(16.)));
+    driver.act(|window, cx| window.click("undo", cx));
+    driver.until("the slides", |window, _| window.try_find("deck-ch1"));
+    assert!(dir.path().join("courses/demo/notes/ch1/001.md").is_file());
+    driver.close();
+}
+
+/// The backend may know of work the window does not show; its answer decides.
+#[gpui_kit::test]
+fn an_update_waits_for_what_the_backend_is_doing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let client = driver.act(|_, cx| crate::session::client(cx)).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let paused = |client: &marginalia_client::Client| {
+        runtime.block_on(client.scan("demo")).is_err_and(|error| error.status() == Some(409))
+    };
+
+    // Nothing to hand over to: the backend is asked, and then left to go on.
+    driver.act(|window, cx| shell.update(cx, |shell, cx| shell.restart_to_update(window, cx)));
+    driver.until("the answer", |_, cx| (!shell.read(cx).updating()).then_some(()));
+    assert!(driver.act(|window, cx| window.notifications(cx).is_empty()));
+    assert!(!paused(&client));
+
+    // Another device records.
+    let recording = dir.path().join("courses/.recordings").join("a".repeat(32));
+    fs::create_dir_all(&recording).unwrap();
+    let session = serde_json::json!({
+        "id": "a".repeat(32), "title": "錄製", "course": "demo", "kind": "audio", "format": "webm", "createdAt": "",
+        "nextChunk": 1, "bytes": 1, "job": null, "video": null, "mediaUrl": null, "state": "recording",
+    });
+    fs::write(recording.join("session.json"), session.to_string()).unwrap();
+    driver.act(|window, cx| shell.update(cx, |shell, cx| shell.restart_to_update(window, cx)));
+    driver.until("the reason", |window, cx| (!window.notifications(cx).is_empty()).then_some(()));
+    assert!(!paused(&client));
     driver.close();
 }
