@@ -275,6 +275,13 @@ test("text whose place is gone moves to a new one", async () => {
   assert.equal(await session.save(), "saved");
   assert.equal(note.now.markdown, "第四節");
   assert.deepEqual(draftsUnder(["book", "uid"]), []);
+  // The same number can be free again: then only what it was written on is forgotten.
+  note.now = null;
+  session.start(note.target("book", "uid", 3), { markdown: "舊的", version: "v7" });
+  session.change("改過的");
+  assert.equal(session.move(note.target("book", "uid", 3)), true);
+  assert.equal(keptDraft(["book", "uid", 3]).version, null);
+  assert.equal(await session.save(), "saved");
   // Never over other unsaved text.
   session.start(note.target("book", "uid", 5), { markdown: "", version: null });
   session.change("第五節");

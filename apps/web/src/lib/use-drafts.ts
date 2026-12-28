@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useBlocker } from "react-router-dom";
 import { toast } from "sonner";
 import { ConflictError } from "./adapter";
-import { DraftSession, type Target, type Text } from "./drafts";
+import { DraftSession, Moved, type Target, type Text } from "./drafts";
 import type { Strings } from "./i18n";
 import { errorMessage } from "./utils";
 
@@ -96,6 +96,7 @@ export function useDrafts<S extends Text>(t: Strings, visit: () => void) {
         (outcome === "saved" || outcome === "same") && !session.state.dirty
       );
     } catch (error) {
+      if (error instanceof Moved) return false;
       toast.error(t.saveFailed, { description: errorMessage(error) });
       return false;
     }

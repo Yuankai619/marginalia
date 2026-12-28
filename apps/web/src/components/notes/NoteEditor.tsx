@@ -269,6 +269,8 @@ export function NoteEditor({
   const uploads = useRef<AbortController | null>(null);
   // What takes the place of a placeholder whose upload ended: undo, redo or a paste can bring one back after that.
   const ended = useRef(new Map<string, string>());
+  // Where each batch of files being inserted goes on; follows the text as it changes.
+  const places = useRef(new Set<{ at: number | null }>());
   const latest = useRef({ onChange, onSave, uploadImage });
   latest.current = { onChange, onSave, uploadImage };
   const [wide, setWide] = useState(false);
@@ -289,8 +291,9 @@ export function NoteEditor({
   const upload = async (files: File[]) => {
     const editor = view.current;
     if (!editor) return;
-    // Behind the image before it, wherever the user is writing by then.
-    let next: number | null = null;
+    // Behind the image before it, wherever the user is writing by then and also when that image was undone.
+    const next: { at: number | null } = { at: null };
+    places.current.add(next);
     for (const [index, file] of files.entries()) {
       if (!IMAGE_MIME.has(file.type)) {
         toast.error("只能插入 png、jpg、webp 或 svg 圖片");
@@ -300,16 +303,19 @@ export function NoteEditor({
       const { from, to } = wholePlaceholders(
         editor.state,
         originals,
-        next === null ? editor.state.selection.main : { from: next, to: next },
+        next.at === null
+          ? editor.state.selection.main
+          : { from: next.at, to: next.at },
       );
-      const follows =
-        next === null || editor.state.selection.main.head === next;
+      const { main } = editor.state.selection;
+      const follows = next.at === null || (main.empty && main.head === next.at);
       rememberOriginal(originals, marker, editor.state.sliceDoc(from, to));
       editor.dispatch({
         changes: { from, to, insert: marker },
         selection: follows ? { anchor: from + marker.length } : undefined,
         annotations: isolateHistory.of("full"),
       });
+      next.at = from + marker.length;
       const finish = async (
         text: string,
         caption?: { at: number; length: number },
@@ -317,7 +323,7 @@ export function NoteEditor({
         await composed(editor);
         if (view.current !== editor) return;
         ended.current.set(marker, text);
-        next = fillPlaceholder(editor, marker, text, caption);
+        next.at = fillPlaceholder(editor, marker, text, caption) ?? next.at;
       };
       try {
         const signal = uploads.current?.signal ?? AbortSignal.abort();
@@ -343,6 +349,7 @@ export function NoteEditor({
         toast.error("圖片上傳失敗", { description: errorMessage(error) });
       }
     }
+    places.current.delete(next);
     if (view.current === editor) editor.focus();
   };
   const uploadRef = useRef(upload);
@@ -391,6 +398,8 @@ export function NoteEditor({
           keepPlaceholdersWhole(originals),
           EditorView.updateListener.of((update) => {
             if (!update.docChanged) return;
+            for (const next of places.current)
+              if (next.at !== null) next.at = update.changes.mapPos(next.at, 1);
             latest.current.onChange(update.state.doc.toString());
             queueMicrotask(async () => {
               if (update.view.composing) await composed(update.view);
@@ -430,6 +439,7 @@ export function NoteEditor({
       const doc = withoutUploads(text, originals);
       originals.clear();
       ended.current.clear();
+      places.current.clear();
       if (doc !== text) {
         latest.current.onChange(doc);
         toast("圖片上傳已取消", {

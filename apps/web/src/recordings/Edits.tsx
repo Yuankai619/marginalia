@@ -160,10 +160,11 @@ export function EditSpeaker({
   const [busy, setBusy] = useState(false);
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    const store = enroll && speaker.canEnroll;
     setBusy(true);
     try {
       let addTo: string | undefined;
-      if (enroll) {
+      if (store) {
         const library = await request<Voiceprint[]>("/voiceprints");
         const known = library.find((p) => p.name === name.trim());
         if (known) {
@@ -184,9 +185,9 @@ export function EditSpeaker({
           "PATCH",
           {
             name:
-              enroll || name.trim() !== speaker.name ? name.trim() : undefined,
+              store || name.trim() !== speaker.name ? name.trim() : undefined,
             role: role.trim() !== speaker.role ? role.trim() : undefined,
-            enroll,
+            enroll: store,
             addTo,
           },
         ),
@@ -201,18 +202,20 @@ export function EditSpeaker({
   return (
     <Dialog
       open={open}
-      onOpenChange={(v) => {
-        setOpen(v);
-        setName(speaker.name);
-        setRole(speaker.role);
-        setEnroll(false);
-      }}
+      // Not while saving: closing then would look like the voice was not stored.
+      onOpenChange={(next) => !busy && setOpen(next)}
     >
       <Button
         size="icon-sm"
         variant="ghost"
         aria-label={`編輯${speaker.name}`}
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          // Always from what is saved: consent given in an earlier, cancelled edit does not count.
+          setName(speaker.name);
+          setRole(speaker.role);
+          setEnroll(false);
+          setOpen(true);
+        }}
       >
         <Pencil />
       </Button>
@@ -269,6 +272,7 @@ export function EditSpeaker({
             <Button
               type="button"
               variant="ghost"
+              disabled={busy}
               onClick={() => setOpen(false)}
             >
               取消

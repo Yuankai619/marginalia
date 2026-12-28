@@ -11,7 +11,7 @@ import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { HttpError, type Saved } from "@/lib/adapter";
 import type { ImageSource } from "@/lib/assets";
 import { data } from "@/lib/data";
-import { draftsUnder, type Originals, type Target } from "@/lib/drafts";
+import { draftsUnder, Moved, type Originals, type Target } from "@/lib/drafts";
 import type { ExamDetail, Section, SectionMeta } from "@/lib/exam-types";
 import { useT } from "@/lib/i18n";
 import { places, rememberPlace } from "@/lib/keep";
@@ -86,19 +86,36 @@ export function Handout({
   /** One section, for the editor. */
   const target = (section: number): Target<SavedSection> => ({
     parts: ["handout", examKey, section],
-    write: (markdown, base) =>
-      answered(
-        data.saveSection(courseId, examId, section, markdown, base).then(
-          (saved) => ({ ...saved, markdown }),
-          (reason) => {
-            // The handout got shorter meanwhile: with its new sections here, the text moves to the end.
-            if (reason instanceof HttpError && reason.status === 404) load();
-            throw reason;
-          },
-        ),
-      ),
+    write: async (markdown, base) => {
+      try {
+        const outcome = await answered(
+          data
+            .saveSection(courseId, examId, section, markdown, base)
+            .then((saved) => ({ ...saved, markdown })),
+        );
+        if ("conflict" in outcome && !outcome.conflict && base !== null)
+          await moveToEnd(section);
+        return outcome;
+      } catch (reason) {
+        if (reason instanceof HttpError && reason.status === 404)
+          await moveToEnd(section);
+        throw reason;
+      }
+    },
     show: (saved) => showSaved(section, saved),
   });
+  const append = (number: number) => {
+    const moved = session.move(target(number));
+    if (moved) toast(t.sectionMoved, { description: t.sectionMovedHint });
+    return moved;
+  };
+  /** After a save was refused: when the handout got shorter and `section` is gone, its text becomes a new last one. */
+  const moveToEnd = async (section: number) => {
+    const now = await data.handout(courseId, examId).catch(() => null);
+    if (!now || now.some((s) => s.section === section)) return;
+    setSections(now);
+    if (append((now.at(-1)?.section ?? 0) + 1)) throw new Moved();
+  };
   // Once, when the handout first appears: go back to the section being read.
   const placed = useRef(false);
   useEffect(() => {
@@ -133,7 +150,18 @@ export function Handout({
           markdown: saved?.markdown ?? "",
           version: saved?.version ?? null,
         };
-        if (await reopen(target(n), text, () => active, undefined, n > next))
+        // Written on a section that is gone by now, or a new one.
+        const back = () => {
+          const { open } = session.state;
+          // Past the end it has already been moved, and said so.
+          if (!open || sectionOf(open.target) !== n) return;
+          if (open.version === null || !append(next)) toast(t.restored);
+        };
+        if (
+          await (n < next
+            ? reopen(target(n), text, () => active)
+            : reopen(target(n), text, () => active, back, true))
+        )
           return;
         // Someone who already opened a section keeps it; this one waits for the next visit.
         if (!active || session.state.open) return;
@@ -148,9 +176,7 @@ export function Handout({
   useEffect(() => {
     if (!sections || !editingSection || editingSection <= next || saving)
       return;
-    if (session.move(target(next)))
-      toast(t.sectionMoved, { description: t.sectionMovedHint });
-    else if (!session.state.dirty) session.discard();
+    if (!append(next) && !session.state.dirty) session.discard();
   }, [sections, editingSection, saving]);
 
   // Slide thumbnails for the editor's「插入投影片截圖」, loaded the first time someone edits.

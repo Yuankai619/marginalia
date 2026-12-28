@@ -132,11 +132,11 @@ function DeleteRecording({
 
 function LocalParts({
   id,
-  title,
+  name,
   refresh,
 }: {
   id: string;
-  title?: string;
+  name: string;
   refresh: () => void;
 }) {
   const { ask, dialog } = useAsk();
@@ -144,7 +144,7 @@ function LocalParts({
     if (
       clear &&
       !(await ask({
-        title: "清除這台裝置還沒上傳的內容？",
+        title: `清除${name}還沒上傳的內容？`,
         description: "清除後無法復原。",
         confirm: "清除",
         danger: true,
@@ -169,7 +169,7 @@ function LocalParts({
   return (
     <div className="mb-3 grid gap-2 border-y border-border py-3 text-sm">
       <p>
-        {title ? `「${title}」` : "有一次錄製"}
+        {name}
         還有內容沒上傳，只存在這台裝置。匯出的檔案不一定能直接播放。
       </p>
       <div className="flex gap-2">
@@ -219,6 +219,14 @@ export default function Recordings() {
     return () => clearTimeout(timer);
   }, [refresh, items]);
   const busy = (id: string) => local?.held.has(`marginalia-recording-${id}`);
+  // The start of the id is also in the name of the exported file.
+  const nameOf = (id: string) => {
+    const title = items?.find((item) => item.id === id)?.title;
+    if (!title) return `錄製 ${id.slice(0, 8)} `;
+    return items?.some((item) => item.id !== id && item.title === title)
+      ? `「${title}」（${id.slice(0, 8)}）`
+      : `「${title}」`;
+  };
   const titles = new Map(courses.map((c) => [c.id, c.title]));
   return (
     <AppShell
@@ -250,7 +258,7 @@ export default function Recordings() {
               <LocalParts
                 key={id}
                 id={id}
-                title={items?.find((item) => item.id === id)?.title}
+                name={nameOf(id)}
                 refresh={refresh}
               />
             ))}

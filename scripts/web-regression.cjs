@@ -906,6 +906,11 @@ async function imageInserts(browser, base) {
   held=[];await content.fill('兩張：');await content.press('End');await paste('a.png','b.png');
   await uploading(1);held[0]('a');await uploading(2);held[1]('b');await settled();
   assert.equal(await text(),'兩張：![a](assets/a-0123456789.png)![b](assets/b-0123456789.png)');
+  // The first of two is undone while it uploads: the second goes where they were pasted, not over what is selected now.
+  held=[];await content.fill('原本的段落');await content.press('Control+End');await paste('a.png','b.png');
+  await uploading(1);await content.press('Control+z');assert.equal(await text(),'原本的段落');
+  await content.press('Control+a');held[0]('a');await uploading(2);held[1]('b');await settled();
+  assert.equal(await text(),'原本的段落![b](assets/b-0123456789.png)');
   // The tab goes away.
   await start();await over();await page.close();
   const next=await newPage();await fixture(next,state.store);await next.goto(base+reader);
@@ -983,6 +988,18 @@ async function recordingPages(browser, base) {
    await page.getByText('第一次討論').waitFor();await fits();
    assert.equal(await page.title(),'錄製 - Marginalia');
    if(options.isMobile)for(const box of await page.locator('main select, main input, main button, main a').evaluateAll(all=>all.map(node=>node.getBoundingClientRect().height)))assert(box>=40,`touch target ${box}`);
+   // Two recordings with parts only this browser has can be told apart, in the list and before one is cleared.
+   await page.evaluate(()=>new Promise((resolve,reject)=>{
+    const opening=indexedDB.open('marginalia-recordings');opening.onerror=reject;
+    opening.onsuccess=()=>{const tx=opening.result.transaction('parts','readwrite');for(const id of ['c','d'])tx.objectStore('parts').put({id:id.repeat(32),index:1,blob:new Blob(['x'])});tx.oncomplete=()=>{opening.result.close();resolve();};};
+   }));
+   await page.reload();
+   for(const code of ['c','d'].map(letter=>letter.repeat(8))){
+    const row=page.locator('main div').filter({hasText:`錄製 ${code}`}).filter({has:page.getByRole('button',{name:'清除本機分段'})}).last();
+    await row.getByRole('button',{name:'清除本機分段'}).click();
+    const clear=page.getByRole('dialog',{name:new RegExp(code)});
+    await clear.getByRole('button',{name:'清除',exact:true}).click();await row.waitFor({state:'detached'});
+   }
    // Cancelling deletes nothing; the keyboard is enough for both answers, and focus comes back.
    const remove=page.getByRole('button',{name:'刪除「第一次討論」'}), question=page.getByRole('dialog',{name:'刪除「第一次討論」？'});
    await remove.focus();await page.keyboard.press('Enter');await question.waitFor();
@@ -999,6 +1016,20 @@ async function recordingPages(browser, base) {
    assert.deepEqual(calls.splice(0),[['POST','/api/recordings/'+'b'.repeat(32)+'/finish','{"chunks":3}']]);
    items=[item];
    await page.goto(base+'/record/'+id);await page.getByText('合成發言').waitFor();await fits();
+   // Whatever was ticked or typed is gone with the dialog, however it is closed: the voice is stored only when asked now.
+   for(const [index,close] of [()=>page.getByRole('button',{name:'取消'}).click(),()=>page.getByRole('button',{name:'關閉'}).click(),()=>page.keyboard.press('Escape')].entries()){
+    await page.getByRole('button',{name:'編輯說話者 1'}).click();
+    await page.getByLabel('姓名',{exact:true}).fill('取消的姓名');await page.getByLabel(/^角色/).fill('取消的角色');await page.getByRole('checkbox').check();
+    await close();await page.getByRole('dialog').waitFor({state:'hidden'});
+    await page.getByRole('button',{name:'編輯說話者 1'}).click();
+    assert.equal(await page.getByRole('checkbox').isChecked(),false);
+    assert.equal(await page.getByLabel('姓名',{exact:true}).inputValue(),'說話者 1');
+    assert.equal(await page.getByLabel(/^角色/).inputValue(),'老師');
+    await page.getByLabel('姓名',{exact:true}).fill('只改姓名');
+    await page.getByRole('button',{name:'儲存',exact:true}).click();
+    await page.getByRole('dialog').waitFor({state:'hidden'});
+    assert.deepEqual(calls.splice(0).map(call=>JSON.parse(call[2])),[{name:'只改姓名',enroll:false}],`closing ${index}`);
+   }
    // Adding a voice to someone already in the library is asked on top of the speaker's own dialog.
    await page.getByRole('button',{name:'編輯說話者 1'}).click();
    await page.getByLabel('姓名',{exact:true}).fill('測試講師');
@@ -1227,13 +1258,14 @@ async function handoutAndConversion(browser, base) {
   await save();await page.locator('.prose-note').getByText('我改的講義').waitFor();
   assert.equal(section.markdown,'我改的講義');
   // The handout is generated again and gets shorter while its last section is being edited, seen by saving or by a reload.
-  for(const reload of [false,true]){
+  for(const [reload,left] of [[false,2],[true,2],[false,3],[true,3]]){
    let list=[1,2,3,4].map(n=>({section:n,title:`第${n}節`,status:'generated',markdown:`內容${n}`,version:`n${n}`}));
    const refused=[];
    await page.unroute('**/exams/midterm/handout');await page.unroute('**/exams/midterm/handout/1');
    await page.route('**/exams/midterm/handout',route=>json(route,list));
    await page.route('**/exams/midterm/handout/*',route=>{
     const n=Number(route.request().url().split('/').at(-1)),body=JSON.parse(route.request().postData());
+    if(n===list.length+1&&body.version!==null){refused.push(n);return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({detail:'這份內容在別的地方改過了',current:null})});}
     if(n>list.length+1){refused.push(n);return route.fulfill({status:404,contentType:'application/json',body:JSON.stringify({detail:'找不到講義段落'})});}
     assert.equal(body.version,null);
     const saved={section:n,title:'第四節',status:'edited',markdown:body.markdown,version:'new'};
@@ -1243,12 +1275,13 @@ async function handoutAndConversion(browser, base) {
    await page.goto(base+'/c/fixture/exam/midterm/handout');
    await page.locator('#section-4').getByRole('button',{name:'編輯'}).click();
    await page.locator('.cm-content').fill('第四節我改過的');
-   list=list.slice(0,2);
+   list=list.slice(0,left);
    if(reload)await page.reload();else await save();
    await page.getByText('講義變短了，你沒儲存的這節接在最後').waitFor();
    assert.equal(refused.length,reload?0:1);
+   await page.waitForTimeout(300);assert.equal(await page.locator('[data-sonner-toast]').count(),1);assert.equal(await page.getByRole('dialog').count(),0);
    assert.equal(await page.locator('.cm-content').innerText(),'第四節我改過的');
-   await save();await page.locator('#section-3 .prose-note').getByText('第四節我改過的').waitFor();
+   await save();await page.locator(`#section-${left+1} .prose-note`).getByText('第四節我改過的').waitFor();
    assert.equal(await page.evaluate(()=>Object.keys(localStorage).filter(key=>key.startsWith('marginalia:draft:')).length),0);
   }
   // Converting failed before this page was opened: the reason is here, not only on the course page.
@@ -1327,7 +1360,8 @@ async function phones(browser, base) {
  console.log('PASS phones: room to write at 320 and 375, the recording appears and keeps its place; reduced motion');
 }
 // A few at a time: with all of them at once a small machine starts dropping requests for Vite's modules.
-const SIDE_BY_SIDE=Number(process.env.WEB_SCENARIOS)||Math.max(2,Math.min(6,Math.floor(require('node:os').availableParallelism()/2)));
+const SIDE_BY_SIDE=process.env.WEB_SCENARIOS?Number(process.env.WEB_SCENARIOS):Math.max(2,Math.min(6,Math.floor(require('node:os').availableParallelism()/2)));
+assert(Number.isInteger(SIDE_BY_SIDE)&&SIDE_BY_SIDE>0,'WEB_SCENARIOS must be a positive whole number');
 // The browser as one scenario sees it. Its contexts stay open until the scenario is reported, so a failure comes with
 // what the pages showed, their errors, and the local requests that never got an answer (the page may not have loaded).
 function watch(browser) {
@@ -1348,8 +1382,13 @@ function watch(browser) {
   });
   return context;
  };
+ const single=async options=>{
+  const page=await (await open(options)).newPage();
+  page.close=async()=>{};
+  return page;
+ };
  return {
-  browser:{newContext:open,newPage:async options=>(await open(options)).newPage()},
+  browser:{newContext:open,newPage:single},
   report:async name=>(await Promise.all(pages.map(async({page,log},index)=>{
    const lines=[`page ${index+1}: ${page.url()}${page.isClosed()?' (closed)':''}`,...log.slice(0,12)];
    if(log.length>12)lines.push(`and ${log.length-12} more`);

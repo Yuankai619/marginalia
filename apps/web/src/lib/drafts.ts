@@ -207,6 +207,8 @@ export type DraftState<S extends Text> = {
   /** What someone else saved meanwhile (null: it was deleted); undefined: nothing to decide. */
   conflict: S | null | undefined;
 };
+/** A save found that its place is gone; the text is now open as something new, and the user has been told. */
+export class Moved extends Error {}
 /** Text the user gave up, for a while. */
 export type GivenUp = { parts: Parts; draft: Draft };
 const same = (a: Parts, b: Parts) => keyOf(a) === keyOf(b);
@@ -285,10 +287,12 @@ export class DraftSession<S extends Text> {
    * was typed, or the new place has unsaved text of its own. */
   move(target: Target<S>) {
     const { open, dirty } = this.state;
-    if (!open || !dirty || keptDraft(target.parts)) return false;
+    if (!open || !dirty) return false;
+    const stays = same(open.target.parts, target.parts);
+    if (!stays && keptDraft(target.parts)) return false;
     this.put({ ...open, target, base: "", version: null });
     this.set({ conflict: undefined });
-    if (!this.state.unkept) keepDraft(open.target.parts, null);
+    if (!stays && !this.state.unkept) keepDraft(open.target.parts, null);
     return true;
   }
   track<T>(upload: Promise<T>) {
