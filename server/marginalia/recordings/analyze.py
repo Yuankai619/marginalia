@@ -203,8 +203,10 @@ def result(rid: str) -> dict:
                     if not mark.get("edited"):
                         s["voiceprint"] = None
         entry = entries.get(s["voiceprint"])
+        token = s.get("sampleId") or s.get("confirmation", {}).get("id")
+        # A manual label without a sample id cannot be traced to the library.
         if not entry or (
-            s.get("sampleId") and not library.has_sample(entry, s["sampleId"])
+            s["match"] == "manual" and not library.has_sample(entry, token)
         ):
             s["voiceprint"] = None
             s.pop("sampleId", None)

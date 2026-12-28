@@ -374,6 +374,43 @@ def test_traditional_text_is_unchanged(text):
         ("然后老师问，这里同学多吗？", "然後老師問，這裡同學多嗎？"),
         ("余先生和范医生在后面说话。", "余先生和范醫生在後面說話。"),
         ("之后同学们会请岳老师来。", "之後同學們會請岳老師來。"),
+        # A common word before a title is not a surname.
+        ("对于老师来说，由于医生不在", "對於老師來說，由於醫生不在"),
+        ("示范同学的作业，其余同学继续讨论", "示範同學的作業，其餘同學繼續討論"),
+        ("关于教授的研究，至于同学们的问题", "關於教授的研究，至於同學們的問題"),
+        ("基于老师的建议，属于同学的时间", "基於老師的建議，屬於同學的時間"),
+        ("终于老师来了，剩余同学请坐", "終於老師來了，剩餘同學請坐"),
+        ("业余同学、规范老师和模范同学说话", "業餘同學、規範老師和模範同學說話"),
+        ("訊號對了，对于老师很重要", "訊號對了，對於老師很重要"),
+        # The same characters are still surnames next to those words.
+        ("对范老师说，由余教授讲", "對范老師說，由余教授講"),
+        ("对于于老师来说，关于范同学", "對於于老師來說，關於范同學"),
+        ("于老师说，范同学和余医生来了", "于老師說，范同學和余醫生來了"),
+        ("交作业余老师会看", "交作業余老師會看"),
+        ("他表示范老师会来", "他表示范老師會來"),
+        ("最终于老师同意了", "最終于老師同意了"),
+        ("请展示范同学的作品", "請展示范同學的作品"),
+        ("请比对于老师和范老师的答案", "請比對于老師和范老師的答案"),
+        ("他核对于老师的名单，也反对于医生", "他核對于老師的名單，也反對于醫生"),
+        ("先演示范同学的程序，尤其余老师那份", "先演示范同學的程序，尤其余老師那份"),
+        ("这是针对于老师的问题", "這是針對于老師的問題"),
+        # When either reading is possible, the common word wins.
+        ("学校对于老师的要求", "學校對於老師的要求"),
+        ("調查对于老师很有帮助", "調查對於老師很有幫助"),
+        ("分配对于同学很重要，这方面对于老师也是", "分配對於同學很重要，這方面對於老師也是"),
+        ("已经由于医生请假，这件事由于老师反对", "已經由於醫生請假，這件事由於老師反對"),
+        ("大家属于同学，今年终于老师来了", "大家屬於同學，今年終於老師來了"),
+        ("学校规范老师，也无法规范同学", "學校規範老師，也無法規範同學"),
+        # Mixed scripts: a simplified title is enough evidence.
+        (
+            "醫院通知，由于医生请假，今天停诊",
+            "醫院通知，由於醫生請假，今天停診",
+        ),
+        ("我想問，示范同学的作业", "我想問，示範同學的作業"),
+        ("醫院說，對于医生和其余同学", "醫院說，對於醫生和其餘同學"),
+        ("我們請展示范同学的作品", "我們請展示范同學的作品"),
+        ("我們比對于老师的答案", "我們比對于老師的答案"),
+        ("醫院請于醫生、范同學和余老師说明", "醫院請于醫生、范同學和余老師說明"),
     ],
 )
 def test_only_simplified_parts_are_converted(source, expected):
@@ -708,6 +745,40 @@ def test_removing_a_library_sample_keeps_the_recording_label(suggested, confirme
     assert speaker["name"] == "王老師" and speaker["match"] == "manual"
     assert speaker["voiceprint"] is None and speaker["canEnroll"]
     assert "undoConfirmation" not in speaker and "sampleId" not in speaker
+
+
+@pytest.mark.parametrize("old_library", [False, True])
+def test_manual_label_without_a_sample_id_is_not_saved(
+    completed, monkeypatch, old_library
+):
+    """Development versions before sample ids wrote these labels."""
+    c, path, record, _ = completed
+    body = {"name": "王老師", "enroll": True}
+    speaker = c.patch(f"{path}/speakers/s1", json=body).json()["speakers"][0]
+    pid = speaker["voiceprint"]
+    assert pid and not speaker["canEnroll"]
+    file = store.private(record["id"], "result.json")
+    data = read_json(file)
+    del data["speakers"][0]["sampleId"]
+    write_json(file, data)
+    if old_library:
+        entries = library.read()
+        del entries[pid]["sampleInfo"]
+        library.write(entries)
+    saved = store.private("voiceprints.json")
+    before = file.read_bytes(), saved.read_bytes()
+
+    with monkeypatch.context() as m:
+        m.setattr(analyze, "samples", lambda *_: pytest.fail("read the recording"))
+        speaker = c.get(f"{path}/result").json()["speakers"][0]
+    assert speaker["name"] == "王老師" and speaker["match"] == "manual"
+    assert speaker["voiceprint"] is None and speaker["canEnroll"]
+    assert (file.read_bytes(), saved.read_bytes()) == before
+    assert len(c.get(f"/api/voiceprints/{pid}/samples").json()) == 1
+
+    body["addTo"] = pid
+    speaker = c.patch(f"{path}/speakers/s1", json=body).json()["speakers"][0]
+    assert speaker["voiceprint"] == pid and not speaker["canEnroll"]
 
 
 def test_manual_sample_source_survives_merge_and_deleting_last_removes_profile(
