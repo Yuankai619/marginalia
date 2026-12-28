@@ -177,7 +177,7 @@ impl ReaderPage {
             .as_deref()
             .filter(|_| job.state == JobState::Running)
             .map(clock::seconds_since)
-            .and_then(crate::pages::course::elapsed);
+            .and_then(crate::jobs::elapsed);
         let id = job.id.clone();
         let action = if failed {
             ui::outline("retry-conversion", "再試一次")

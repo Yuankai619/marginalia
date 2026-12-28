@@ -129,7 +129,7 @@ export function ImportZone({
       setScanning(false);
     }
   };
-  const percent = Math.round((sent ?? 0) * 100);
+  const percent = Math.floor((sent ?? 0) * 100);
   return (
     <section
       aria-label="加入教材"
@@ -171,13 +171,16 @@ export function ImportZone({
         </div>
         <div className="flex gap-1.5">
           {uploading ? (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => abort.current?.abort()}
-            >
-              取消上傳
-            </Button>
+            // Once all of it is out, the server takes it in whatever happens here.
+            percent < 100 && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => abort.current?.abort()}
+              >
+                取消上傳
+              </Button>
+            )
           ) : (
             <>
               <Button

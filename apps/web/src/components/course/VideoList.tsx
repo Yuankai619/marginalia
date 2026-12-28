@@ -1,6 +1,6 @@
-import { AudioLines, Film, Play } from "lucide-react";
+import { AudioLines, Captions, Film, Play } from "lucide-react";
 import { Link } from "react-router-dom";
-import { Button } from "@/components/ui/button";
+import { Button, ButtonLink } from "@/components/ui/button";
 import { type MenuAction, MoreMenu } from "@/components/ui/menu";
 import { data } from "@/lib/data";
 import type { Video } from "@/lib/types";
@@ -13,11 +13,13 @@ const duration = (seconds: number) => {
 };
 
 export function VideoList({
+  courseId,
   videos,
   playable,
   onPlay,
   actions,
 }: {
+  courseId: string;
   videos: Video[];
   playable: (video: Video) => boolean;
   onPlay: (video: Video) => void;
@@ -64,6 +66,16 @@ export function VideoList({
                 )}
               </p>
             </div>
+            {data.mode === "static" && video.transcriptStatus === "done" && (
+              <ButtonLink
+                variant="ghost"
+                size="sm"
+                aria-label={`看「${video.title}」的逐字稿`}
+                to={`/c/${encodeURIComponent(courseId)}/v/${encodeURIComponent(video.id)}`}
+              >
+                <Captions /> 看逐字稿
+              </ButtonLink>
+            )}
             {playable(video) && (
               <Button
                 variant="ghost"

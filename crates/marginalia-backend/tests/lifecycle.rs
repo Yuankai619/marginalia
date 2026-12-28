@@ -63,11 +63,13 @@ async fn nothing_is_lost_or_published_unasked() {
     let course = client.create_course("作業系統").await.unwrap().id;
     let file = |name: &str, data: &'static [u8]| UploadFile::Bytes { name: name.into(), data: data.into() };
 
-    let uploaded =
-        client.upload_materials(&course, vec![file("第一章.pdf", b"%PDF"), file("a.exe", b"MZ")]).await.unwrap();
+    let uploaded = client
+        .upload_materials(&course, vec![file("第一章.pdf", b"%PDF"), file("a.exe", b"MZ")], &Default::default())
+        .await
+        .unwrap();
     assert_eq!((uploaded.saved.len(), uploaded.rejected.len()), (1, 1));
     assert_eq!(uploaded.rejected[0].name, "a.exe");
-    let again = client.upload_materials(&course, vec![file("第一章.pdf", b"%PDF")]).await.unwrap();
+    let again = client.upload_materials(&course, vec![file("第一章.pdf", b"%PDF")], &Default::default()).await.unwrap();
     assert_eq!((again.saved.len(), again.unchanged.len()), (0, 1));
     let deck = client.course(&course).await.unwrap().decks[0].clone();
     assert_eq!(deck.title, "第一章");
@@ -138,7 +140,7 @@ async fn a_damaged_video_does_not_close_the_course() {
     let course = client.create_course("作業系統").await.unwrap().id;
     let file = |name: &str, data: Vec<u8>| UploadFile::Bytes { name: name.into(), data: data.into() };
     let files = vec![file("第一章.pdf", b"%PDF".to_vec()), file("完整.mp4", bytes), file("中斷.mp4", half)];
-    assert_eq!(client.upload_materials(&course, files).await.unwrap().saved.len(), 3);
+    assert_eq!(client.upload_materials(&course, files, &Default::default()).await.unwrap().saved.len(), 3);
     let detail = client.course(&course).await.unwrap();
     assert_eq!(detail.decks.len(), 1);
     let length = |title: &str| detail.videos.iter().find(|video| video.title == title).unwrap().duration;

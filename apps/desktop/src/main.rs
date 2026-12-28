@@ -12,6 +12,7 @@ mod editor;
 mod export;
 mod images;
 mod instance;
+mod jobs;
 mod logging;
 mod markdown;
 mod net;

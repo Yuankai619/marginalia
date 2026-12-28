@@ -2,8 +2,8 @@
 //! (apps/web/src/components/exam/Handout.tsx).
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ListAlignment, ListOffset, ListState, ParentElement as _,
-    Render, Styled as _, Subscription, Task, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ListAlignment, ListOffset, ListState,
+    ParentElement as _, Render, Styled as _, Subscription, Task, Window,
     assets::IconName,
     component::{Disableable as _, Icon, Sizable as _},
     div, list,
@@ -13,13 +13,14 @@ use gpui_kit::{
 use marginalia_client::{Client, CourseDetail, ExamDetail, Outcome, SavedText, Section, SectionInfo};
 use marginalia_core::{images::ImageSource, strings::Strings};
 
+use super::GoSetup;
 use crate::{
     drafting::{self, Editing},
     drafts::Text,
     editor::{NoteEditor, SlidePick},
     markdown::{Kind, Markdown},
     net,
-    session::{Owner, client, session, strings},
+    session::{Owner, client, configure, session, settings, strings},
     shell::Route,
     theme::tokens,
     ui::{self, Empty, Look as _},
@@ -43,6 +44,8 @@ pub struct Handout {
     editing: Editing<Self>,
     /// 「完成」 was pressed: close the editor once everything is saved.
     closing: bool,
+    /// The section being read.
+    place: Option<u32>,
     /// The exam, for its drafts.
     owner: Option<Owner>,
     list: ListState,
@@ -70,11 +73,28 @@ impl Handout {
             sections: None,
             editing: Editing::new(cx),
             closing: false,
+            place: None,
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             loading: None,
             loading_slides: None,
             _subscription: cx.observe(&session(cx), |_, _, cx| cx.notify()),
         };
+        // Comes back to the section that was being read.
+        let place = handout.owner.as_ref().map(|exam| exam.key("handout/", ""));
+        handout.place = place.as_ref().and_then(|key| settings(cx).places.get(key).copied());
+        let view = cx.entity().downgrade();
+        handout.list.set_scroll_handler(move |event, _, cx| {
+            let (row, key) = (event.visible_range.start, place.clone());
+            let _ = view.update(cx, |handout, cx| {
+                let Some(section) = handout.sections().get(row).map(|shown| shown.section.section) else { return };
+                if let Some(key) = key.filter(|_| handout.place.replace(section) != Some(section)) {
+                    configure(cx, |settings| {
+                        settings.places.insert(key, section);
+                    });
+                }
+                cx.notify();
+            });
+        });
         handout.load(window, cx);
         handout
     }
@@ -99,7 +119,13 @@ impl Handout {
             if handout.editing.editor().is_some() {
                 return;
             }
+            if sections.is_err() && !handout.sections().is_empty() {
+                // What is on screen stays usable when only a refresh failed.
+                return;
+            }
             handout.show_sections(sections.map_err(|error| error.to_string()), cx);
+            let at = handout.sections().iter().position(|shown| Some(shown.section.section) == handout.place);
+            handout.list.scroll_to(ListOffset { item_ix: at.unwrap_or(0), offset_in_item: px(0.) });
             handout.reopen_draft(window, cx);
         }));
     }
@@ -147,7 +173,7 @@ impl Handout {
         if self.unsaved(cx) {
             let s = strings(cx);
             let handout = cx.entity();
-            return ui::confirm_or(s.edit, s.unsaved_leave, s.edit, s.cancel, window, cx, move |window, cx| {
+            return ui::confirm_or(s.unsaved_title, "", s.discard, s.keep_editing, window, cx, move |window, cx| {
                 handout.update(cx, |handout, cx| {
                     drafting::start(handout, section, &saved, text.clone(), window, cx);
                 });
@@ -251,7 +277,7 @@ impl Handout {
         }
         let s = strings(cx);
         let handout = cx.entity();
-        ui::confirm_or(s.cancel, s.unsaved_leave, s.done, s.edit, window, cx, move |window, cx| {
+        ui::confirm_or(s.unsaved_title, "", s.discard, s.keep_editing, window, cx, move |window, cx| {
             handout.update(cx, |handout, cx| handout.discard(window, cx));
         });
     }
@@ -284,7 +310,7 @@ impl Handout {
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.next_section();
-        let text = format!("## {}\n\n", strings(cx).add_section);
+        let text = format!("## {}\n\n", strings(cx).new_section);
         self.open(next, Some(text), window, cx);
         self.list.scroll_to_reveal_item(self.sections().len());
     }
@@ -302,7 +328,9 @@ impl Handout {
                 .pt_5()
                 .pb(px(64.))
                 .when(empty && !adding, |row| {
-                    let empty = Empty::new(IconName::BookOpen, s.no_handout).description(s.no_handout_hint);
+                    let setup =
+                        ui::primary("go-setup", s.go_setup).on_click(cx.listener(|_, _, _, cx| cx.emit(GoSetup)));
+                    let empty = Empty::new(IconName::BookOpen, s.no_handout).action(setup);
                     row.child(
                         div()
                             .mb_4()
@@ -387,10 +415,10 @@ impl Handout {
                 .border_color(t.hairline)
                 .px_3()
                 .py_2()
-                .child(div().flex_1().font_px(12.).quiet(cx).children(if editing.saving() {
-                    Some(s.saving)
-                } else {
-                    editing.uploading(cx).then_some(s.uploading)
+                .child(div().flex_1().font_px(12.).quiet(cx).children(match () {
+                    () if editing.saving() => Some(s.saving),
+                    () if editing.uploading(cx) => Some(s.uploading),
+                    () => editing.unsaved(cx).then_some(s.unsaved),
                 }))
                 .child(
                     ui::ghost("cancel-section", s.cancel)
@@ -448,6 +476,8 @@ impl Handout {
             .child(div().flex().flex_col().gap_0p5().children(rows))
     }
 }
+
+impl EventEmitter<GoSetup> for Handout {}
 
 impl drafting::Page for Handout {
     type Place = u32;
@@ -559,15 +589,20 @@ impl Render for Handout {
         match &self.sections {
             None => return page.child(ui::loading(s.loading, cx)),
             Some(Err(error)) => {
-                return page.child(Empty::failed("讀不到這份講義", error.clone()).render(cx));
+                let again = ui::outline("retry-handout", s.try_again)
+                    .icon(IconName::RotateCw)
+                    .on_click(cx.listener(|handout, _, window, cx| handout.load(window, cx)));
+                return page.child(Empty::failed(s.handout_failed, error.clone()).action(again).render(cx));
             }
             Some(Ok(_)) => {}
         }
-        let contents = window.viewport_size().width >= px(CONTENTS) && !self.sections().is_empty();
+        let empty = self.sections().is_empty();
+        let contents = window.viewport_size().width >= px(CONTENTS) && !empty;
         let rows = cx.processor(|handout: &mut Self, index: usize, _: &mut Window, cx: &mut Context<Self>| {
             handout.row(index, cx)
         });
-        page.when(contents, |page| page.child(self.contents(cx)))
-            .child(list(self.list.clone(), rows).flex_1().min_w_0().h_full().pt_2())
+        page.when(contents, |page| page.child(self.contents(cx))).when(empty, |page| page.justify_center()).child(
+            list(self.list.clone(), rows).flex_1().min_w_0().when(empty, |list| list.max_w(px(860.))).h_full().pt_2(),
+        )
     }
 }

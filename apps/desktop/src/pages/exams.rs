@@ -1,7 +1,7 @@
 //! The course page's「考前複習」section (apps/web/src/components/exam/ExamList.tsx).
 
 use gpui_kit::{
-    App, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
+    App, ParentElement as _, SharedString, Styled as _, Window,
     assets::IconName,
     component::{Icon, Sizable as _},
     div,
@@ -9,11 +9,12 @@ use gpui_kit::{
     px,
 };
 use marginalia_client::ExamSummary;
+use marginalia_core::strings::Strings;
 
 use super::{
     exam::Tab,
     prompt::{self, Wording},
-    trash::{self, Changed},
+    trash::{self, Changed, Doomed},
 };
 use crate::{
     net,
@@ -32,7 +33,7 @@ fn create(course: String, window: &mut Window, cx: &mut App) {
         placeholder: s.exam_title_placeholder.into(),
         action: s.create.into(),
         cancel: s.cancel.into(),
-        failed: s.save_failed.into(),
+        sending: s.saving.into(),
     };
     let target = course.clone();
     prompt::open(
@@ -50,13 +51,22 @@ fn create(course: String, window: &mut Window, cx: &mut App) {
     );
 }
 
-fn actions(course: &str, exam: &ExamSummary, changed: &Changed) -> Vec<Action> {
+fn actions(course: &str, exam: &ExamSummary, changed: &Changed, s: &'static Strings) -> Vec<Action> {
     let rename = {
         let (course, id, title, changed) = (course.to_owned(), exam.id.clone(), exam.title.clone(), changed.clone());
         move |window: &mut Window, cx: &mut App| {
             let (course, id, changed) = (course.clone(), id.clone(), changed.clone());
+            let wording = Wording {
+                title: s.rename.into(),
+                description: "".into(),
+                label: s.exam_title.into(),
+                placeholder: "".into(),
+                action: s.save.into(),
+                sending: s.saving.into(),
+                cancel: s.cancel.into(),
+            };
             prompt::open(
-                Wording::rename("重新命名", "名稱"),
+                wording,
                 &title,
                 move |title, _, cx| {
                     let (course, id) = (course.clone(), id.clone());
@@ -76,47 +86,53 @@ fn actions(course: &str, exam: &ExamSummary, changed: &Changed) -> Vec<Action> {
                 let (course, id) = (course.clone(), id.clone());
                 net::send(async move { client.delete_exam(&course, &id).await })
             };
-            let goes = "的講義、題目和作答紀錄會一起刪除。";
-            trash::delete(title.clone(), goes, request, changed.clone(), changed.clone(), window, cx);
+            let about = Doomed { title: title.clone(), description: s.delete_exam_hint, action: s.delete };
+            trash::delete(about, request, changed.clone(), changed.clone(), window, cx);
         }
     };
-    vec![Action::new("重新命名", IconName::Pencil, rename), Action::new("刪除", IconName::Trash, delete).danger()]
+    vec![Action::new(s.rename, IconName::Pencil, rename), Action::new(s.delete, IconName::Trash, delete).danger()]
 }
 
-/// `changed` runs after an exam was renamed, deleted or restored.
-pub fn section(course: &str, exams: &[ExamSummary], changed: &Changed, cx: &App) -> impl IntoElement + use<> {
+/// `changed` runs after an exam was renamed, deleted or restored, and to load the list again.
+pub fn section(
+    course: &str,
+    exams: &Result<Vec<ExamSummary>, String>,
+    changed: &Changed,
+    cx: &App,
+) -> gpui_kit::AnyElement {
     let t = *tokens(cx);
     let s = strings(cx);
     let id = course.to_owned();
+    let exams = match exams {
+        Ok(exams) => exams,
+        Err(why) => {
+            let again = changed.clone();
+            return ui::Empty::failed(s.exams_failed, why.clone())
+                .action(ui::retry("retry-exams", move |window, cx| again(window, cx)).label(s.try_again))
+                .render(cx)
+                .into_any_element();
+        }
+    };
     let heading = div()
         .flex()
         .items_center()
         .gap_2()
         .mb_3()
         .child(div().font_px(15.).strong().child(s.exam_prep))
-        .child(div().flex_1().min_w_0().truncate().font_px(12.5).quiet(cx).child(s.exam_prep_hint))
-        .child(ui::outline("new-exam", s.new_exam).small().icon(IconName::Plus).on_click({
-            let id = id.clone();
-            move |_, window, cx| create(id.clone(), window, cx)
-        }));
+        .child(div().flex_1())
+        .child(
+            ui::outline("new-exam", s.new_exam)
+                .small()
+                .icon(IconName::Plus)
+                .on_click(move |_, window, cx| create(id.clone(), window, cx)),
+        );
     let content = if exams.is_empty() {
-        ui::pressable("first-exam", s.no_exams, cx, move |_, window, cx| create(id.clone(), window, cx))
-            .flex()
-            .items_center()
-            .gap_3()
+        div()
             .rounded(px(10.))
             .border_1()
             .border_dashed()
             .border_color(t.border)
-            .px_4()
-            .py_5()
-            .hover(|style| style.bg(t.muted))
-            .child(Icon::new(IconName::ClipboardList).size(px(20.)).text_color(t.muted_foreground))
-            .child(
-                div()
-                    .child(div().font_px(13.5).medium().child(s.no_exams))
-                    .child(div().font_px(12.5).quiet(cx).child(s.no_exams_hint)),
-            )
+            .child(ui::Empty::new(IconName::GraduationCap, s.no_exams).description(s.exam_prep_hint).render(cx))
             .into_any_element()
     } else {
         div()
@@ -127,8 +143,8 @@ pub fn section(course: &str, exams: &[ExamSummary], changed: &Changed, cx: &App)
                 let route = Route::Exam { course: course.to_owned(), exam: exam.id.clone(), tab: None };
                 let menu = ui::more(
                     SharedString::from(format!("exam-menu-{}", exam.id)).into(),
-                    format!("「{}」的更多動作", exam.title).into(),
-                    actions(course, exam, changed),
+                    s.more_actions(&exam.title).into(),
+                    actions(course, exam, changed, s),
                 );
                 let card = ui::pressable(
                     SharedString::from(format!("exam-{}", exam.id)),
@@ -160,15 +176,12 @@ pub fn section(course: &str, exams: &[ExamSummary], changed: &Changed, cx: &App)
                         .flex_1()
                         .min_w_0()
                         .child(div().truncate().font_px(14.).medium().child(exam.title.clone()))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_3()
-                                .font_px(12.)
-                                .quiet(cx)
-                                .child(s.sections(exam.section_count))
-                                .child(s.questions(exam.question_count)),
-                        ),
+                        .child(div().flex().gap_3().font_px(12.).quiet(cx).map(|line| {
+                            if exam.section_count + exam.question_count == 0 {
+                                return line.child(s.no_handout);
+                            }
+                            line.child(s.sections(exam.section_count)).child(s.questions(exam.question_count))
+                        })),
                 );
                 div().relative().child(card).child(
                     div()
@@ -183,5 +196,5 @@ pub fn section(course: &str, exams: &[ExamSummary], changed: &Changed, cx: &App)
             }))
             .into_any_element()
     };
-    div().child(heading).child(content)
+    div().child(heading).child(content).into_any_element()
 }

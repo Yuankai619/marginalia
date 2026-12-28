@@ -262,6 +262,13 @@ fn audio(source: usize) -> Result<(Process, String)> {
     Ok((Process(child), device))
 }
 
+/// The name in `<name> (index: 2, suspended: no).` or `<name> (2, not suspended).`. On PipeWire the name itself may hold
+/// spaces and parentheses, so only the last ones count.
+fn device_name(report: &[u8]) -> &[u8] {
+    let end = report.windows(2).rposition(|pair| pair == b" (").unwrap_or(report.len());
+    &report[..end]
+}
+
 /// Returns true on a move away from a previously confirmed monitor.
 fn monitor_reports(input: impl Read, device: &str, connected: &AtomicBool) -> bool {
     // PulseAudio may move a running stream to the microphone. The C-locale
@@ -277,8 +284,7 @@ fn monitor_reports(input: impl Read, device: &str, connected: &AtomicBool) -> bo
         let actual =
             line.strip_prefix(b"Connected to device ").or_else(|| line.strip_prefix(b"Stream moved to device "));
         if let Some(actual) = actual {
-            // The name may have spaces on PipeWire. What follows is " (index: …" or " (…".
-            if !actual.strip_prefix(device.as_bytes()).is_some_and(|rest| rest.starts_with(b" (")) {
+            if device_name(actual) != device.as_bytes() {
                 return connected.swap(false, Ordering::AcqRel);
             }
             connected.store(true, Ordering::Release);
@@ -395,6 +401,14 @@ mod tests {
         assert!(!monitor_reports(spaced.as_slice(), "my sink.monitor", &live));
         assert!(live.load(Ordering::Acquire));
         assert!(monitor_reports(spaced.as_slice(), "my", &live));
+
+        let (monitor, other) = ("Review output.monitor", "Review output.monitor (二).monitor");
+        let connected = |name: &str| format!("Connected to device {name} (index: 4, suspended: no).\n");
+        let moved = |name: &str| format!("Stream moved to device {name} (5, not suspended).\n");
+        assert!(!monitor_reports(connected(other).as_bytes(), other, &live));
+        assert!(live.load(Ordering::Acquire));
+        assert!(!monitor_reports(connected(monitor).as_bytes(), monitor, &live));
+        assert!(monitor_reports(moved(other).as_bytes(), monitor, &live), "a longer name is another device");
     }
 
     #[test]

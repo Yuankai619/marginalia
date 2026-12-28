@@ -19,7 +19,7 @@ use crate::{
         courses::CoursesPage,
         exam::{ExamPage, Tab},
         reader::ReaderPage,
-        recording::RecordingPage,
+        recording::{RecordingPage, Showing},
         recordings,
         settings::SettingsPage,
     },
@@ -36,6 +36,9 @@ pub enum Route {
     Settings,
     Course(String),
     Recording(Option<String>),
+    /// What became of a recording, by its id.
+    Result(String),
+    Voiceprints,
     Reader {
         course: String,
         deck: String,
@@ -54,6 +57,8 @@ impl Route {
     fn parse(open: &str) -> Self {
         match open.split('/').collect::<Vec<_>>()[..] {
             ["recording"] => Self::Recording(None),
+            ["recording", id] => Self::Result(id.into()),
+            ["voiceprints"] => Self::Voiceprints,
             ["settings"] => Self::Settings,
             [course, "exam", exam, ref tab @ ..] => Self::Exam {
                 course: course.into(),
@@ -73,6 +78,7 @@ impl Route {
         match self {
             Self::Courses => None,
             Self::Recording(course) => Some(course.clone().map_or(Self::Courses, Self::Course)),
+            Self::Result(_) | Self::Voiceprints => Some(Self::Recording(None)),
             Self::Course(_) | Self::Settings => Some(Self::Courses),
             Self::Reader { course, .. } | Self::Exam { course, .. } => Some(Self::Course(course.clone())),
         }
@@ -98,7 +104,13 @@ impl Page {
     fn open(route: &Route, window: &mut Window, cx: &mut App) -> Self {
         match route {
             Route::Courses => Self::Courses(cx.new(|cx| CoursesPage::new(window, cx))),
-            Route::Recording(course) => Self::Recording(cx.new(|cx| RecordingPage::new(course.clone(), window, cx))),
+            Route::Recording(course) => {
+                Self::Recording(cx.new(|cx| RecordingPage::new(Showing::Recorder(course.clone()), window, cx)))
+            }
+            Route::Result(id) => {
+                Self::Recording(cx.new(|cx| RecordingPage::new(Showing::Result(id.clone()), window, cx)))
+            }
+            Route::Voiceprints => Self::Recording(cx.new(|cx| RecordingPage::new(Showing::Voiceprints, window, cx))),
             Route::Settings => Self::Settings(cx.new(|cx| SettingsPage::new(window, cx))),
             Route::Course(course) => Self::Course(cx.new(|cx| CoursePage::new(course.clone(), window, cx))),
             Route::Reader { course, deck, slide } => {
@@ -124,7 +136,7 @@ impl Page {
     fn crumbs(&self, cx: &App) -> Vec<Crumb> {
         match self {
             Self::Courses(_) => Vec::new(),
-            Self::Recording(_) => vec![Crumb { label: "錄製".into(), to: None }],
+            Self::Recording(page) => page.read(cx).crumbs(),
             Self::Settings(_) => vec![Crumb { label: "設定".into(), to: None }],
             Self::Course(page) => vec![Crumb { label: page.read(cx).title(), to: None }],
             Self::Reader(page) => page.read(cx).crumbs(),
@@ -134,6 +146,7 @@ impl Page {
 
     fn actions(&self, cx: &App) -> Vec<AnyElement> {
         match self {
+            Self::Recording(page) => page.read(cx).actions(),
             Self::Reader(page) => page.read(cx).actions(cx),
             Self::Exam(page) => page.read(cx).actions(cx),
             _ => Vec::new(),
@@ -204,6 +217,21 @@ pub fn go(route: Route, window: &mut Window, cx: &mut App) {
     };
     // Pages call this from their own handlers, and the check below reads the page.
     window.defer(cx, move |window, cx| shell.update(cx, |shell, cx| shell.ask_to_go(Some(route), window, cx)));
+}
+
+/// Goes on to `route` when `page` is what the user looks at; a recording also ends while they read slides.
+pub fn go_on(page: &Entity<RecordingPage>, route: Route, window: &mut Window, cx: &mut App) {
+    let page = page.clone();
+    let Some(shell) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) else {
+        return;
+    };
+    window.defer(cx, move |window, cx| {
+        shell.update(cx, |shell, cx| {
+            if matches!(&shell.page, Some(Page::Recording(shown)) if *shown == page) {
+                shell.ask_to_go(Some(route), window, cx);
+            }
+        })
+    });
 }
 
 /// Shows the page at `route` with the text stored for it in its editor.
@@ -464,14 +492,16 @@ impl Shell {
         if self.leaving {
             return;
         }
-        let recording = match &self.page {
+        // The recorder goes on behind the other pages, one of which may show the result of an earlier recording.
+        let shown = match &self.page {
             Some(Page::Recording(view)) => Some(view),
-            _ => self.recorder.as_ref(),
+            _ => None,
         };
-        if recording.is_some_and(|view| view.read(cx).busy() && !view.read(cx).recording()) {
+        let views = [shown, self.recorder.as_ref()];
+        if views.iter().flatten().any(|view| view.read(cx).busy() && !view.read(cx).recording()) {
             return ui::notify_done("正在儲存，請稍候", window, cx);
         }
-        if let Some(view) = recording.filter(|view| view.read(cx).recording()) {
+        if let Some(view) = views.into_iter().flatten().find(|view| view.read(cx).recording()) {
             let view = view.clone();
             window.close_all_dialogs(cx);
             ui::confirm(

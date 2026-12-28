@@ -54,7 +54,7 @@ pub struct Receipt {
     pub next_chunk: u64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Speaker {
     pub id: String,
@@ -77,7 +77,7 @@ pub struct Utterance {
     pub uncertain: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Report {
     pub speakers: Vec<Speaker>,
     pub segments: Vec<Utterance>,
@@ -114,10 +114,12 @@ pub enum Correction {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Voiceprint {
     pub id: String,
     pub name: String,
     pub samples: usize,
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -190,6 +192,12 @@ impl Client {
             .query(&[("force", force)])
             .json(&json!({"chunks":count}));
         Self::json(protected(request, writer)?).await
+    }
+
+    /// Has a recording that failed worked on once more; what was recorded is all there.
+    pub async fn process_again(&self, id: &str) -> Result<Recording> {
+        let count = self.recording(id).await?.next_chunk;
+        self.finish_recording(id, count, None, false).await
     }
 
     pub async fn remove_recording(&self, id: &str, pending: bool, writer: Option<&str>, force: bool) -> Result<()> {

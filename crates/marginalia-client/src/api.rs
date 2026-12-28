@@ -1,6 +1,10 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -91,6 +95,23 @@ pub enum UploadFile {
     Bytes { name: String, data: Bytes },
 }
 
+/// How much of an upload has gone out, for whoever shows it. Clones count together.
+#[derive(Clone, Debug, Default)]
+pub struct Sent(Arc<[AtomicU64; 2]>);
+
+impl Sent {
+    fn add(&self, sent: u64, total: u64) {
+        self.0[0].fetch_add(sent, Relaxed);
+        self.0[1].fetch_add(total, Relaxed);
+    }
+
+    /// 0 to 1, and 1 only once everything went out.
+    pub fn fraction(&self) -> f32 {
+        let [sent, total] = [0, 1].map(|n| self.0[n].load(Relaxed));
+        if total == 0 { 0. } else { sent.min(total) as f32 / total as f32 }
+    }
+}
+
 impl UploadFile {
     pub fn name(&self) -> String {
         match self {
@@ -99,15 +120,24 @@ impl UploadFile {
         }
     }
 
-    async fn part(self) -> Result<Part> {
+    async fn part(self, sent: &Sent) -> Result<Part> {
         let name = self.name();
         let part = match self {
-            Self::Bytes { data, .. } => Part::stream_with_length(data.clone(), data.len() as u64),
+            Self::Bytes { data, .. } => {
+                sent.add(data.len() as u64, data.len() as u64);
+                Part::stream_with_length(data.clone(), data.len() as u64)
+            }
             Self::Path(path) => {
                 let wrap = |source| Error::File { name: name.clone(), source };
                 let file = tokio::fs::File::open(&path).await.map_err(wrap)?;
                 let length = file.metadata().await.map_err(wrap)?.len();
-                let stream = tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024);
+                sent.add(0, length);
+                let sent = sent.clone();
+                let stream = tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024).inspect(move |chunk| {
+                    if let Ok(chunk) = chunk {
+                        sent.add(chunk.len() as u64, 0);
+                    }
+                });
                 Part::stream_with_length(reqwest::Body::wrap_stream(stream), length)
             }
         };
@@ -242,9 +272,19 @@ impl Client {
     }
 
     async fn upload<T: DeserializeOwned>(&self, path: &str, field: &'static str, files: Vec<UploadFile>) -> Result<T> {
+        self.upload_showing(path, field, files, &Sent::default()).await
+    }
+
+    async fn upload_showing<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        field: &'static str,
+        files: Vec<UploadFile>,
+        sent: &Sent,
+    ) -> Result<T> {
         let mut form = Form::new();
         for file in files {
-            form = form.part(field, file.part().await?);
+            form = form.part(field, file.part(sent).await?);
         }
         Self::json(self.request(Method::POST, path).multipart(form)).await
     }
@@ -267,6 +307,11 @@ impl Client {
 
     pub async fn course(&self, course: &str) -> Result<CourseDetail> {
         self.get(&path!("/api/courses/{}", course)).await
+    }
+
+    /// Leaves the subtitle as it is.
+    pub async fn retitle_course(&self, course: &str, title: &str) -> Result<CourseInfo> {
+        self.call(Method::PUT, &path!("/api/courses/{}", course), &json!({ "title": title })).await
     }
 
     pub async fn rename_course(&self, course: &str, title: &str, subtitle: &str) -> Result<CourseInfo> {
@@ -350,8 +395,9 @@ impl Client {
         Self::send(self.request(Method::DELETE, "/api/desktop/pause")).await.map(drop)
     }
 
-    pub async fn upload_materials(&self, course: &str, files: Vec<UploadFile>) -> Result<Uploaded> {
-        self.upload(&path!("/api/courses/{}/upload", course), "files", files).await
+    /// Dropping the future stops it; nothing of these files is kept then.
+    pub async fn upload_materials(&self, course: &str, files: Vec<UploadFile>, sent: &Sent) -> Result<Uploaded> {
+        self.upload_showing(&path!("/api/courses/{}/upload", course), "files", files, sent).await
     }
 
     pub async fn scan(&self, course: &str) -> Result<()> {
@@ -508,14 +554,21 @@ impl Client {
         self.get(&path!("/api/courses/{}/exams/{}", course, exam)).await
     }
 
+    /// What is `None` stays as it is on disk; another window may have changed it.
     pub async fn update_exam(
         &self,
         course: &str,
         exam: &str,
-        scope: &ExamScope,
-        options: &ExamOptions,
+        scope: Option<&ExamScope>,
+        options: Option<&ExamOptions>,
     ) -> Result<ExamInfo> {
-        let body = json!({ "scope": scope, "options": options });
+        let mut body = serde_json::Map::new();
+        if let Some(scope) = scope {
+            body.insert("scope".into(), json!(scope));
+        }
+        if let Some(options) = options {
+            body.insert("options".into(), json!(options));
+        }
         self.call(Method::PUT, &path!("/api/courses/{}/exams/{}", course, exam), &body).await
     }
 
