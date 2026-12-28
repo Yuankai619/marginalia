@@ -58,7 +58,9 @@ def start(c):
 
 
 if state["fail"] and line.startswith(state["fail"]):
-    sys.exit("fake docker: cannot connect")
+    if not state["fail_after"]:
+        sys.exit("fake docker: cannot connect")
+    state["fail_after"] -= 1
 if state["kill"] == ["before", args[0]]:
     kill()
 match args:
@@ -70,7 +72,8 @@ match args:
                 print(c["id"] if "--quiet" in args else f"{c['id'][:12]} {c['status']}")
     case ["container", "inspect", "--format", template, key]:
         c = container(key)
-        text = re.sub(r"\{\{range \.Mounts\}\}.*\{\{end\}\}\{\{end\}\}", c["mounts"].get("/data/courses", ""), template)
+        mount = lambda m: c["mounts"].get(m[1], "")
+        text = re.sub(r'\{\{range \.Mounts\}\}\{\{if eq \.Destination "(.+?)"\}\}.*?\{\{end\}\}\{\{end\}\}', mount, template)
         fields = {".Id": "id", ".Image": "image", ".State.Status": "status", ".State.Health.Status": "health", ".RestartCount": "restarts"}
         print(re.sub(r"\{\{(.+?)\}\}", lambda m: str(c[fields[m[1]]]), text))
     case ["start" | "restart" as verb, key]:
@@ -92,8 +95,11 @@ match args:
         })  # fmt: skip
         print(state["containers"][-1]["id"])
     case ["network", "create", *_]:
-        state["networks"].append(new_id())
-        print(state["networks"][-1])
+        state["networks"].append({"id": new_id(), "dir": flag("--label").split("=", 1)[1]})
+        print(state["networks"][-1]["id"])
+    case ["network", "inspect", *_, key]:
+        found = [n for n in state["networks"] if n["id"].startswith(key)]
+        print(found[0]["id"], found[0]["dir"]) if found else finish(1)
     case ["image", "ls", *_]:
         for tag, number in state["images"].items():
             print(tag, number)

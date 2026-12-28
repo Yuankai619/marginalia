@@ -715,10 +715,11 @@ That leaves the shared card to Whisper.
 
 `deploy/marginalia.sh` shares its machine with other people's containers, so it does little:
 
-- It never deletes a container, image, network, backup or directory. `status` lists what has piled up, and
-  `deploy/README.md` says how to clear it by hand.
+- It never deletes a container, image, network, backup or directory. `status` lists what has piled up and marks what
+  is in use, and `deploy/README.md` says how to clear the rest by hand.
 - It starts, stops, pauses or enters a container only by the full ID it wrote to `.state` when creating it, and only
-  while Docker reports that this container mounts this directory's `courses`. A failed query stops the command; it never
+  while Docker reports that this container mounts this directory's `courses`. The network is checked the same way by
+  its ID and its `io.marginalia.directory` label. A failed query stops the command; it never
   counts as "not there".
 - An image is named after its content, `marginalia:<first 24 hex digits of the image ID>`, and is used by ID. Loading and
   building refuse a name that already belongs to another image.

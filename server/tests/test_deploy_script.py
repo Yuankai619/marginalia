@@ -35,7 +35,7 @@ class Install:
             (self.docker / "bin").mkdir(parents=True)
             (self.docker / "bin" / "docker").symlink_to(FAKE)
             state = {"containers": [], "networks": [], "images": {}, "known": [A, B, C, BROKEN], "bad": [BROKEN], "count": 0}
-            self.save({**state, "fail": None, "kill": None, "unhealthy": False, "restart_code": 0})
+            self.save({**state, "fail": None, "fail_after": 0, "kill": None, "unhealthy": False, "restart_code": 0})
         if ready:
             self.ok("setup", A)
             self.clear_log()
@@ -176,7 +176,7 @@ def test_the_script_has_no_command_that_deletes():
     verbs = set(re.findall(r"\bdocker ((?:image |network |container )?[a-z]+|\"\$1\")", code))
     assert verbs == {
         '"$1"', "container inspect", "create", "exec", "image inspect", "image ls", "info", "load", "logs", "network create",
-        "ps", "run",
+        "network inspect", "ps", "run",
     }  # fmt: skip
     assert set(re.findall(r"\bact ([a-z]+)", code)) == {"start", "stop", "restart", "pause", "unpause"}
     assert "rsync" not in code and "compose" not in code
@@ -276,6 +276,47 @@ def test_an_interrupted_setup_can_be_repeated(tmp_path, when, step):
     assert install.running() == [A]
 
 
+def test_a_copy_of_an_unfinished_setup_does_not_join_the_network(tmp_path):
+    install = Install(tmp_path, ready=False)
+    install.patch(kill=["before", "create"])
+    assert install.run("setup", A).returncode != 0
+    assert set(install.read(".state")) == {"NETWORK"}
+    original = install.dir
+    copied_directory(install, tmp_path)
+    install.set(".env", MARGINALIA_PORT=18998)
+    assert "copy" in install.refused("setup", A)
+    install.dir = original
+    install.patch(fail="network inspect")
+    install.refused("setup", A)
+    install.patch(fail=None)
+    install.ok("setup", A)
+    assert len(install.state()["networks"]) == 1
+
+
+def test_a_file_that_happens_to_be_called_images_is_left_alone(tmp_path):
+    install = Install(tmp_path, ready=False)
+    (install.dir / "images").write_text("holiday")
+    install.patch(fail="create")
+    assert install.run("setup", A).returncode != 0
+    install.patch(fail=None)
+    install.ok("setup", A)
+    assert (install.dir / "images").read_text() == "holiday"
+
+
+def test_a_copy_made_of_hard_links_writes_nothing_into_the_original(install, tmp_path):
+    copy = tmp_path / "copy"
+    shutil.copytree(install.dir, copy, copy_function=os.link)
+    before = install.files()
+    (copy / ".state").unlink()
+    install.dir = copy
+    install.set(".env.new", **{**install.read(".env"), "MARGINALIA_PORT": 18998})
+    (copy / ".env.new").replace(copy / ".env")
+    for command in (["setup", B], ["new-password"], ["backup"], ["update", C]):
+        install.ok(*command)
+    install.dir = tmp_path / "install"
+    assert install.files() == before
+
+
 def test_only_one_command_changes_the_installation_at_a_time(install):
     with subprocess.Popen(["flock", str(install.dir / ".lock"), "cat"], stdin=subprocess.PIPE) as holder:
         probe = ["flock", "--nonblock", str(install.dir / ".lock"), "true"]
@@ -370,6 +411,45 @@ def test_too_little_space_refuses_the_update_and_lists_what_could_go(install):
     message = install.refused("update", "marginalia.tar")
     assert "GB free" in message and A in message and install.backups()[0].name in message
     assert not loaded(install)
+
+
+def test_an_unreadable_free_space_stops_the_command(install):
+    df = install.docker / "bin" / "df"
+    df.write_text("#!/bin/sh\nexit 1\n")
+    df.chmod(0o755)
+    assert "free space" in install.refused("update", B)
+
+
+def test_status_marks_what_current_and_previous_use(install):
+    install.set(".env", MARGINALIA_GPU=1, MARGINALIA_DRIVER_DIR="/driver")
+    libraries = []
+    for number, image in enumerate((A, B, C, A)):
+        (install.dir / "gpu-requirements.txt").write_text(f"cublas=={number}\n")
+        install.ok("update", image)
+        libraries.append(Path(install.current["mounts"]["/opt/nvidia/lib"]).name)
+    install.ok("rollback")  # now an older library than the newest is in use
+    lines = [line.split() for line in install.ok("status").splitlines()]
+    mark = lambda text: {line[0] for line in lines if line[-1] == text or line[1:2] == [text]}
+    assert [mark(f"gpu/{name}") for name in libraries[:2]] == [{"old"}, {"old"}]
+    lists = lines[next(i for i, line in enumerate(lines) if line[0] == "Images") :]
+    assert {line[1]: line[0] for line in lists if line[1].startswith("sha256:")} == {A: "keep", B: "old", C: "keep"}
+    kept = [line for line in lines if line[0] in {"current", "previous"}]
+    assert {Path(line[-1]).name for line in kept} == set(libraries[2:])
+    assert [line[0] for line in lines if line[-1] == f"gpu/{libraries[2]}"] == ["keep"]
+    assert [line[0] for line in lines if line[-1] == f"gpu/{libraries[3]}"] == ["keep"]
+    for query in ("ps", "container inspect", "image inspect"):
+        install.patch(fail=query)
+        assert install.run("status").returncode != 0
+
+
+def test_smoke_keeps_an_image_it_may_not_have_made(install, tmp_path):
+    install.patch(built=B, images={"mine:1": B})
+    env = {**os.environ, "PATH": f"{install.docker / 'bin'}:{os.environ['PATH']}", "FAKE_DOCKER": str(install.docker)}
+    result = subprocess.run(
+        ["bash", DEPLOY / "smoke.sh", A], env={**env, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0  # the stand-in cannot save an image, which leads straight to the clean-up
+    assert "build" in " ".join(install.log()) and not any(line.startswith("image rm") for line in install.log())
 
 
 def test_build_refuses_a_name_that_is_taken_or_cannot_be_checked(install, tmp_path):
@@ -500,6 +580,37 @@ def test_failed_backup_stops_the_update(install):
     assert result.returncode != 0
     assert install.running() == [A]
     assert [b.suffix for b in install.backups()] == [".partial"]  # listed by status, never taken for a backup
+
+
+def test_no_backup_is_published_when_the_container_state_is_unknown(install):
+    fill_courses(install)
+    query = "container inspect --format {{.State.Status}} "
+    install.clear_log()
+    install.ok("backup")
+    asked = sum(line.startswith(query) for line in install.log())
+    assert asked
+    for skip in range(asked):
+        install.patch(fail=query, fail_after=skip)
+        result = install.run("backup")
+        assert result.returncode != 0 and result.stderr
+        assert len([b for b in install.backups() if b.suffix != ".partial"]) == 1
+
+
+def test_no_backup_while_the_container_may_restart(install):
+    state = install.state()
+    state["containers"][0]["status"] = "restarting"
+    install.save(state)
+    assert "restarting" in install.refused("backup")
+
+
+def test_no_backup_is_published_when_a_recording_cannot_be_copied(install):
+    fill_courses(install)
+    stub = install.docker / "bin" / "cp"
+    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.chmod(0o755)
+    assert install.run("backup").returncode != 0
+    assert [b.suffix for b in install.backups()] == [".partial"]
+    assert install.current["status"] == "running"
 
 
 def test_each_gpu_library_gets_its_own_directory(install):

@@ -10,13 +10,17 @@ mkdir "$dir"
 cp "$(dirname "$0")"/{marginalia.sh,gpu-requirements.txt} "$dir"
 cd "$dir"
 made=()
+run="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" # labels the images of this run, so that a build cannot return an older one
 state() { sed -n "s/^$1=//p" .state; }
 cleanup() {
   local code=$? id
   [[ $code -eq 0 ]] || docker logs --tail 40 "$(state CURRENT)" >&2 || true
   for id in $(docker ps --all --quiet --filter "label=io.marginalia.directory=$dir"); do docker rm --force "$id" >/dev/null; done
   for id in $(docker network ls --quiet --filter "label=io.marginalia.directory=$dir"); do docker network rm "$id" >/dev/null; done
-  [[ ${#made[@]} -eq 0 ]] || docker image rm "${made[@]}" >/dev/null
+  for id in "${made[@]}"; do # keep whatever is not certainly from this run, or has been given a name
+    [[ "$(docker image inspect --format '{{index .Config.Labels "marginalia.smoke"}} {{len .RepoTags}}' "$id")" != "$run 0" ]] ||
+      docker image rm "$id" >/dev/null
+  done
   rm -rf "$work"
   exit "$code"
 }
@@ -26,11 +30,11 @@ port=18979
 printf '%s\n' "MARGINALIA_PORT=$port" MARGINALIA_GPU=0 MARGINALIA_FETCH_MODEL=0 MARGINALIA_UPDATE_FREE_GB=1 \
   MARGINALIA_CPUS=2 MARGINALIA_MEMORY=2g MARGINALIA_MIN_FREE_GB=1 >.env
 derive() { # a variant of the image, without a tag; sets $derived
-  printf 'FROM %s\n%s\n' "$image" "$1" | docker build --quiet --iidfile "$work/id" - >/dev/null
+  printf 'FROM %s\nLABEL marginalia.smoke=%s\n%s\n' "$image" "$run" "$1" | docker build --quiet --iidfile "$work/id" - >/dev/null
   derived="$(cat "$work/id")"
   made+=("$derived")
 }
-derive "LABEL marginalia.smoke=$RANDOM$RANDOM"
+derive 'LABEL marginalia.smoke.version=next'
 next="$derived"
 derive 'CMD ["false"]'
 broken="$derived"

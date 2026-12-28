@@ -89,16 +89,17 @@ Build and copy the new image as in Install, and copy the two files from `deploy/
 
 Every update leaves a stopped container, an image and a backup behind. `./marginalia.sh status` lists them with their sizes. Look before you delete:
 
-1. Note the current and previous container in the first line of `status`. Keep both, and the images they use: `docker container inspect --format '{{.Image}}' ID`.
-2. Delete an older container by its ID with `docker rm ID`. Without `-f`, Docker refuses if it is running.
-3. Delete an image no container uses with `docker image rm ID`, using only IDs that `status` lists. Without `-f`, Docker refuses if a container still needs it.
-4. Delete directories in `backups/` that you no longer need, and those in `gpu/` other than the newest. A name ending in `.partial` is left over from an interrupted command.
+1. Save the output of `status` and work from it. An image is listed only while a container of this directory uses it. Touch nothing marked `current`, `previous`, `next` or `keep`: the running version or `rollback` needs it. That is not always the newest.
+2. Delete the containers marked `old` by their ID with `docker rm ID`. Without `-f`, Docker refuses if one is running.
+3. Delete the images marked `old` with `docker image rm ID`. Without `-f`, Docker refuses if a container still needs one.
+4. Delete the `gpu/` directories marked `old`, but only after every `old` container that mounts one is gone.
+5. Delete directories in `backups/` that you no longer need. A name ending in `.partial` is left over from an interrupted command and is not a backup.
 
 Do not use `docker system prune` or `docker image prune` on a shared server: they also delete other people's things.
 
 ## Move or copy the directory
 
-A container belongs to the path it was made for. In a moved or copied directory the script refuses to work, so that a copy cannot stop the original. To make it an installation of its own, delete `.state` there, choose another `MARGINALIA_PORT` in `.env` if the original still runs, and run `./marginalia.sh setup` with the image. Files, password and Claude login are used as they are.
+A container belongs to the path it was made for. In a moved or copied directory the script refuses to work, so that a copy cannot stop the original. To make it an installation of its own, delete `.state` there, also if the first `setup` was interrupted, choose another `MARGINALIA_PORT` in `.env` if the original still runs, and run `./marginalia.sh setup` with the image. Files, password and Claude login are used as they are.
 
 If only `.state` was lost, find the old container with `docker ps -a --filter label=io.marginalia.directory="$PWD"`, stop it by its ID, and run `setup` again.
 
@@ -153,4 +154,4 @@ Copy with `rsync -a` or `cp -a` in both cases: with a changed file time, videos 
 
 ## Remove
 
-Run `./marginalia.sh stop`, then delete every container `status` lists with `docker rm ID` and its images with `docker image rm ID`. The network's ID is the `NETWORK` line in `.state`; check with `docker network inspect ID` that no container uses it, then `docker network rm ID`. The directory still holds all course data. Keep it and delete `.state` to install again later, or delete the directory when you no longer need anything in it.
+Run `./marginalia.sh stop`, then delete every container `status` lists with `docker rm ID` and its images with `docker image rm ID`. The network's ID is the `NETWORK` line in `.state`; check with `docker network inspect ID` that no container uses it, then `docker network rm ID`. An interrupted first `setup` can leave a second one; find it with `docker network ls --filter label=io.marginalia.directory="$PWD"`. The directory still holds all course data. Keep it and delete `.state` to install again later, or delete the directory when you no longer need anything in it.

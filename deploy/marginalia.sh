@@ -48,6 +48,10 @@ ours() { # stop unless Docker confirms that this full ID is a container using th
     die "Container $1 from .state uses '${found#* }', not $PWD/courses. This looks like a copy of another installation. Nothing was changed."
 }
 
+read_status() { # sets $status; a failed query is never taken for "not running"
+  status="$(docker container inspect --format '{{.State.Status}}' "$1")" || die "Docker cannot show the status of container $1."
+}
+
 act() { ours "$2"; docker "$1" "$2" >/dev/null; } # act start|stop|restart|pause|unpause ID
 
 healthy() {
@@ -62,7 +66,12 @@ healthy() {
 }
 
 check_state() { # sets $current; forgets a container only when Docker's full list does not have it
-  local name id all
+  local name id all network
+  network="$(get .state NETWORK)"
+  if [[ -n "$network" ]]; then # it may be all there is, after an interrupted setup
+    [[ "$(docker network inspect --format '{{.Id}} {{index .Labels "io.marginalia.directory"}}' "$network")" == "$network $PWD" ]] ||
+      die "Docker does not confirm that network $network from .state was made for $PWD. This looks like a copy of another installation; see the README. Nothing was changed."
+  fi
   all="$(docker ps --all --quiet --no-trunc)" || die "Docker does not answer. Nothing was changed."
   for name in CURRENT PREVIOUS NEXT; do
     id="$(get .state "$name")"
@@ -84,8 +93,9 @@ recover() { # .state still names the version that worked when a command was inte
     act stop "$next"
     [[ -z "$current" || "${1:-}" == stop ]] || { act start "$current" && healthy "$current"; } || die "Container $current does not become healthy."
     put .state NEXT ''
-  elif [[ -n "$current" && "$(docker container inspect --format '{{.State.Status}}' "$current")" == paused ]]; then
-    act unpause "$current"
+  elif [[ -n "$current" ]]; then
+    read_status "$current"
+    [[ "$status" != paused ]] || act unpause "$current"
   fi
 }
 
@@ -105,7 +115,9 @@ switch_to() { # switch_to ID: .state names it as current only once it is healthy
 
 need_room() { # need_room PATH MEGABYTES
   local path="$1" keep free
-  until free="$(df --output=avail --block-size=1MB "$path" 2>/dev/null | tail -n 1)"; do path="$(dirname "$path")"; done
+  while [[ ! -e "$path" ]]; do path="$(dirname "$path")"; done
+  free="$(df --output=avail --block-size=1MB "$path" | tail -n 1 | tr -d ' ')" || free=''
+  [[ "$free" =~ ^[0-9]+$ ]] || die "Cannot read the free space of $path. Nothing was changed."
   keep="$(option MARGINALIA_UPDATE_FREE_GB 15)"
   [[ "$free" -lt $((keep * 1000 + $2)) ]] || return 0
   echo "$1 has $((free / 1000)) GB free. This needs $2 MB and must leave $keep GB (MARGINALIA_UPDATE_FREE_GB)." >&2
@@ -198,29 +210,47 @@ create() { # sets $new to the ID of a container that has not been started
       args+=(--mount "type=bind,source=$driver/$name,target=/opt/nvidia/driver/$name,readonly")
     done
   fi
-  echo "$image" >>images
   new="$(docker create "${args[@]}" "$image")"
 }
 
-leftovers() {
-  local id
-  echo "Containers of this directory (current: ${current:0:12}, previous: $(get .state PREVIOUS | cut -c 1-12)):"
-  docker ps --all --size --filter "label=io.marginalia.directory=$PWD" --format 'table {{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Size}}'
-  echo "Images used here:"
+leftovers() { # "keep" marks what the containers named in .state use
+  local ids id info role size path images='' used=' '
+  ids="$(docker ps --all --quiet --no-trunc --filter "label=io.marginalia.directory=$PWD")" || die "Docker cannot list the containers."
+  echo "Containers of this directory, with their image and GPU library:"
+  for id in $ids; do
+    info="$(docker container inspect --format \
+      '{{.State.Status}} {{.Image}} {{range .Mounts}}{{if eq .Destination "/opt/nvidia/lib"}}{{.Source}}{{end}}{{end}}' "$id")" ||
+      die "Docker cannot show container $id."
+    role="$(sed -n "s/=$id\$//p" .state | tr '[:upper:]' '[:lower:]')"
+    [[ -z "$role" ]] || used+="$info "
+    echo "${role:-old} $id $info"
+    images+="$(cut -d ' ' -f 2 <<<"$info")"$'\n'
+  done
+  mark() { if [[ "$used" == *" $1 "* ]]; then echo keep; else echo old; fi; }
+  echo "Images of these containers:"
   while read -r id; do
-    docker image inspect --format '{{.Id}} {{.Size}} bytes, commit {{index .Config.Labels "org.opencontainers.image.revision"}}' "$id" 2>/dev/null ||
-      echo "$id not found"
-  done < <(sort --unique images 2>/dev/null)
+    info="$(docker image inspect --format '{{.Size}} bytes, commit {{index .Config.Labels "org.opencontainers.image.revision"}}' "$id")" ||
+      die "Docker cannot show image $id."
+    echo "$(mark "$id") $id $info"
+  done < <(printf '%s' "$images" | sort --unique)
   echo "Courses, then what each backup and GPU library takes on top:"
   shopt -s nullglob
-  du --human-readable --summarize courses backups/* gpu/* # courses first: a file with two names counts only once
+  du --human-readable --summarize courses backups/* gpu/* | # courses first: a file with two names counts only once
+    while read -r size path; do
+      [[ "$path" != gpu/* ]] || size="$(mark "$PWD/$path") $size"
+      echo "$size $path"
+    done
 }
 
 backup() { # <time>/data.tar.gz holds small files; <time>/media holds recordings as hard links, which take no extra space
   local target
+  if [[ -n "$current" ]]; then
+    read_status "$current"
+    [[ "$status" =~ ^(running|exited|created)$ ]] || die "Container $current is $status and may write at any moment. No backup was made."
+  fi
   while target="backups/$(date +%Y%m%d-%H%M%S)"; [[ -e "$target" || -e "$target.partial" ]]; do sleep 1; done
   mkdir "$target.partial" "$target.partial/media" # mode 0700, which also covers the links below it
-  if [[ -n "$current" && "$(docker container inspect --format '{{.State.Status}}' "$current")" == running ]]; then
+  if [[ -n "$current" && "$status" == running ]]; then
     trap 'act unpause "$current"' EXIT
     trap 'exit 1' INT TERM HUP
     act pause "$current" # a few seconds in which no file changes; requests wait
@@ -275,17 +305,12 @@ case "$command" in
   *) usage >&2; exit 1 ;;
 esac
 [[ "$(id -u)" != 0 ]] || die "Run this as a normal user."
-for path in .env .state .lock images courses home models auth tmp gpu backups; do # a link leads out of this directory
+for path in .env .state .lock courses home models auth tmp gpu backups; do # a link leads out of this directory
   [[ ! -L "$path" ]] || die "$PWD/$path is a symbolic link. Nothing was changed."
 done
 
 current="$(get .state CURRENT)"
-if [[ "$command" == status ]]; then
-  [[ -z "$(get .state NEXT)" ]] || echo "An update was interrupted. The next command returns to the version before it."
-  leftovers
-  exit
-fi
-[[ "$command" == setup || -n "$current" ]] || die "Nothing is installed here. Run ./marginalia.sh setup <image> first."
+[[ "$command" == setup || "$command" == status || -n "$current" ]] || die "Nothing is installed here. Run ./marginalia.sh setup <image> first."
 if [[ "$command" == claude-login ]]; then
   ours "$current"
   exec docker exec --interactive --tty "$current" claude auth login
@@ -293,6 +318,11 @@ fi
 
 exec 9<>.lock # opens without emptying it
 flock --nonblock 9 || die "Another marginalia.sh command is changing this installation."
+if [[ "$command" == status ]]; then
+  [[ -z "$(get .state NEXT)" ]] || echo "An update was interrupted. The next command returns to the version before it."
+  leftovers
+  exit
+fi
 check_state
 [[ "$command" == setup || -n "$current" ]] || die "Its container is gone. Run ./marginalia.sh setup <image> to make a new one; all files here are kept."
 recover "$command"
