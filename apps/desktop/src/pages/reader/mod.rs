@@ -298,6 +298,8 @@ impl ReaderPage {
     /// Shows the current slide and fetches its note and transcript. Text being edited is left alone.
     fn show_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(slide) = self.current().cloned() else {
+            // The error and conversion screens replace the stage, so it won't receive mouse-up.
+            self.stage.update(cx, |stage, _| stage.cancel_drag());
             return;
         };
         self.slide = slide.index;

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::session::{self, configure};
+use gpui_kit::{Bounds, Pixels, PlatformInput};
 
 #[gpui_kit::test]
 fn the_slide_fits_as_soon_as_its_pane_appears_or_changes_size(cx: &mut TestAppContext) {
@@ -144,7 +145,7 @@ fn the_splitter_and_tabs_handle_arrows_before_page_navigation(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn an_image_can_be_dropped_directly_after_typing(cx: &mut TestAppContext) {
-    use gpui_kit::{ExternalPaths, FileDropEvent, PlatformInput};
+    use gpui_kit::{ExternalPaths, FileDropEvent};
 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("square.svg");
@@ -192,41 +193,45 @@ fn a_narrow_player_leaves_the_assistant_room(cx: &mut TestAppContext) {
     driver.close();
 }
 
-/// Removing the note lets us tell when the job's reload has finished.
-fn refresh_without_note(driver: &mut Driver, dir: &Path) {
+fn finish_render(driver: &mut Driver) {
     use marginalia_client::{Job, JobState};
 
-    fs::remove_file(dir.join("courses/demo/notes/ch1/001.md")).unwrap();
     driver.act(|_, cx| {
         let job = Job { course: "demo".into(), kind: "render".into(), state: JobState::Done, ..Default::default() };
         session::session(cx).update(cx, |_, cx| cx.emit(session::Event::Job(job)));
     });
+}
+
+/// Removing the note lets us tell when the job's reload has finished.
+fn refresh_without_note(driver: &mut Driver, dir: &Path) {
+    fs::remove_file(dir.join("courses/demo/notes/ch1/001.md")).unwrap();
+    finish_render(driver);
     driver.until("the refreshed page", |window, _| window.try_find("generate-page"));
+}
+
+fn begin_slide_drag(window: &mut Window, cx: &mut App) -> (Bounds<Pixels>, PlatformInput) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
+
+    let position = window.find("slide").bounds().center();
+    window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { position, ..Default::default() }), cx);
+    let position = position + point(px(70.), px(40.));
+    let preview = MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), ..Default::default() };
+    window.dispatch_event(PlatformInput::MouseMove(preview), cx);
+    window.render_frame(cx);
+    let position = position + point(px(20.), px(15.));
+    let release = PlatformInput::MouseUp(MouseUpEvent { position, ..Default::default() });
+    (window.find("slide-region").bounds(), release)
 }
 
 #[gpui_kit::test]
 fn a_slide_drag_survives_a_job_but_not_a_page_turn(cx: &mut TestAppContext) {
-    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point};
-
     let dir = tempfile::tempdir().unwrap();
     let (mut driver, _) = open(dir.path(), cx);
     driver.act(|window, cx| go(reader_page(2), window, cx));
     driver.until("the second page", |window, _| window.try_find("generate-page"));
 
-    let drag = |window: &mut Window, cx: &mut App| {
-        let position = window.find("slide").bounds().center();
-        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { position, ..Default::default() }), cx);
-        let position = position + point(px(70.), px(40.));
-        let preview = MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), ..Default::default() };
-        window.dispatch_event(PlatformInput::MouseMove(preview), cx);
-        window.render_frame(cx);
-        let position = position + point(px(20.), px(15.));
-        let release = PlatformInput::MouseUp(MouseUpEvent { position, ..Default::default() });
-        (window.find("slide-region").bounds(), release)
-    };
-
     // There is no earlier selection for the assistant to clear.
-    let (_, release) = driver.act(drag);
+    let (_, release) = driver.act(begin_slide_drag);
     driver.act(|window, cx| {
         window.press("left", cx);
         window.dispatch_event(release, cx);
@@ -241,7 +246,7 @@ fn a_slide_drag_survives_a_job_but_not_a_page_turn(cx: &mut TestAppContext) {
 
     // Start a new selection over the old one, then let the job finish before releasing.
     driver.until("the assistant", |window, _| window.try_find("close"));
-    let (preview, release) = driver.act(drag);
+    let (preview, release) = driver.act(begin_slide_drag);
     refresh_without_note(&mut driver, dir.path());
     driver.act(|window, cx| {
         assert_eq!(window.find("slide-region").bounds(), preview);
@@ -251,6 +256,44 @@ fn a_slide_drag_survives_a_job_but_not_a_page_turn(cx: &mut TestAppContext) {
         assert_eq!(selected.origin, preview.origin);
         assert!(selected.size.width > preview.size.width);
     });
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn a_slide_drag_ends_when_a_reload_leaves_no_slide(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    let file = dir.path().join("courses/demo/generated/decks/ch1/slides.json");
+    let slides = fs::read(&file).unwrap();
+    driver.act(|window, cx| go(reader_page(1), window, cx));
+    driver.until("the first page", |window, _| window.try_find("page-actions"));
+
+    // A malformed slide fails the request. An empty deck offers conversion instead.
+    for (contents, action) in [("[null]", "retry-deck"), ("[]", "convert")] {
+        let (_, release) = driver.act(begin_slide_drag);
+        fs::write(&file, contents).unwrap();
+        finish_render(&mut driver);
+        driver.until(action, |window, _| window.try_find(action));
+        driver.act(|window, cx| {
+            assert!(window.try_find("slide").is_none());
+            window.dispatch_event(release, cx);
+        });
+
+        fs::write(&file, &slides).unwrap();
+        if action == "retry-deck" {
+            driver.click(action);
+        } else {
+            finish_render(&mut driver);
+        }
+        driver.until("the slide again", |window, _| window.try_find("slide"));
+        assert!(driver.act(|window, _| window.try_find("slide-region").is_none()), "{action}");
+        // A later mouse-up outside the slide must not send the old drag to the assistant.
+        driver.click("筆記");
+        driver.act(|window, cx| {
+            assert!(window.try_find("slide-region").is_none());
+            assert_eq!(session::settings(cx).show_agent, Some(false));
+        });
+    }
     driver.close();
 }
 

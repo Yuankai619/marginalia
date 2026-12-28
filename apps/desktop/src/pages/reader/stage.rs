@@ -36,17 +36,21 @@ impl Stage {
         // A job may refresh this page mid-drag. The assistant clears the committed selection on page turns.
         if self.index != Some(slide.index) {
             self.index = Some(slide.index);
-            self.origin = None;
-            self.preview = None;
+            self.cancel_drag();
         }
         self.image = slide.image.clone().map(Into::into);
         self.label = label.into();
         cx.notify();
     }
 
+    pub(super) fn cancel_drag(&mut self) {
+        self.origin = None;
+        self.preview = None;
+    }
+
     pub(super) fn clear_region(&mut self, cx: &mut Context<Self>) {
         self.selected = None;
-        self.origin = None;
+        self.cancel_drag();
         cx.notify();
     }
 
