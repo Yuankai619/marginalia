@@ -629,9 +629,12 @@ def test_interrupted_confirmation_leaves_no_untracked_sample(
     def interrupt_write(path, data):
         if interrupt == "confirm" and path.name == "voiceprints.json":
             raise OSError(errno.ENOSPC, "out of space")
-        if interrupt == "commit" and path.name == "result.json":
-            if not data["speakers"][0]["confirmation"].get("pending"):
-                raise OSError(errno.ENOSPC, "out of space")
+        if (
+            interrupt == "commit"
+            and path.name == "result.json"
+            and not data["speakers"][0]["confirmation"].get("pending")
+        ):
+            raise OSError(errno.ENOSPC, "out of space")
         if (
             interrupt == "undo"
             and path.name == "result.json"

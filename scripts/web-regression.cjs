@@ -1061,7 +1061,24 @@ async function recordingPages(browser, base) {
    await editConfirmed.waitFor();
    assert.deepEqual({pencilLocked,locked},{pencilLocked:true,locked:[true,true,true,true]});
    assert(await editConfirmed.isEnabled());
+   // The library has its own sample metadata, even when the original recording is gone.
+   people[0].samples=2;
+   const samples=[{id:'old',source:null,addedAt:null},{id:'added',addedAt:meta.updatedAt,source:{recording:id,title:item.title,recordedAt:item.createdAt,speaker:'s1'}}];
+   await page.route('**/voiceprints/p1/samples',route=>json(route,samples));
+   await page.route('**/voiceprints/p1/samples/added',route=>{
+    assert.equal(route.request().method(),'DELETE');
+    samples.pop();people[0].samples=1;
+    return route.fulfill({status:204});
+   });
    await page.goto(base+'/voiceprints');await page.getByLabel('測試講師 的姓名').waitFor();await fits();
+   await page.getByRole('button',{name:'查看 2 個樣本'}).click();
+   const added=page.locator('ol li').filter({hasText:item.title});
+   await added.getByText(/錄製時間/).waitFor();await added.getByText(/加入時間/).waitFor();await fits();
+   await added.getByRole('button',{name:'移除樣本'}).click();
+   await page.getByRole('dialog').getByRole('button',{name:'移除樣本'}).click();
+   await added.waitFor({state:'detached'});
+   await page.getByText(/舊版樣本 1/).waitFor();
+   assert.equal(samples.length,1);
    await page.getByRole('button',{name:'刪除聲紋'}).first().click();
    await page.getByRole('dialog').getByRole('button',{name:'刪除聲紋'}).click();
    await page.getByText('已刪除「測試講師」的聲紋').waitFor();
