@@ -28,9 +28,25 @@ fn wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
+fn portal_choice(available: SourceType) -> Result<Source> {
+    let types = available & (SourceType::MONITOR | SourceType::WINDOW);
+    let title = match types {
+        SourceType::MONITOR => "此桌面只支援擷取整個螢幕",
+        SourceType::WINDOW => "此桌面只支援擷取單一視窗",
+        other if other.is_empty() => anyhow::bail!("no supported portal sources"),
+        _ => "從系統選擇螢幕或視窗",
+    };
+    Ok(Source { title: title.into(), window: false, id: types.bits() as usize })
+}
+
 pub fn sources() -> Result<Vec<Source>> {
     if wayland() {
-        return Ok(vec![Source { title: "從系統選擇螢幕或視窗".into(), window: false, id: 0 }]);
+        // The compositor owns the picker. A portal can implement only a subset of source types.
+        let available = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async { Screencast::new().await?.available_source_types().await })?;
+        return Ok(vec![portal_choice(available)?]);
     }
     let (conn, screen) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen].root;
@@ -110,12 +126,13 @@ impl Drop for Process {
     }
 }
 
-async fn portal(bus: Arc<Bus>, stop: &AtomicBool) -> Result<()> {
+async fn portal(source: Source, bus: Arc<Bus>, stop: &AtomicBool) -> Result<()> {
     let proxy = Screencast::new().await?;
     let session = proxy.create_session(Default::default()).await?;
+    let embed = proxy.available_cursor_modes().await.is_ok_and(|modes| modes.contains(CursorMode::EMBEDDED));
     let options = SelectSourcesOptions::default()
-        .set_cursor_mode(CursorMode::EMBEDDED)
-        .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+        .set_cursor_mode(embed.then_some(CursorMode::EMBEDDED))
+        .set_sources(SourceType::from_bits_truncate(source.id as u32))
         .set_multiple(false);
     proxy.select_sources(&session, options).await?.response()?;
     let result = proxy.start(&session, None, Default::default()).await?.response()?;
@@ -218,7 +235,7 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
                     rt.block_on(async {
                         tokio::select! {
-                            _ = portal(screen.clone(), &done) => {},
+                            _ = portal(source, screen.clone(), &done) => {},
                             _ = async {
                                 while !done.load(Ordering::Acquire) {
                                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -235,5 +252,22 @@ pub fn listen(source: Option<Source>, bus: Arc<Bus>, stop: Arc<AtomicBool>) {
     }
     while !stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_only_offers_sources_the_portal_exposes() {
+        assert!(portal_choice(SourceType::VIRTUAL).is_err());
+        let monitor = portal_choice(SourceType::MONITOR | SourceType::VIRTUAL).unwrap();
+        assert_eq!(monitor.id, SourceType::MONITOR.bits() as usize);
+        assert!(!monitor.title.contains("視窗"));
+        let window = portal_choice(SourceType::WINDOW).unwrap();
+        assert!(!window.title.contains("螢幕"));
+        let both = portal_choice(SourceType::MONITOR | SourceType::WINDOW).unwrap();
+        assert!(both.title.contains("螢幕或視窗"));
     }
 }
