@@ -3,6 +3,10 @@
 use super::*;
 use crate::editor::NoteEditor;
 use gpui_kit::Focusable as _;
+use notes::Notes;
+
+#[path = "../../../../crates/marginalia-core/tests/notes/mod.rs"]
+mod notes;
 
 /// Shows `marked` in the editor: `█` is the cursor and `░` the other end of the selection.
 fn put(driver: &mut Driver, editor: &Entity<NoteEditor>, marked: &str) {
@@ -72,6 +76,10 @@ fn keys_of_the_note_editor(cx: &mut TestAppContext) {
         (if mac { "ctrl-l" } else { "alt-l" }, "一█\n二", "░一\n█二"),
         ("secondary-/", "字█", "<!-- 字█ -->"),
         (if mac { "ctrl-shift-a" } else { "alt-shift-a" }, "一░二█", "一<!-- ░二█ -->"),
+        (if mac { "ctrl-shift-a" } else { "alt-shift-a" }, "<!--　░中文█　-->", "░中文█"),
+        ("secondary-/", "<!--　\n甲█乙\n　-->", "\n甲█乙\n"),
+        ("enter", "  >\n>乙丙█", "  >\n>乙丙\n>█"),
+        ("enter", "> 甲\n>\n>🍎█", "> 甲\n>\n>🍎\n> █"),
         ("secondary-b", "一░二█", "一**░二█**"),
         ("secondary-shift-h", "一░二█", "一==░二█=="),
     ] {
@@ -92,6 +100,59 @@ fn keys_of_the_note_editor(cx: &mut TestAppContext) {
     press(&mut driver, "secondary-alt-down");
     press(&mut driver, "tab");
     assert_eq!(driver.act(|_, cx| editor.read(cx).text(cx)), "  一二\n  三四");
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn undo_takes_back_any_key_in_any_note(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let editor = type_into_note(&mut driver, &shell, "");
+    driver.act(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("https://example.org/a".into())));
+    let mac = cfg!(target_os = "macos");
+    let keys = [
+        "enter",
+        "shift-enter",
+        "secondary-enter",
+        "backspace",
+        "tab",
+        "shift-tab",
+        "secondary-]",
+        "secondary-[",
+        "alt-up",
+        "alt-down",
+        "shift-alt-up",
+        "shift-alt-down",
+        "secondary-shift-k",
+        if mac { "ctrl-l" } else { "alt-l" },
+        "secondary-/",
+        if mac { "ctrl-shift-a" } else { "alt-shift-a" },
+        "secondary-b",
+        "secondary-shift-h",
+        "secondary-v",
+    ];
+    let mut notes = Notes(39);
+    for _ in 0..50 {
+        let mut marked = notes.next();
+        let head = notes.place(&marked);
+        let anchor = if notes.below(2) == 0 { head } else { notes.place(&marked) };
+        marked.insert(anchor.max(head), if head < anchor { '░' } else { '█' });
+        if anchor != head {
+            marked.insert(anchor.min(head), if head < anchor { '█' } else { '░' });
+        }
+        for _ in 0..4 {
+            let key = keys[notes.below(keys.len())];
+            put(&mut driver, &editor, &marked);
+            let text = driver.act(|_, cx| editor.read(cx).text(cx));
+            driver.act(|window, cx| window.press(key, cx));
+            driver.cx.run_until_parked();
+            if driver.act(|_, cx| editor.read(cx).text(cx)) != text {
+                driver.act(|window, cx| window.press("secondary-z", cx));
+                assert_eq!(shown(&mut driver, &editor), marked, "undoing {key}");
+            }
+        }
+        driver.act(|window, cx| window.render_frame(cx));
+    }
     driver.close();
 }
 
@@ -150,6 +211,9 @@ fn an_address_pasted_over_words_becomes_a_link(cx: &mut TestAppContext) {
         ("看█。", "https://example.com/a", "看https://example.com/a█。"),
         ("看░這裡█。", "那裡", "看那裡█。"),
         ("`░code█`", "https://example.com", "`https://example.com█`"),
+        ("░USB_C█", "https://example.com", "[░USB_C█](https://example.com)"),
+        ("░一\n二█", "https://example.com", "[░一\n二█](https://example.com)"),
+        ("    ░code█", "https://example.com", "    https://example.com█"),
     ] {
         put(&mut driver, &editor, before);
         driver.act(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(pasted.into())));

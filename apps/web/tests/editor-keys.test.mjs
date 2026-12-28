@@ -2,16 +2,29 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { defaultKeymap, history, indentLess, indentMore } from "@codemirror/commands";
-import { markdown, markdownKeymap } from "@codemirror/lang-markdown";
+import { markdown, markdownKeymap, pasteURLAsLink } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree } from "@codemirror/language";
-import { EditorState } from "@codemirror/state";
+import { EditorSelection, EditorState } from "@codemirror/state";
+import { load } from "./load-ts.mjs";
+
+const { wrap } = await load("wrap");
 
 // What the keys of the note editor do, which the desktop editor goes by
 // (crates/marginalia-core/tests/editor_keys.rs). █ is the cursor, ░ the other end of a selection.
 const ANSWERS = new URL("../../../crates/marginalia-core/tests/editor_keys.json", import.meta.url);
 
 const named = (key) => defaultKeymap.find((binding) => binding.key === key);
+/** The clipboard's text, which the editor writes as it is unless its own handler makes a link of it. */
+const paste = (text) => (view) => {
+  const event = { clipboardData: { getData: () => text } };
+  if (!pasteURLAsLink.domEventHandlers.paste(event, view))
+    view.dispatch(view.state.replaceSelection(text));
+  return true;
+};
 const commands = (key) => {
+  if (key === "Mod-b") return [(view) => wrap(view, "**", "粗體")];
+  if (key === "Mod-Shift-h") return [(view) => wrap(view, "==", "重點")];
+  if (key.startsWith("Paste ")) return [paste(key.slice("Paste ".length))];
   if (key === "Tab") return [indentMore];
   if (key === "Shift-Tab") return [indentLess];
   if (key === "Shift-Enter") return [named("Enter").shift];
@@ -32,8 +45,18 @@ export function press(key, marked) {
     get state() {
       return state;
     },
+    focus() {},
+    // Deleting lines asks where the line below is on the page; here every line is one row.
+    moveVertically({ head }) {
+      const { doc } = state;
+      const line = doc.lineAt(head);
+      if (line.number === doc.lines) return EditorSelection.cursor(doc.length);
+      const next = doc.line(line.number + 1);
+      return EditorSelection.cursor(next.from + Math.min(head - line.from, next.length));
+    },
     dispatch: (step) => {
       state = (step.state ? step : state.update(step)).state;
+      ensureSyntaxTree(state, state.doc.length, 5000);
     },
   };
   commands(key).some((run) => run(view));
@@ -45,8 +68,6 @@ export function press(key, marked) {
 
 test("the editor's keys do what the desktop editor copies", async () => {
   for (const [key, before, after] of JSON.parse(await readFile(ANSWERS, "utf8"))) {
-    // Ours, or in need of a page that is laid out.
-    if (["Mod-b", "Mod-Shift-h", "Shift-Mod-k"].includes(key)) continue;
     assert.equal(press(key, before), after, `${key} on ${JSON.stringify(before)}`);
   }
 });

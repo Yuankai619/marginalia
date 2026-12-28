@@ -252,6 +252,10 @@ impl NoteEditor {
 
     /// One step that undo takes back, with the selection as it was. `reversed` puts the cursor at the selection's start.
     fn write(&mut self, edit: Edit, reversed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Half a character cannot be replaced.
+        if self.text(cx).get(edit.range.clone()).is_none() {
+            return;
+        }
         self.state.update(cx, |state, cx| {
             state.begin_undo_group();
             state.set_selected_range(edit.range, cx);

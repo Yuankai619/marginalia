@@ -4,7 +4,10 @@
 //! becomes `<mark>`, `<details>` blocks are split off so they can fold, and other raw HTML is dropped as in the
 //! web reader.
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 
 use markdown::{Constructs, ParseOptions, mdast::Node};
 
@@ -33,6 +36,12 @@ pub fn blocks(source: &str, mark: &str) -> Vec<Block> {
             }
         })
         .collect()
+}
+
+/// The tree of `source`. `markdown` panics on some half-written notes (wooorm/markdown-rs#275), such as a code fence in a numbered list with a
+/// bullet right below; those have no tree.
+pub(crate) fn parse(source: &str, options: &ParseOptions) -> Option<Node> {
+    catch_unwind(AssertUnwindSafe(|| markdown::to_mdast(source, options))).ok()?.ok()
 }
 
 fn options() -> ParseOptions {
@@ -170,7 +179,7 @@ const REMOVED: [&str; 6] = ["iframe", "script", "style", "svg", "math", "object"
 type Edits = Vec<(Range<usize>, String)>;
 
 fn prepare(source: &str, mark: &str) -> String {
-    let Ok(tree) = markdown::to_mdast(source, &options()) else {
+    let Some(tree) = parse(source, &options()) else {
         return source.to_owned();
     };
     let mut edits = Edits::new();
@@ -313,6 +322,12 @@ mod tests {
             [Block::Text(text)] => text.replace("<mark style=\"background-color:#ff0\">", "<mark>"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_note_the_parser_cannot_read_is_shown_as_it_is() {
+        let note = "2. ```\n- >     >  ~~~";
+        assert_eq!(blocks(note, "#fff"), [Block::Text(note.into())]);
     }
 
     #[test]

@@ -6,7 +6,9 @@ use std::ops::Range;
 use crate::{
     blocks::{Blocks, Kind},
     edit::{Edit, line_start},
+    note::parse,
 };
+use markdown::mdast::Node;
 
 const INDENT: usize = 2;
 const TAB: usize = 4;
@@ -20,7 +22,7 @@ pub enum Towards {
 /// Enter: goes on with the list or quote the cursor is in, or ends it on an empty item.
 pub fn enter(doc: &str, selection: Range<usize>) -> Edit {
     let continued = if selection.is_empty() { continue_markup(doc, selection.start) } else { None };
-    continued.unwrap_or_else(|| new_line(doc, selection))
+    continued.filter(|edit| keeps_text(doc, edit)).unwrap_or_else(|| new_line(doc, selection))
 }
 
 /// A new line as far in as this one.
@@ -174,6 +176,8 @@ fn comment(doc: &str, range: Range<usize>, selection: Range<usize>) -> Edit {
     /// How much space there may be between a selection and the comment it is in.
     const MARGIN: usize = 50;
     let space = |text: &str| text.len() - text.trim_end().len();
+    // The space next to a mark goes with it, however wide it is.
+    let wide = |space: Option<char>| space.filter(|space| space.is_whitespace()).map_or(0, char::len_utf8);
     let (before, inside, after) = (&doc[..range.start], &doc[range.clone()], &doc[range.end..]);
     let (space_before, space_after) = (space(before), leading_space(after).len());
     let around = space_before + OPEN.len() <= MARGIN
@@ -184,15 +188,14 @@ fn comment(doc: &str, range: Range<usize>, selection: Range<usize>) -> Edit {
         let open = range.start - space_before;
         let close = range.end + space_after;
         vec![
-            (open - OPEN.len()..open + space_before.min(1), String::new()),
-            (close - space_after.min(1)..close + CLOSE.len(), String::new()),
+            (open - OPEN.len()..open + wide(doc[open..range.start].chars().next()), String::new()),
+            (close - wide(doc[range.end..close].chars().next_back())..close + CLOSE.len(), String::new()),
         ]
     } else if let Some(text) =
         inside.trim().strip_prefix(OPEN).and_then(|text| text.strip_suffix(CLOSE)).filter(|text| !text.is_empty())
     {
         let open = range.start + leading_space(inside).len();
         let close = range.end - space(inside);
-        let wide = |space: Option<char>| space.filter(|space| space.is_whitespace()).map_or(0, char::len_utf8);
         let head = wide(text.chars().next());
         let tail = if text.trim().is_empty() { 0 } else { wide(text.chars().next_back()) };
         vec![(open..open + OPEN.len() + head, String::new()), (close - CLOSE.len() - tail..close, String::new())]
@@ -213,25 +216,90 @@ pub fn link(doc: &str, selection: Range<usize>, text: &str) -> Option<Edit> {
     let address = text.trim();
     let known = ["http://", "https://", "mailto:", "xmpp:", "www."].iter().any(|start| address.starts_with(start));
     let selected = &doc[selection.clone()];
-    if selected.is_empty() || !known || address.contains(char::is_whitespace) {
+    if selected.is_empty() || !known || address.contains(char::is_whitespace) || !plain(doc, &selection) {
         return None;
     }
-    // Only plain words, which are not in a link, an address or code already.
-    let line = line_at(doc, selection.start);
-    let before = &doc[line.start..selection.start];
-    let open = |start: char, end: char| before.rfind(start) > before.rfind(end);
-    let within = before.matches('`').count() % 2 == 1 || open('[', ']') || open('<', '>') || before.ends_with("](");
-    let blocks = Blocks::of(doc);
-    let plain = !selected.contains(['\n', '[', ']', '<', '>', '`', '*', '_', '\\', '!'])
-        && !within
-        && !matches!(blocks[blocks.at(selection.end)].kind, Kind::Fence | Kind::Html | Kind::Mark);
     let scheme = if address.starts_with("www.") { "https://" } else { "" };
     let start = selection.start + 1;
-    plain.then(|| Edit {
+    Some(Edit {
         text: format!("[{selected}]({scheme}{address})"),
         select: start..start + selected.len(),
         range: selection,
     })
+}
+
+/// Whether `range` is running text: in one paragraph or heading, with no markup in it or right next to it.
+fn plain(doc: &str, range: &Range<usize>) -> bool {
+    // Spaces at the ends of a paragraph are not in its text.
+    let words = doc[range.clone()].trim_end_matches([' ', '\t']);
+    let start = range.end.min(range.start + words.len() - words.trim_start_matches([' ', '\t']).len());
+    let range = &(start..range.start + words.len());
+    if range.is_empty() {
+        return false;
+    }
+    let Some(mut node) = parse(doc, &markdown::ParseOptions::default()) else {
+        return false;
+    };
+    let mut quoted = false;
+    loop {
+        quoted |= matches!(node, Node::Blockquote(_));
+        let prose = matches!(node, Node::Paragraph(_) | Node::Heading(_));
+        if matches!(node, Node::Link(_) | Node::LinkReference(_)) {
+            return false;
+        }
+        let Some(children) = node.children() else {
+            return false;
+        };
+        let place = |node: &Node| node.position().map_or(0..0, |at| at.start.offset..at.end.offset);
+        let Some(at) = children.iter().position(|child| {
+            let child = place(child);
+            child.start <= range.start && range.end <= child.end
+        }) else {
+            return false;
+        };
+        let text = place(&children[at]);
+        if matches!(children[at], Node::Text(_)) {
+            let clear_before = range.start > text.start || (prose && at == 0 && !doc[..text.start].ends_with('>'));
+            let clear_after = range.end < text.end || (prose && at + 1 == children.len());
+            // The next line of a quote begins with its mark.
+            let one_line = !quoted || !doc[range.clone()].contains('\n');
+            return clear_before && clear_after && one_line && !marked(doc, &text, range);
+        }
+        node = children[at].clone();
+    }
+}
+
+/// Whether `\*`, `&amp;` or words in brackets in `text` touch `range`.
+fn marked(doc: &str, text: &Range<usize>, range: &Range<usize>) -> bool {
+    let touches = |from: usize, to: usize| from <= range.end && range.start <= to;
+    let mut at = text.start;
+    let mut brackets = Vec::new();
+    while at < text.end {
+        let rest = &doc[at..text.end];
+        let next = rest.as_bytes().get(1);
+        let length = if rest.starts_with('\\') && next.is_some_and(u8::is_ascii_punctuation) {
+            2
+        } else if let Some(name) = rest.strip_prefix('&') {
+            let name = name.trim_start_matches('#');
+            let name = name.len() - name.trim_start_matches(|char: char| char.is_ascii_alphanumeric()).len();
+            rest.find(';').filter(|&end| name > 0 && end <= name + 2).map_or(0, |end| end + 1)
+        } else {
+            0
+        };
+        let bracketed = match rest.as_bytes()[0] {
+            b'[' => {
+                brackets.push(at);
+                false
+            }
+            b']' => brackets.pop().is_some_and(|from| touches(from, at + 1)),
+            _ => false,
+        };
+        if bracketed || (length > 0 && touches(at, at + length)) {
+            return true;
+        }
+        at += length.max(rest.chars().next().map_or(1, char::len_utf8));
+    }
+    false
 }
 
 // ---- lists and quotes ---------------------------------------------------------------------------------------------
@@ -338,6 +406,32 @@ fn context(doc: &str, blocks: &Blocks, node: usize) -> Option<Context> {
     })
 }
 
+/// Where the markup of each of `contexts` is on `line`, up to the first one the line does not go on with. The lines of
+/// a quote may each have a different space around the `>`, so what one of them has is not where another has it.
+fn places(doc: &str, blocks: &Blocks, contexts: &[Context], line: &Range<usize>) -> Vec<Range<usize>> {
+    let mut places = Vec::new();
+    let mut at = line.start;
+    for context in contexts {
+        let begins = blocks[context.item.unwrap_or(context.node)].from;
+        let rest = &doc[at.min(line.end)..line.end];
+        let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        let place = if begins > line.end {
+            break;
+        } else if begins >= line.start {
+            line.start + context.from..line.start + context.to
+        } else if context.item.is_some() {
+            at..at + spaces.min(context.to - context.from)
+        } else if let Some(after) = rest[spaces..].strip_prefix('>') {
+            at + spaces..at + spaces + 1 + usize::from(after.starts_with(' '))
+        } else {
+            break;
+        };
+        at = place.end;
+        places.push(place);
+    }
+    places
+}
+
 /// The ` [x]` behind a bullet, unticked, and what comes after it.
 fn task(text: &str) -> Option<(String, &str)> {
     let rest = text.trim_start_matches(' ');
@@ -411,50 +505,58 @@ fn continue_markup(doc: &str, at: usize) -> Option<Edit> {
         contexts.pop();
     }
     let inner = contexts.last()?;
-    let marked = inner.to - inner.after.len();
-    if marked > column {
+    let places = places(doc, &blocks, &contexts, &range);
+    let place = |context: usize| places.get(context).cloned();
+    let here = place(contexts.len() - 1);
+    let marked = match &here {
+        Some(here) if inner.item.is_none() => here.start < at,
+        _ => inner.to - inner.after.len() <= column,
+    };
+    if !marked {
         return None;
     }
     let numbered = blocks[inner.node].kind == Kind::Numbers;
-    let (marker, content) = line.split_at(cut(line, inner.to));
-    let empty = content.trim().is_empty();
-    if let (Some(item), true) = (inner.item, empty) {
-        if blocks[item].from < range.start && !only_quotes(marker) {
+    if let Some(item) = inner.item {
+        let (marker, content) = line.split_at(cut(line, inner.to));
+        let empty = content.trim().is_empty();
+        if empty && blocks[item].from < range.start && !only_quotes(marker) {
             return None;
         }
-        let mut items = blocks.items(inner.node);
-        let first = items.next().is_some_and(|first| blocks[first].to >= at);
-        let later = items.next().is_some_and(|second| blocks[second].to < at);
-        let apart = range.start > 0 && only_quotes(&doc[line_at(doc, range.start - 1)]);
-        if !(first || later || apart) {
-            // The second item of a list: first the list gets blank lines, as someone may want paragraphs in it.
-            let text = blank_line(&contexts, line) + "\n";
-            let cursor = at + text.len();
-            return Some(Edit { range: range.start..range.start, text, select: cursor..cursor });
+        if empty {
+            let mut items = blocks.items(inner.node);
+            let first = items.next().is_some_and(|first| blocks[first].to >= at);
+            let later = items.next().is_some_and(|second| blocks[second].to < at);
+            let apart = range.start > 0 && only_quotes(&doc[line_at(doc, range.start - 1)]);
+            if !(first || later || apart) {
+                // The second item of a list: first the list gets blank lines, as someone may want paragraphs in it.
+                let text = blank_line(&contexts, line) + "\n";
+                let cursor = at + text.len();
+                return Some(Edit { range: range.start..range.start, text, select: cursor..cursor });
+            }
+            let outer = contexts.len().checked_sub(2);
+            let nested = outer.map(|outer| &contexts[outer]).filter(|outer| outer.item.is_some());
+            let from = match outer {
+                Some(outer) if nested.is_some() => place(outer)?.start,
+                Some(outer) => place(outer)?.end,
+                None => range.start,
+            };
+            let marker = nested.map_or(String::new(), |outer| outer.marker(doc, &blocks, 1));
+            let cursor = from + marker.len();
+            let mut changes = vec![(from..at, marker)];
+            if numbered {
+                renumber(doc, &blocks, item, 2, &mut changes);
+            }
+            if let Some(outer) = nested.filter(|outer| blocks[outer.node].kind == Kind::Numbers) {
+                renumber(doc, &blocks, outer.item?, 0, &mut changes);
+            }
+            return merge(doc, changes, cursor..cursor);
         }
-        let outer = contexts.len().checked_sub(2).map(|outer| &contexts[outer]);
-        let nested = outer.filter(|outer| outer.item.is_some());
-        let from = range.start + nested.map_or(outer.map_or(0, |outer| outer.to), |outer| outer.from);
-        let marker = nested.map_or(String::new(), |outer| outer.marker(doc, &blocks, 1));
-        let cursor = from + marker.len();
-        let mut changes = vec![(from..at, marker)];
-        if numbered {
-            renumber(doc, &blocks, item, 2, &mut changes);
-        }
-        if let Some(outer) = nested.filter(|outer| blocks[outer.node].kind == Kind::Numbers) {
-            renumber(doc, &blocks, outer.item?, 0, &mut changes);
-        }
-        return merge(doc, changes, cursor..cursor);
-    }
-    if inner.item.is_none() && empty && range.start > 0 {
+    } else if let Some(here) = here.filter(|here| range.start > 0 && doc[here.end..range.end].trim().is_empty()) {
         let above = line_at(doc, range.start - 1);
-        let quoted = doc[above.clone()].trim_end();
-        if quoted.ends_with('>') && quoted.len() - 1 == inner.from {
+        let quote = self::places(doc, &blocks, &contexts, &above).get(contexts.len() - 1).cloned();
+        if let Some(quote) = quote.filter(|quote| doc[quote.end..above.end].trim().is_empty()) {
             // Two empty lines of a quote end it.
-            let changes = vec![
-                (above.start + inner.from..above.end, String::new()),
-                (range.start + inner.from..range.end, String::new()),
-            ];
+            let changes = vec![(quote.start..above.end, String::new()), (here.start..range.end, String::new())];
             let cursor = moved(&changes, at, false);
             return merge(doc, changes, cursor..cursor);
         }
@@ -490,7 +592,7 @@ fn continue_markup(doc: &str, at: usize) -> Option<Edit> {
 
 /// Backspace where it takes more than a character: a list or quote marker, or a step of indentation.
 pub fn delete_back(doc: &str, at: usize) -> Option<Edit> {
-    delete_markup(doc, at).or_else(|| {
+    delete_markup(doc, at).filter(|edit| keeps_text(doc, edit)).or_else(|| {
         let before = &doc[line_start(doc, at)..at];
         let spaces = before.len() - before.trim_end_matches(' ').len();
         let width = columns(before) % INDENT;
@@ -507,8 +609,6 @@ pub fn delete_back(doc: &str, at: usize) -> Option<Edit> {
 fn delete_markup(doc: &str, at: usize) -> Option<Edit> {
     let blocks = Blocks::of(doc);
     let range = line_at(doc, at);
-    let line = &doc[range.clone()];
-    let column = line[..at - range.start].chars().count();
     // A blank line below a list still belongs to it.
     let (mut node, mut scan) = (blocks.at(at), at);
     if blocks[node].kind == Kind::Mark {
@@ -527,23 +627,29 @@ fn delete_markup(doc: &str, at: usize) -> Option<Edit> {
     }
     let contexts = contexts(doc, &blocks, node);
     let inner = contexts.last()?;
-    let end = inner.to - inner.after.len() + usize::from(!inner.after.is_empty());
-    let extra = range.start + cut(line, end)..at;
-    if column > end && doc[extra.clone()].trim().is_empty() {
-        let end = extra.start;
+    let place = places(doc, &blocks, &contexts, &range).get(contexts.len() - 1)?.clone();
+    let here = inner.item.is_some_and(|item| range.start <= blocks[item].from);
+    let end = if inner.item.is_none() {
+        place.end
+    } else if place.len() == inner.to - inner.from {
+        place.end - inner.after.len().saturating_sub(1)
+    } else {
+        return None;
+    };
+    if at > end && doc[end..at].trim().is_empty() {
         return Some(Edit { range: end..at, text: String::new(), select: end..end });
     }
-    let marker = &line[..cut(line, inner.to)];
-    let here = inner.item.is_some_and(|item| range.start <= blocks[item].from);
-    if column != end || !(here || only_quotes(marker)) {
+    let marker = &doc[range.start..place.end];
+    if at != end || !(here || only_quotes(marker)) {
         return None;
     }
-    let start = range.start + inner.from;
-    let inside = &marker[cut(marker, inner.from)..];
-    if inner.item.is_some_and(|item| blocks[inner.node].from < blocks[item].from) && !inside.trim().is_empty() {
-        let text = inner.blank(Some(columns(marker) - columns(&marker[..cut(marker, inner.from)])), true);
+    let start = place.start;
+    if inner.item.is_some_and(|item| blocks[inner.node].from < blocks[item].from)
+        && !doc[place.clone()].trim().is_empty()
+    {
+        let text = inner.blank(Some(columns(marker) - columns(&doc[range.start..start])), true);
         let cursor = start + text.len();
-        return Some(Edit { range: start..range.start + marker.len(), text, select: cursor..cursor });
+        return Some(Edit { range: place, text, select: cursor..cursor });
     }
     (start < at).then(|| Edit { range: start..at, text: String::new(), select: start..start })
 }
@@ -556,7 +662,7 @@ fn line_at(doc: &str, at: usize) -> Range<usize> {
 }
 
 fn leading_space(text: &str) -> &str {
-    &text[..text.len() - text.trim_start().len()]
+    &text[..text.len() - text.trim_start_matches(|char: char| char.is_whitespace() && char != '\r').len()]
 }
 
 /// Where the character after the first `count` ones begins. Markup is counted in characters, text in bytes.
@@ -588,13 +694,22 @@ fn nothing(selection: Range<usize>) -> Edit {
     Edit { range: selection.start..selection.start, text: String::new(), select: selection }
 }
 
+/// Whether `edit` leaves every character that cannot be part of a marker, and does not cut one in two.
+fn keeps_text(doc: &str, edit: &Edit) -> bool {
+    let written = |text: &str| {
+        let markup = |char: &char| char.is_whitespace() || char.is_ascii_digit() || ">-+*.)[]xX".contains(*char);
+        text.chars().filter(|char| !markup(char)).collect::<String>()
+    };
+    doc.get(edit.range.clone()).is_some_and(|replaced| written(replaced) == written(&edit.text))
+}
+
 /// One edit for changes in different places, so that undo takes them back together.
 fn merge(doc: &str, changes: Vec<(Range<usize>, String)>, select: Range<usize>) -> Option<Edit> {
     let range = changes.first()?.0.start..changes.last()?.0.end;
     let mut text = String::new();
     let mut from = range.start;
     for (replaced, new) in changes {
-        text.push_str(&doc[from..replaced.start]);
+        text.push_str(doc.get(from..replaced.start)?);
         text.push_str(&new);
         from = replaced.end;
     }
