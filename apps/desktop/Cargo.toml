@@ -21,6 +21,7 @@ jiff = "1"
 log.workspace = true
 markdown = "=1.0.0"
 marginalia-backend = { path = "../../crates/marginalia-backend" }
+marginalia-capture = { path = "../../crates/marginalia-capture" }
 marginalia-client = { path = "../../crates/marginalia-client" }
 marginalia-core = { path = "../../crates/marginalia-core" }
 marginalia-media = { path = "../../crates/marginalia-media" }

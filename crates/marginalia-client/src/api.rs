@@ -127,6 +127,10 @@ macro_rules! path {
     ($format:literal $(, $part:expr)*) => { format!($format $(, encode_segment($part))*) };
 }
 
+#[path = "recordings.rs"]
+mod recordings;
+pub use recordings::*;
+
 impl Client {
     pub fn new(port: u16, token: impl Into<String>) -> Self {
         let http = reqwest::Client::builder()
@@ -299,9 +303,11 @@ impl Client {
     /// Writes a finished export's ZIP to `file`, which must not exist. It appears there complete or not at all, also
     /// when this future is dropped halfway.
     pub async fn download_export(&self, course: &str, job: &str, file: &Path) -> Result<()> {
-        let mut chunks = Self::send(self.request(Method::GET, &path!("/api/courses/{}/export/{}", course, job)))
-            .await?
-            .bytes_stream();
+        self.download(&path!("/api/courses/{}/export/{}", course, job), file).await
+    }
+
+    async fn download(&self, path: &str, file: &Path) -> Result<()> {
+        let mut chunks = Self::send(self.request(Method::GET, path)).await?.bytes_stream();
         let wrap = |source| Error::Write { name: file.display().to_string(), source };
         // Under a random name of its own, which is removed when `partial` is dropped.
         let partial = beside(file).map_err(wrap)?;
@@ -324,24 +330,6 @@ impl Client {
     /// Undoes [`Self::pause`].
     pub async fn resume(&self) -> Result<()> {
         Self::send(self.request(Method::DELETE, "/api/desktop/pause")).await.map(drop)
-    }
-
-    /// Recordings of this computer and of other devices, whatever became of them.
-    pub async fn recordings(&self) -> Result<Vec<Recording>> {
-        self.get("/api/recordings").await
-    }
-
-    /// Ends a recording whose device is gone, with what has arrived. Refused with 409 while it still sends.
-    pub async fn finish_recording(&self, recording: &Recording) -> Result<()> {
-        let path = path!("/api/recordings/{}/finish?force=true", &recording.id);
-        let body = json!({ "chunks": recording.next_chunk });
-        Self::send(self.request(Method::POST, &path).json(&body)).await.map(drop)
-    }
-
-    /// Deletes an unfinished recording whose device is gone.
-    pub async fn discard_recording(&self, recording: &Recording) -> Result<()> {
-        let path = path!("/api/recordings/{}?force=true&pending=true", &recording.id);
-        Self::send(self.request(Method::DELETE, &path)).await.map(drop)
     }
 
     pub async fn upload_materials(&self, course: &str, files: Vec<UploadFile>) -> Result<Uploaded> {

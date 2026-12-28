@@ -17,6 +17,7 @@ use crate::{
         courses::CoursesPage,
         exam::{ExamPage, Tab},
         reader::ReaderPage,
+        recording::RecordingPage,
         recordings,
         settings::{self as settings_page, SettingsPage},
     },
@@ -32,6 +33,7 @@ pub enum Route {
     Courses,
     Settings,
     Course(String),
+    Recording(Option<String>),
     Reader {
         course: String,
         deck: String,
@@ -49,6 +51,7 @@ impl Route {
     /// `<course>`, `<course>/<deck>/<slide>` or `<course>/exam/<exam>[/<tab>]`; for opening the app at a page while working on it.
     fn parse(open: &str) -> Self {
         match open.split('/').collect::<Vec<_>>()[..] {
+            ["recording"] => Self::Recording(None),
             ["settings"] => Self::Settings,
             [course, "exam", exam, ref tab @ ..] => Self::Exam {
                 course: course.into(),
@@ -67,6 +70,7 @@ impl Route {
     fn parent(&self) -> Option<Self> {
         match self {
             Self::Courses => None,
+            Self::Recording(course) => Some(course.clone().map_or(Self::Courses, Self::Course)),
             Self::Course(_) | Self::Settings => Some(Self::Courses),
             Self::Reader { course, .. } | Self::Exam { course, .. } => Some(Self::Course(course.clone())),
         }
@@ -78,6 +82,7 @@ enum Page {
     Courses(Entity<CoursesPage>),
     Settings(Entity<SettingsPage>),
     Course(Entity<CoursePage>),
+    Recording(Entity<RecordingPage>),
     Reader(Entity<ReaderPage>),
     Exam(Entity<ExamPage>),
 }
@@ -91,6 +96,7 @@ impl Page {
     fn open(route: &Route, window: &mut Window, cx: &mut App) -> Self {
         match route {
             Route::Courses => Self::Courses(cx.new(|cx| CoursesPage::new(window, cx))),
+            Route::Recording(course) => Self::Recording(cx.new(|cx| RecordingPage::new(course.clone(), window, cx))),
             Route::Settings => Self::Settings(cx.new(|cx| SettingsPage::new(window, cx))),
             Route::Course(course) => Self::Course(cx.new(|cx| CoursePage::new(course.clone(), window, cx))),
             Route::Reader { course, deck, slide } => {
@@ -105,6 +111,7 @@ impl Page {
     fn view(&self) -> AnyElement {
         match self {
             Self::Courses(page) => page.clone().into_any_element(),
+            Self::Recording(page) => page.clone().into_any_element(),
             Self::Settings(page) => page.clone().into_any_element(),
             Self::Course(page) => page.clone().into_any_element(),
             Self::Reader(page) => page.clone().into_any_element(),
@@ -115,6 +122,7 @@ impl Page {
     fn crumbs(&self, cx: &App) -> Vec<Crumb> {
         match self {
             Self::Courses(_) => Vec::new(),
+            Self::Recording(_) => vec![Crumb { label: "錄製".into(), to: None }],
             Self::Settings(_) => vec![Crumb { label: "設定".into(), to: None }],
             Self::Course(page) => vec![Crumb { label: page.read(cx).title(), to: None }],
             Self::Reader(page) => page.read(cx).crumbs(),
@@ -209,6 +217,21 @@ pub fn go_to_draft(route: Route, window: &mut Window, cx: &mut App) {
     });
 }
 
+/// The user agreed to interrupt this transcription. Still guard edits and other jobs.
+pub fn quit_after_capture(window: &mut Window, cx: &mut App) {
+    let shell = cx.global::<Current>().0.clone();
+    window.defer(cx, move |window, cx| {
+        let _ = shell.update(cx, |shell, cx| {
+            if shell.unsaved(cx) || session(cx).read(cx).busy_except_recording() {
+                shell.ask_to_quit(window, cx);
+            } else {
+                shell.leaving = true;
+                cx.quit();
+            }
+        });
+    });
+}
+
 pub fn restart_to_update(window: &mut Window, cx: &mut App) {
     let Some(shell) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) else {
         return;
@@ -219,6 +242,8 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
 pub struct Shell {
     route: Route,
     page: Option<Page>,
+    // Remains alive while the user reads slides during capture.
+    recorder: Option<Entity<RecordingPage>>,
     history: Vec<Route>,
     /// The courses folder the pages are about.
     folder: Option<String>,
@@ -250,7 +275,8 @@ impl Shell {
                     }
                     // Requests of the old page went to a backend that is gone. Keep a page with unsaved text, unless it
                     // would be saved in the other folder: there it is offered again.
-                    if other || !shell.unsaved(cx) {
+                    let recording = matches!(&shell.page, Some(Page::Recording(view)) if view.read(cx).busy());
+                    if other || (!shell.unsaved(cx) && !recording) {
                         shell.page = None;
                     }
                     if shell.page.is_none() {
@@ -328,6 +354,7 @@ impl Shell {
         Self {
             route,
             page: None,
+            recorder: None,
             history: Vec::new(),
             folder: None,
             leaving: false,
@@ -364,6 +391,14 @@ impl Shell {
 
     /// `None` goes back.
     fn ask_to_go(&mut self, to: Option<Route>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Page::Recording(page)) = &self.page {
+            if page.read(cx).busy() && !page.read(cx).recording() {
+                return ui::notify_done("正在儲存，請稍候", window, cx);
+            }
+            if page.read(cx).recording() {
+                self.recorder = Some(page.clone());
+            }
+        }
         let target = to.clone().or_else(|| self.history.last().cloned()).or_else(|| self.route.parent());
         let Some(target) = target.filter(|target| *target != self.place(cx)) else {
             return;
@@ -399,12 +434,38 @@ impl Shell {
         self.route = route;
         // Before the page opens: it may take the focus itself.
         self.focus.focus(window, cx);
-        self.page = matches!(session(cx).read(cx).state, State::Ready(_)).then(|| Page::open(&self.route, window, cx));
+        self.page = if matches!(self.route, Route::Recording(_))
+            && let Some(view) = self.recorder.take().filter(|view| view.read(cx).busy())
+        {
+            Some(Page::Recording(view))
+        } else {
+            matches!(session(cx).read(cx).state, State::Ready(_)).then(|| Page::open(&self.route, window, cx))
+        };
         cx.notify();
     }
 
     fn ask_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.leaving {
+            return;
+        }
+        let recording = match &self.page {
+            Some(Page::Recording(view)) => Some(view),
+            _ => self.recorder.as_ref(),
+        };
+        if recording.is_some_and(|view| view.read(cx).busy() && !view.read(cx).recording()) {
+            return ui::notify_done("正在儲存，請稍候", window, cx);
+        }
+        if let Some(view) = recording.filter(|view| view.read(cx).recording()) {
+            let view = view.clone();
+            window.close_all_dialogs(cx);
+            ui::confirm(
+                "要停止錄製並結束嗎？",
+                "會先儲存分段。下次開啟後，若轉錄中斷，請從錄製紀錄重試。",
+                "儲存後結束",
+                window,
+                cx,
+                move |_, cx| view.update(cx, |view, cx| view.stop(true, cx)),
+            );
             return;
         }
         if self.unsaved(cx) {
@@ -599,6 +660,17 @@ impl Shell {
             )
             .children(trail)
             .child(div().flex_1())
+            .when(
+                self.recorder.as_ref().is_some_and(|page| page.read(cx).recording())
+                    && !matches!(self.route, Route::Recording(_)),
+                |header| {
+                    header.child(
+                        ui::outline("return-recording", "錄製中")
+                            .small()
+                            .on_click(|_, window, cx| go(Route::Recording(None), window, cx)),
+                    )
+                },
+            )
             .children(self.update_button(cx))
             .children(actions)
             .when(self.route != Route::Settings, |header| {
@@ -624,6 +696,7 @@ impl Shell {
             return ui::loading("正在複製課程資料並核對內容，完成前請不要關閉", cx);
         }
         match (&shared.read(cx).state, &self.page) {
+            (_, Some(Page::Recording(page))) if page.read(cx).busy() => page.clone().into_any_element(),
             (State::Ready(_), Some(page)) => page.view(),
             (State::Ready(_) | State::Starting, _) => ui::loading("正在啟動本機後端", cx),
             (State::Down { reason, log }, page) => {

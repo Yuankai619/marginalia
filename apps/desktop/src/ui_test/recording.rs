@@ -1,0 +1,75 @@
+use super::*;
+use serde_json::{Value, json};
+
+/// Build only the public-facing result. There is no usable media in this fixture, so
+/// the name can only persist if reopening the editor did not send an enrollment.
+#[gpui_kit::test]
+fn cancelling_an_edit_forgets_voiceprint_consent(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    let recording = dir.path().join("courses/.recordings").join("b".repeat(32));
+    fs::create_dir_all(&recording).unwrap();
+    let session = json!({
+        "id": "b".repeat(32), "title": "合成錄製", "course": "demo", "kind": "audio", "format": "mp4",
+        "createdAt": "2026-01-01T00:00:00+08:00", "nextChunk": 1, "bytes": 1, "job": null, "video": null,
+        "mediaUrl": null, "state": "ready",
+    });
+    fs::write(recording.join("session.json"), session.to_string()).unwrap();
+    let result = json!({
+        "speakers": [{"id": "s1", "name": "說話者 1", "role": "", "roleInferred": false,
+                       "match": "unknown", "voiceprint": null}],
+        "ranges": {"s1": []}, "segments": [],
+    });
+    let path = recording.join("result.json");
+    fs::write(&path, result.to_string()).unwrap();
+    driver.act(|window, cx| go(Route::Recording(None), window, cx));
+    driver.until("the recording", |window, _| window.try_find(("report", 0usize)));
+    driver.act(|window, cx| window.click(("report", 0usize), cx));
+    driver.until("the speaker", |window, _| window.try_find(("edit-speaker", 0usize)));
+    driver.act(|window, cx| window.click(("edit-speaker", 0usize), cx));
+    driver.until("the checkbox", |window, _| window.try_find("enroll"));
+    driver.act(|window, cx| window.click("enroll", cx));
+    driver.act(|window, cx| window.click("cancel-edit", cx));
+    driver.until("cancelled", |window, _| window.try_find("enroll").is_none().then_some(()));
+    driver.act(|window, cx| window.click(("edit-speaker", 0usize), cx));
+    driver.until("the name", |window, _| window.try_find("speaker-name"));
+    driver.act(|window, cx| {
+        window.click("speaker-name", cx);
+        window.press("secondary-a", cx);
+        window.input("Ada", cx);
+    });
+    driver.act(|window, cx| window.click("save-speaker", cx));
+    driver.until("the correction without enrollment", |_, _| {
+        let data: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        let speaker = &data["speakers"][0];
+        (speaker["name"] == "Ada" && speaker["voiceprint"].is_null()).then_some(())
+    });
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn an_update_recovers_the_local_tail_even_before_the_first_put(cx: &mut TestAppContext) {
+    use crate::{pages::recording::queue_path, session::client};
+    use marginalia_client::RecordingState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (client, queue) = driver.act(|_, cx| (client(cx).unwrap(), queue_path(cx)));
+    let writer = "1234567890abcdef1234567890abcdef";
+    let record = runtime.block_on(client.begin_recording(Some("demo"), "測試", false, writer)).unwrap();
+    let local = queue.join(&record.id);
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("writer"), writer).unwrap();
+    // Only exercise durable delivery and finish. This cannot decode or start a model.
+    fs::write(local.join("0"), b"fixture").unwrap();
+
+    driver.act(|window, cx| shell.update(cx, |shell, cx| shell.restart_to_update(window, cx)));
+    driver.click(("keep-recording", 0usize));
+    driver.until("the upload and finish", |window, _| window.try_find("update-now"));
+    assert!(!local.exists());
+    let stored = runtime.block_on(client.recording(&record.id)).unwrap();
+    assert_eq!(stored.next_chunk, 1);
+    assert_ne!(stored.state, RecordingState::Recording);
+    driver.close();
+}

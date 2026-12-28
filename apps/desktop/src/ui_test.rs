@@ -22,6 +22,7 @@ use crate::{
 
 mod data;
 mod editing;
+mod recording;
 
 const NOTE: &str = "---\nstatus: generated\nupdatedAt: 2026-11-04T00:00:00Z\n---\n先到先做。\n";
 

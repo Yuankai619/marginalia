@@ -5,6 +5,30 @@ The fast tests generate small signals, exercise FFmpeg, simulate inference and c
 moves, retries, the ambiguity rules, voiceprint deletion and public export. The following
 checks are opt-in. Use a fresh fixture root. Never point them at a personal course library.
 
+## Native desktop
+
+`cargo test --workspace --locked` exercises the native encoder with and without video,
+decodes a prefix with the last part removed, checks writer replay and protected recovery,
+and edits a synthetic speaker in a GPUI test window after cancelling enrollment.
+The opt-in endurance check feeds three hours of synthetic 720p frames and PCM through
+the production muxer, encoder, fragment reader and disk queue at encoder speed. It
+checks both tracks with ffprobe. It does not open a capture device or run a model.
+
+```sh
+cargo test --locked -p marginalia-capture three_hours_of_capture -- --ignored --nocapture
+```
+
+For interactive tests use a separate Xvfb display, window manager, session bus, two
+PulseAudio null sinks and an isolated desktop data directory and course root. Monitor
+one sink as the microphone, leave the other as the default output. Check both meters
+with the generated speech below. Close only the selected synthetic window and verify
+that its pixels disappear while speech continues. Pause the test backend, force-close
+the test app and restart with the same data. Recover the recording, name a speaker,
+cancel enrollment and open the editor again before opting in. Check the second session
+for a match, inspect and remove the sample, then check that the label was preserved.
+Repeat the interruption to export the unsent tail and compare it with the numbered
+files in the queue before discarding it. Keep screenshots and all media outside git.
+
 ## Synthetic, local speech
 
 From the repository root, with the normal dependencies installed, prepare four optional
