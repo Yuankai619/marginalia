@@ -13,7 +13,7 @@ use gpui_kit::{
     px,
 };
 use marginalia_client::{CourseDetail, ExamDetail, Outcome, SavedText, Section, SectionInfo};
-use marginalia_core::images::{ImageSource, has_placeholder};
+use marginalia_core::images::ImageSource;
 
 use crate::{
     conflict::{self, Choice},
@@ -109,14 +109,16 @@ impl Handout {
             if handout.draft.is_some() {
                 return;
             }
-            let images = handout.images();
-            handout.sections = Some(match sections {
-                Ok(sections) => Ok(sections.into_iter().map(|section| show(section, &images, cx)).collect()),
-                Err(error) => Err(error.to_string()),
-            });
-            handout.list.reset(handout.rows());
+            handout.show_sections(sections.map_err(|error| error.to_string()), cx);
             handout.restore_draft(window, cx);
         }));
+    }
+
+    fn show_sections(&mut self, sections: Result<Vec<Section>, String>, cx: &mut Context<Self>) {
+        let images = self.images();
+        self.sections =
+            Some(sections.map(|sections| sections.into_iter().map(|section| show(section, &images, cx)).collect()));
+        self.list.reset(self.rows());
     }
 
     /// Every section, and the place to add one.
@@ -153,12 +155,16 @@ impl Handout {
     }
 
     fn draft_key(&self, section: u32) -> String {
-        format!("section/{}/{section}", self.uid)
+        format!("{}{section}", self.draft_keys())
+    }
+
+    fn draft_keys(&self) -> String {
+        format!("section/{}/", self.uid)
     }
 
     fn keep_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = &self.draft else { return };
-        let (markdown, key) = (draft.editor.read(cx).lasting_text(cx), self.draft_key(draft.section));
+        let (markdown, key) = (draft.editor.read(cx).text(cx), self.draft_key(draft.section));
         if markdown == draft.base {
             return drafts::forget(&key, cx);
         }
@@ -174,12 +180,17 @@ impl Handout {
         if self.draft.is_some() || !matches!(self.sections, Some(Ok(_))) {
             return;
         }
-        // One more than there are: a section that was being added.
-        let next = self.next_section();
-        for number in 1..=next {
-            let Some(kept) = drafts::get(&self.draft_key(number), cx) else {
-                continue;
-            };
+        // One more than there are: a section that was being added. Past that, it is from a longer handout.
+        let (next, keys) = (self.next_section(), self.draft_keys());
+        let mut kept: Vec<_> = drafts::under(&keys, cx)
+            .into_iter()
+            .filter_map(|draft| Some((draft.key.strip_prefix(&keys)?.parse::<u32>().ok()?, draft)))
+            .collect();
+        kept.sort_by_key(|(number, _)| *number);
+        for (number, kept) in kept {
+            if number > next || number == next && kept.version.is_some() {
+                return self.append_draft(kept, window, cx);
+            }
             let saved = self.sections().iter().find(|shown| shown.section.section == number);
             let (base, version) = saved
                 .map_or_else(Default::default, |shown| (shown.section.markdown.clone(), shown.section.version.clone()));
@@ -194,6 +205,44 @@ impl Handout {
             self.list.scroll_to_reveal_item(at.unwrap_or(self.sections().len()));
             return ui::notify_done(if changed { s.draft_changed } else { s.draft_restored }, window, cx);
         }
+    }
+
+    /// The section `kept` was written on is gone: goes on with it as a new last one.
+    fn append_draft(&mut self, kept: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.next_section();
+        self.edit(next, kept.markdown, String::new(), None, window, cx);
+        self.keep_moved(&kept.key, window, cx);
+    }
+
+    /// Keeps the text on screen under its new number and gives up the old one.
+    fn keep_moved(&mut self, old: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_draft(window, cx);
+        if !self.unkept && self.draft.as_ref().is_some_and(|draft| self.draft_key(draft.section) != old) {
+            drafts::forget(old, cx);
+        }
+        self.list.scroll_to_reveal_item(self.sections().len());
+        ui::notify_done(strings(cx).section_moved, window, cx);
+    }
+
+    /// After a save was refused: when the handout got shorter and the open section is gone, its text becomes a new last
+    /// one. `false`: it is still there, or the new place has unsaved text of its own.
+    fn move_to_end(&mut self, now: Vec<Section>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(number) = self.draft.as_ref().map(|draft| draft.section) else {
+            return false;
+        };
+        if now.iter().any(|section| section.section == number) {
+            return false;
+        }
+        self.show_sections(Ok(now), cx);
+        let (next, old) = (self.next_section(), self.draft_key(number));
+        if next != number && drafts::get(&self.draft_key(next), cx).is_some() {
+            return false;
+        }
+        if let Some(draft) = &mut self.draft {
+            (draft.section, draft.base, draft.version) = (next, String::new(), None);
+        }
+        self.keep_moved(&old, window, cx);
+        true
     }
 
     /// The user gave the text up.
@@ -318,29 +367,37 @@ impl Handout {
         let handout = cx.entity();
         // Holds the view, so that a save goes through even while the page is left.
         cx.spawn_in(window, async move |_, cx| {
-            // A pasted image is a placeholder until its upload finishes; saving it would lose the image.
+            // A pasted image is in the text only when its upload has finished.
             while editor.read_with(cx, |editor, _| editor.uploading()) {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
             }
             let text = editor.read_with(cx, |editor, cx| editor.text(cx));
-            let result = if has_placeholder(&text) {
-                Err("刪掉「上傳中」那一行，或重新貼上圖片後再儲存。".to_owned())
-            } else {
-                let markdown = text.clone();
-                let version =
-                    handout.read_with(cx, |handout, _| handout.draft.as_ref().and_then(|draft| draft.version.clone()));
-                let request = net::send(async move {
-                    client.save_section(&course, &exam, section, &markdown, version.as_deref()).await
-                });
-                request.await.map_err(|error| error.to_string())
-            };
+            let markdown = text.clone();
+            let version =
+                handout.read_with(cx, |handout, _| handout.draft.as_ref().and_then(|draft| draft.version.clone()));
+            let request = net::send(async move {
+                let result = client.save_section(&course, &exam, section, &markdown, version.as_deref()).await;
+                let gone = match &result {
+                    Ok(Outcome::Conflict(None)) => version.is_some(),
+                    Err(error) => error.status() == Some(404),
+                    _ => false,
+                };
+                let now = if gone { client.handout(&course, &exam).await.ok() } else { None };
+                (result, now)
+            });
+            let (result, now) = request.await;
             handout
                 .update_in(cx, |handout, window, cx| {
+                    if let Some(draft) = &mut handout.draft {
+                        draft.saving = false;
+                        cx.notify();
+                    }
+                    if now.is_some_and(|now| handout.move_to_end(now, window, cx)) {
+                        return false;
+                    }
                     let Some(draft) = &mut handout.draft else {
                         return false;
                     };
-                    draft.saving = false;
-                    cx.notify();
                     match result {
                         Ok(Outcome::Conflict(current)) => {
                             handout.ask_which(text, current, close, window, cx);
@@ -565,7 +622,11 @@ impl Handout {
                 .border_color(t.hairline)
                 .px_3()
                 .py_2()
-                .child(div().flex_1().font_px(12.).quiet(cx).when(draft.saving, |note| note.child(s.saving)))
+                .child(div().flex_1().font_px(12.).quiet(cx).children(if draft.saving {
+                    Some(s.saving)
+                } else {
+                    draft.editor.read(cx).uploading().then_some(s.uploading)
+                }))
                 .child(
                     ui::ghost("cancel-section", s.cancel)
                         .small()

@@ -28,7 +28,7 @@ mod updates;
 
 use gpui_kit::{
     App, AppContext as _, Bounds, KeyBinding, TaskExt as _, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions, point, px, size,
+    WindowOptions, component::input::Redo, point, px, size,
 };
 
 use crate::{pages::reader, paths::Paths, settings::Settings, shell::Shell};
@@ -122,6 +122,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", player::Back, Some(player::CONTEXT)),
         KeyBinding::new("right", player::Forward, Some(player::CONTEXT)),
         KeyBinding::new(main!("s"), editor::Save, Some(editor::CONTEXT)),
+        // Next to the editor's own Ctrl+Y, as on the web.
+        KeyBinding::new(main!("shift-z"), Redo, Some(editor::CONTEXT)),
         KeyBinding::new(main!("s"), editor::Save, Some(reader::CONTEXT)),
         KeyBinding::new(main!("b"), editor::Bold, Some(editor::CONTEXT)),
         KeyBinding::new(main!("shift-h"), editor::Mark, Some(editor::CONTEXT)),

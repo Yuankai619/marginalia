@@ -28,7 +28,7 @@ use marginalia_client::{
     SelectionSource, Slide,
 };
 use marginalia_core::{
-    images::{ImageSource, file_url, has_placeholder},
+    images::{ImageSource, file_url},
     review::{Review, note_digest},
     strings::ZH,
     time::{VideoTime, format_time},
@@ -528,7 +528,7 @@ impl ReaderPage {
 
     fn keep_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else { return };
-        let (markdown, key) = (editing.editor.read(cx).lasting_text(cx), self.draft_key());
+        let (markdown, key) = (editing.editor.read(cx).text(cx), self.draft_key());
         if markdown == editing.base {
             return drafts::forget(&key, cx);
         }
@@ -641,7 +641,7 @@ impl ReaderPage {
         let page = cx.entity();
         // Holds the page, so that a save goes through even while the reader leaves.
         cx.spawn_in(window, async move |_, cx| {
-            // A pasted image is a placeholder until its upload finishes; saving it would lose the image.
+            // A pasted image is in the text only when its upload has finished.
             while editor.read_with(cx, |editor, _| editor.uploading()) {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
             }
@@ -649,9 +649,7 @@ impl ReaderPage {
             let (unchanged, version) = page.read_with(cx, |page, _| {
                 page.editing.as_ref().map_or((true, None), |editing| (editing.base == text, editing.version.clone()))
             });
-            let result = if has_placeholder(&text) {
-                Err(("筆記裡還有沒上傳完成的圖片", "刪掉「上傳中」那一行，或重新貼上圖片後再儲存。".to_owned()))
-            } else if unchanged {
+            let result = if unchanged {
                 // Saving marks the note as edited, and generation never overwrites it again: only save real changes.
                 Ok(None)
             } else {

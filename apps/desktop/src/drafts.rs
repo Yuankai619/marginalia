@@ -49,6 +49,17 @@ pub fn get(key: &str, cx: &App) -> Option<Draft> {
     read(&folder(cx), key)
 }
 
+/// Every draft whose key starts with `prefix`.
+pub fn under(prefix: &str, cx: &App) -> Vec<Draft> {
+    find(&folder(cx), prefix)
+}
+
+fn find(folder: &Path, prefix: &str) -> Vec<Draft> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let drafts = files.filter_map(|file| serde_json::from_slice::<Draft>(&std::fs::read(file.path()).ok()?).ok());
+    drafts.filter(|draft| draft.key.starts_with(prefix)).collect()
+}
+
 /// Whether the text is safe on disk.
 pub fn keep(draft: &Draft, cx: &App) -> bool {
     write(&folder(cx), draft).inspect_err(|error| log::error!("could not keep unsaved text: {error}")).is_ok()
@@ -73,6 +84,7 @@ mod tests {
         write(&folder, &newer).unwrap();
         assert_eq!(read(&folder, &draft.key), Some(newer));
         assert_eq!(read(&folder, "note/b/ch1/1"), None);
+        assert_eq!((find(&folder, "note/a/").len(), find(&folder, "note/b/").len()), (1, 0));
         std::fs::write(file(&folder, &draft.key), "{").unwrap();
         assert_eq!(read(&folder, &draft.key), None);
     }

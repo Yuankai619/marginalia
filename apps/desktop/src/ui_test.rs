@@ -233,6 +233,99 @@ fn text_not_saved_is_there_after_a_crash(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_image_is_one_step_whatever_is_typed_while_it_uploads(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, shell) = open(dir.path(), cx);
+    let editor = type_into_note(&mut driver, &shell, "one ");
+    let mut upload = |name: &str| {
+        let (done, request) = tokio::sync::oneshot::channel::<String>();
+        driver.act(|window, cx| {
+            editor.update(cx, |editor, cx| editor.start_upload(name.to_owned(), request, window, cx));
+        });
+        done
+    };
+    let (first, second) = (upload("a.png"), upload("b.png"));
+    let failing = upload("c.png");
+    driver.act(|window, cx| window.input("two ", cx));
+    driver.until("the text", |_, cx| editor.read(cx).text(cx).contains("one two ").then_some(()));
+
+    second.send("assets/b.png".into()).unwrap();
+    driver.until("an image", |_, cx| editor.read(cx).text(cx).contains("one ![b](assets/b.png)two ").then_some(()));
+    first.send("assets/a.png".into()).unwrap();
+    let both = "one ![a](assets/a.png)![b](assets/b.png)two ";
+    driver.until("both in order", |_, cx| editor.read(cx).text(cx).contains(both).then_some(()));
+    drop(failing);
+    driver.until("the end of the uploads", |_, cx| (!editor.read(cx).uploading()).then_some(()));
+    assert!(driver.act(|_, cx| editor.read(cx).text(cx)).contains(both), "a failed upload leaves the text alone");
+
+    for expected in ["one ![b](assets/b.png)two ", "one two "] {
+        driver.act(|window, cx| window.press("secondary-z", cx));
+        driver.until("one image less", |_, cx| editor.read(cx).text(cx).contains(expected).then_some(()));
+    }
+    driver.act(|window, cx| window.press("secondary-shift-z", cx));
+    driver.until("it again", |_, cx| editor.read(cx).text(cx).contains("one ![b](assets/b.png)two ").then_some(()));
+    driver.close();
+}
+
+#[gpui_kit::test]
+fn text_of_a_section_that_is_gone_becomes_the_last_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let exam = dir.path().join("courses/demo/exams/midterm");
+    make_course(&dir.path().join("courses"));
+    fs::create_dir_all(exam.join("handout")).unwrap();
+    fs::write(exam.join("exam.json"), r#"{"title": "期中考", "scope": {"decks": ["ch1"]}}"#).unwrap();
+    let file = |section: u32| exam.join(format!("handout/{section:03}.md"));
+    let make = |section: u32| {
+        let text =
+            format!("---\nsection: {section}\ntitle: 第 {section} 節\nstatus: generated\n---\n\n內容 {section}\n");
+        fs::write(file(section), text).unwrap();
+    };
+    (1..=3).for_each(make);
+    let handout =
+        || Route::Exam { course: "demo".into(), exam: "midterm".into(), tab: Some(crate::pages::exam::Tab::Handout) };
+    let saved = |section: u32, text: &str| fs::read_to_string(file(section)).is_ok_and(|saved| saved.contains(text));
+
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(handout(), window, cx));
+    driver.until("the handout", |window, _| window.try_find(("edit", 3usize)));
+    driver.act(|window, cx| window.click(("edit", 3usize), cx));
+    driver.until("the editor", |window, _| window.try_find("done-section"));
+    driver.act(|window, cx| window.input("mine ", cx));
+
+    // Written again meanwhile, and shorter.
+    fs::remove_file(file(3)).unwrap();
+    fs::remove_file(file(2)).unwrap();
+    driver.act(|window, cx| window.press("secondary-s", cx));
+    driver.until("the end of it", |window, _| window.try_find(("edit", 2usize)).is_none().then_some(()));
+    assert!(!file(2).exists() && !file(3).exists(), "nothing is written before the user has seen it");
+    driver.close();
+
+    // Also after the app ended: the text is kept under its new number.
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(handout(), window, cx));
+    driver.until("the editor", |window, _| window.try_find("done-section"));
+    driver.act(|window, cx| window.press("secondary-s", cx));
+    driver.until("the new last section", |_, _| saved(2, "mine").then_some(()));
+    driver.act(|window, cx| window.click("done-section", cx));
+
+    // And when it got shorter while the app was closed.
+    driver.until("the section", |window, _| window.try_find(("edit", 2usize)));
+    driver.act(|window, cx| window.click(("edit", 2usize), cx));
+    driver.until("the editor", |window, _| window.try_find("done-section"));
+    driver.act(|window, cx| window.input("again ", cx));
+    driver.close();
+    fs::remove_file(file(2)).unwrap();
+    fs::remove_file(file(1)).unwrap();
+    let (mut driver, _) = open(dir.path(), cx);
+    driver.act(|window, cx| go(handout(), window, cx));
+    driver.until("the editor", |window, _| window.try_find("done-section"));
+    driver.act(|window, cx| window.press("secondary-s", cx));
+    driver.until("the only section", |_, _| (saved(1, "mine") && saved(1, "again")).then_some(()));
+    assert_eq!(fs::read_dir(dir.path().join("data/drafts")).unwrap().count(), 0);
+    driver.close();
+}
+
+#[gpui_kit::test]
 fn deleted_slides_come_back(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (mut driver, _) = open(dir.path(), cx);

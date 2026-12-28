@@ -1,6 +1,6 @@
 //! Markdown source with a live preview, for notes and exam handouts (apps/web/src/components/notes/NoteEditor.tsx).
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{ops::Range, path::PathBuf};
 
 use gpui_kit::{
     App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, HighlightStyle,
@@ -21,7 +21,7 @@ use gpui_kit::{
 use marginalia_client::{Client, UploadFile};
 use marginalia_core::{
     edit::{self, Edit},
-    images::{ImageSource, slide_image, upload_placeholder, uploaded},
+    images::{ImageSource, slide_image, uploaded},
     note::ALERTS,
     time::{VideoTime, timestamp_label, timestamp_link},
 };
@@ -63,9 +63,11 @@ pub struct SlidePick {
     pub thumb: Option<String>,
 }
 
+/// An image on its way. It gets into the text only once it is there, in one step that undo takes back.
 struct Upload {
-    /// What the placeholder replaced.
-    original: String,
+    id: u64,
+    /// Where it goes, and what it replaces; follows the text as it changes.
+    at: Range<usize>,
     _task: Task<()>,
 }
 
@@ -75,7 +77,11 @@ pub struct NoteEditor {
     preview: Entity<Markdown>,
     /// Uploads go to the folder of this text's images.
     images: ImageSource,
-    uploads: HashMap<String, Upload>,
+    /// In the order they were added.
+    uploads: Vec<Upload>,
+    added: u64,
+    /// The text `Upload::at` is about.
+    followed: String,
     layout: Layout,
     wide: bool,
     /// Where the lecture player is; the outer `None` hides the button.
@@ -119,7 +125,9 @@ impl NoteEditor {
             marks,
             preview: cx.new(|_| preview.images(images.clone())),
             images,
-            uploads: HashMap::new(),
+            uploads: Vec::new(),
+            added: 0,
+            followed: text.to_owned(),
             layout: Layout::Split,
             wide: false,
             playback: None,
@@ -161,16 +169,6 @@ impl NoteEditor {
         self.state.read(cx).value().to_string()
     }
 
-    /// The text to keep in case the app ends: an image still uploading is the text it replaced, as the upload is gone
-    /// by then.
-    pub fn lasting_text(&self, cx: &App) -> String {
-        self.without_uploads(self.text(cx))
-    }
-
-    fn without_uploads(&self, text: String) -> String {
-        self.uploads.iter().fold(text, |text, (marker, upload)| text.replace(marker.as_str(), &upload.original))
-    }
-
     pub fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |state, cx| state.set_value(text, window, cx));
         self.changed(window, cx);
@@ -192,7 +190,19 @@ impl NoteEditor {
         }
     }
 
+    fn follow(&mut self, cx: &App) {
+        let text = self.text(cx);
+        if text != self.followed {
+            let change = edit::change(&self.followed, &text);
+            for upload in &mut self.uploads {
+                upload.at = edit::moved(&upload.at, &change);
+            }
+            self.followed = text;
+        }
+    }
+
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow(cx);
         self.mark(cx);
         cx.emit(Event::Changed);
         // Diagrams and formulas in the preview are not worth drawing for every keystroke.
@@ -240,26 +250,6 @@ impl NoteEditor {
         self.apply(|doc, selection| edit::block(doc, selection, text, select), window, cx);
     }
 
-    /// Replaces `marker` wherever it is by now, keeping the cursor where the reader has it.
-    fn replace_marker(&mut self, marker: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let doc = self.text(cx);
-        let Some(start) = doc.find(marker) else {
-            return;
-        };
-        let end = start + marker.len();
-        self.state.update(cx, |state, cx| {
-            let moved = |at: usize| match at {
-                at if at >= end => at - marker.len() + text.len(),
-                at if at > start => start + text.len(),
-                at => at,
-            };
-            let selection = state.selected_range();
-            state.set_selected_range(start..end, cx);
-            state.replace(text.to_owned(), window, cx);
-            state.set_selected_range(moved(selection.start)..moved(selection.end), cx);
-        });
-    }
-
     fn upload(&mut self, files: Vec<UploadFile>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = session::client(cx) else {
             return;
@@ -272,34 +262,81 @@ impl NoteEditor {
                 ui::notify_error("只能插入 png、jpg、webp 或 svg 圖片", &name, window, cx);
                 continue;
             }
-            let marker = upload_placeholder(&name);
-            let original = self.without_uploads(self.state.read(cx).selected_value().to_string());
-            self.apply(|_, selection| edit::insert(selection, marker.clone()), window, cx);
-            let request = net::send(send_image(client.clone(), self.images.clone(), file));
-            let task = cx.spawn_in(window, {
-                let marker = marker.clone();
-                async move |editor, cx| {
-                    let result = request.await;
-                    let _ = editor.update_in(cx, |editor, window, cx| {
-                        let Some(upload) = editor.uploads.remove(&marker) else {
-                            return;
-                        };
-                        match result {
-                            Ok(path) => editor.replace_marker(&marker, &uploaded(&name, &path).0, window, cx),
-                            Err(error) => {
-                                editor.replace_marker(&marker, &upload.original, window, cx);
-                                ui::notify_error("圖片上傳失敗", error, window, cx);
-                            }
-                        }
-                        cx.emit(Event::Changed);
-                        cx.notify();
-                    });
-                }
-            });
-            self.uploads.insert(marker, Upload { original, _task: task });
+            self.start_upload(name, net::send(send_image(client.clone(), self.images.clone(), file)), window, cx);
         }
-        cx.emit(Event::Changed);
+    }
+
+    /// Puts the image `request` resolves to where the cursor is now, however long that takes.
+    pub(crate) fn start_upload<E: std::fmt::Display + 'static>(
+        &mut self,
+        name: String,
+        request: impl Future<Output = Result<String, E>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow(cx);
+        self.added += 1;
+        let id = self.added;
+        // What is typed meanwhile goes behind the image, and does not replace what the image will.
+        let at = self.state.update(cx, |state, cx| {
+            let selected = state.selected_range();
+            state.set_selected_range(selected.end..selected.end, cx);
+            selected
+        });
+        let task = cx.spawn_in(window, async move |editor, cx| {
+            let result = request.await;
+            // Changing the text would end what an input method is composing.
+            while editor.read_with(cx, |editor, cx| editor.state.read(cx).is_composing()).unwrap_or(false) {
+                cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+            }
+            let _ = editor.update_in(cx, |editor, window, cx| {
+                editor.follow(cx);
+                match result {
+                    Ok(path) => editor.place(id, uploaded(&name, &path), window, cx),
+                    Err(error) => ui::notify_error("圖片上傳失敗", error, window, cx),
+                }
+                editor.uploads.retain(|upload| upload.id != id);
+                cx.emit(Event::Changed);
+                cx.notify();
+            });
+        });
+        self.uploads.push(Upload { id, at, _task: task });
         cx.notify();
+    }
+
+    /// Writes the image of upload `id`. Its caption is selected to be typed over, unless the user went on elsewhere.
+    fn place(&mut self, id: u64, image: (String, Range<usize>), window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.uploads.iter().find(|upload| upload.id == id).map(|upload| upload.at.clone()) else {
+            return;
+        };
+        let (text, caption) = image;
+        let change = (at.clone(), text.len());
+        for upload in &mut self.uploads {
+            upload.at = if upload.id > id && upload.at == (at.start..at.start) {
+                let behind = at.start + text.len();
+                behind..behind
+            } else {
+                edit::moved(&upload.at, &change)
+            };
+        }
+        let last = self.uploads.len() == 1;
+        self.state.update(cx, |state, cx| {
+            let selection = state.selected_range();
+            let behind = |offset: usize| match offset {
+                offset if offset >= at.end => offset - at.len() + text.len(),
+                offset if offset > at.start => at.start + text.len(),
+                offset => offset,
+            };
+            let select = if last && selection == (at.end..at.end) {
+                at.start + caption.start..at.start + caption.end
+            } else {
+                behind(selection.start)..behind(selection.end)
+            };
+            state.set_selected_range(at, cx);
+            state.replace(text, window, cx);
+            state.set_selected_range(select, cx);
+        });
+        self.followed = self.text(cx);
     }
 
     fn paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
