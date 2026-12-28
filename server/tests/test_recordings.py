@@ -393,6 +393,14 @@ def test_traditional_text_is_unchanged(text):
         ("请比对于老师和范老师的答案", "請比對于老師和范老師的答案"),
         ("他核对于老师的名单，也反对于医生", "他核對于老師的名單，也反對于醫生"),
         ("先演示范同学的程序，尤其余老师那份", "先演示范同學的程序，尤其余老師那份"),
+        ("这是针对于老师的问题", "這是針對于老師的問題"),
+        # When either reading is possible, the common word wins.
+        ("学校对于老师的要求", "學校對於老師的要求"),
+        ("調查对于老师很有帮助", "調查對於老師很有幫助"),
+        ("分配对于同学很重要，这方面对于老师也是", "分配對於同學很重要，這方面對於老師也是"),
+        ("已经由于医生请假，这件事由于老师反对", "已經由於醫生請假，這件事由於老師反對"),
+        ("大家属于同学，今年终于老师来了", "大家屬於同學，今年終於老師來了"),
+        ("学校规范老师，也无法规范同学", "學校規範老師，也無法規範同學"),
         # Mixed scripts: a simplified title is enough evidence.
         (
             "醫院通知，由于医生请假，今天停诊",
@@ -739,7 +747,10 @@ def test_removing_a_library_sample_keeps_the_recording_label(suggested, confirme
     assert "undoConfirmation" not in speaker and "sampleId" not in speaker
 
 
-def test_manual_label_without_a_sample_id_is_not_saved(completed, monkeypatch):
+@pytest.mark.parametrize("old_library", [False, True])
+def test_manual_label_without_a_sample_id_is_not_saved(
+    completed, monkeypatch, old_library
+):
     """Development versions before sample ids wrote these labels."""
     c, path, record, _ = completed
     body = {"name": "王老師", "enroll": True}
@@ -750,14 +761,19 @@ def test_manual_label_without_a_sample_id_is_not_saved(completed, monkeypatch):
     data = read_json(file)
     del data["speakers"][0]["sampleId"]
     write_json(file, data)
-    before = file.read_bytes()
+    if old_library:
+        entries = library.read()
+        del entries[pid]["sampleInfo"]
+        library.write(entries)
+    saved = store.private("voiceprints.json")
+    before = file.read_bytes(), saved.read_bytes()
 
     with monkeypatch.context() as m:
         m.setattr(analyze, "samples", lambda *_: pytest.fail("read the recording"))
         speaker = c.get(f"{path}/result").json()["speakers"][0]
     assert speaker["name"] == "王老師" and speaker["match"] == "manual"
     assert speaker["voiceprint"] is None and speaker["canEnroll"]
-    assert file.read_bytes() == before
+    assert (file.read_bytes(), saved.read_bytes()) == before
     assert len(c.get(f"/api/voiceprints/{pid}/samples").json()) == 1
 
     body["addTo"] = pid

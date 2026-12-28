@@ -1058,8 +1058,8 @@ Whisper keeps its existing model setting and cache.
   For a simplified segment with no traditional-only characters, apply s2tw to the
   whole segment so phrases such as 然后, 后面 and 里面 also convert. Protect common
   surnames before titles (余教授, 范老師) and after 姓, unless the character ends a
-  common word (对于老师 → 對於老師, 示范同学 → 示範同學) and not the next one
-  (比对于老师, 展示范同学). In mixed-script segments change
+  common word (对于老师 → 對於老師, 示范同学 → 示範同學). The common word wins
+  unless the preceding verb clearly takes its first character (比对于老师, 展示范同学). In mixed-script segments change
   only marked characters and dictionary phrases containing one (会后 → 會後).
   Use the same conversion for word labels. Segments made only of shared spellings
   can remain ambiguous. Rare names or historical variants can still be misread. Word times are
