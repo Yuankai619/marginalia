@@ -86,7 +86,28 @@ jobs:
         with:
           name: reader
           path: apps/web/dist-reader
-      - run: cargo build --release --locked -p marginalia-desktop -p marginalia-update
+      # Packing again does not build again. A release is always built.
+      - id: programs
+        if: github.ref_type != 'tag'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            target/release/marginalia
+            target/release/marginalia-updater
+            target/release/marginalia.exe
+            target/release/marginalia-updater.exe
+          key: programs-${{ matrix.os }}-${{ vars.MARGINALIA_UPDATE_KEY }}-${{ hashFiles('Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'crates/**', 'apps/desktop/**', '!apps/desktop/release/**') }}
+      - if: steps.programs.outputs.cache-hit != 'true'
+        run: cargo build --release --locked -p marginalia-desktop -p marginalia-update
+      - if: github.ref_type != 'tag' && steps.programs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            target/release/marginalia
+            target/release/marginalia-updater
+            target/release/marginalia.exe
+            target/release/marginalia-updater.exe
+          key: ${{ steps.programs.outputs.cache-primary-key }}
       - name: Load the macOS certificate
         if: runner.os == 'macOS'
         env:

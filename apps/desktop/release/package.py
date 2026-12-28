@@ -76,11 +76,23 @@ def pack_backend(backend: Path) -> None:
         shutil.rmtree(path, ignore_errors=True) if path.is_dir() else path.unlink(missing_ok=True)
     # The app forbids writing bytecode into the installed folder, so it has to be there already. Unchecked: unpacking
     # may change the files' times.
+    if WINDOWS:
+        # pywin32 is found through its .pth file, which Python only reads in a site folder: PYTHONPATH is not enough.
+        (library / "site-packages/marginalia.pth").write_text(
+            'import site, sys; site.addsitedir(sys.prefix + "/../packages")\n', "utf-8")
     run(interpreter, "-I", "-m", "compileall", "-q", "-j", "0", "--invalidation-mode", "unchecked-hash",
         library, packages, stdout=subprocess.DEVNULL)
     # On a computer with nothing installed the backend still has to start.
     environment = {**os.environ, "PYTHONPATH": str(packages), "PYTHONDONTWRITEBYTECODE": "1", "PATH": ""}
-    run(interpreter, "-s", "-c", SMOKE_TEST, env=environment, cwd=backend)
+    run(interpreter, "-P", "-s", "-c", SMOKE_TEST, env=environment, cwd=backend)
+    # The way the app starts it (crates/marginalia-backend); it ends as its stdin does.
+    with tempfile.TemporaryDirectory() as courses:
+        started = run(interpreter, "-P", "-s", "-u", "-m", "marginalia", "desktop", cwd=backend, timeout=120,
+                      env={**environment, "MARGINALIA_COURSES": courses}, input=json.dumps({"token": "t" * 32}) + "\n",
+                      stdout=subprocess.PIPE, text=True).stdout
+    if '"port"' not in started:
+        raise SystemExit(f"the backend did not start: {started}")
+    print("the backend starts")
 
 
 def notices() -> str:
