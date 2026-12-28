@@ -70,6 +70,8 @@ def durable(path: Path, data: bytes) -> None:
 
 
 def sync_dir(path: Path) -> None:
+    if os.name != "posix":  # Windows cannot open a directory, and NTFS journals its entries
+        return
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
@@ -115,6 +117,19 @@ def active(record: dict) -> bool:
     except FileNotFoundError:
         raise HTTPException(404, "找不到錄製紀錄") from None
     return time.time() - modified < lease
+
+
+def unfinished() -> str | None:
+    """Says so while any recording is neither finished nor discarded, also when nothing has come in for long: the device
+    may be offline and send the rest at any moment."""
+    for path in private().glob("*/session.json"):
+        try:
+            record = load(path.parent.name)
+            if record["state"] == "recording":
+                return "還有錄製沒有結束"
+        except (HTTPException, OSError):  # damaged or just discarded: nobody is writing to it
+            continue
+    return None
 
 
 def original(record: dict) -> dict | None:

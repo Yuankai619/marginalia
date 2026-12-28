@@ -11,7 +11,7 @@ from pathlib import Path
 import av
 from fastapi import HTTPException
 
-from .. import activity, config, media
+from .. import activity, config, media, programs
 from ..store import Course, atomic_output, read_json, unlink_output, write_json
 from . import store
 
@@ -42,11 +42,13 @@ def remux(record: dict, output: Path) -> None:
     # A seekable file descriptor lets the muxer write duration and cues.
     with atomic_output(output) as dest:
         fd = dest.fileno()
+        posix = os.name == "posix"
         with subprocess.Popen(
-            [*cmd, "-y", f"/dev/fd/{fd}"],
+            [*cmd, "-y", f"/dev/fd/{fd}" if posix else dest.name],
             stdin=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            pass_fds=(fd,),
+            cwd=programs.CWD,
+            pass_fds=(fd,) if posix else (),
         ) as process:
             with process.stdin as pipe:
                 for index in range(record["nextChunk"]):
@@ -119,7 +121,7 @@ def publish(course: Course, record: dict) -> str:
         elif dest.is_symlink() or not dest.samefile(staged):
             raise ValueError("Recording file already exists")
         store.sync_dir(course.materials)
-        source = str(dest.relative_to(course.dir))
+        source = dest.relative_to(course.dir).as_posix()
         fingerprint = course.fingerprint({"source": source})
         store.persist(store.private(rid, "source.json"), fingerprint)
         register(
@@ -310,7 +312,7 @@ def delete(record):
     linked = staged.exists() and media_path.exists() and staged.samefile(media_path)
     if record["video"] or linked:
         entry = course.video(vid)
-        relative = str(media_path.relative_to(course.dir))
+        relative = media_path.relative_to(course.dir).as_posix()
         expected = read_json(store.private(rid, "source.json"))
         if not expected:
             expected = read_json(store.private(rid, "result.json"), {}).get(

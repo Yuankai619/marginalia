@@ -9,6 +9,7 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import threading
 import uuid
 from contextlib import aclosing, asynccontextmanager
@@ -20,6 +21,7 @@ from urllib.parse import unquote, urlsplit
 import yaml
 from anyio import CancelScope
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -32,6 +34,7 @@ from . import (
     export,
     ingest,
     library,
+    names,
     note_assets,
     site_export,
     trash,
@@ -45,6 +48,7 @@ from .llm.accounts import accounts
 from .notes import notefile
 from .recordings import library as recording_library
 from .recordings import routes as recording_routes
+from .recordings import store as recording_store
 from .store import (
     Course,
     exclusive_output,
@@ -116,8 +120,9 @@ def _version(markdown: str) -> str:
 def _conflict(exc: notefile.Conflict) -> JSONResponse:
     meta, markdown = exc.current or ({}, "")
     return JSONResponse(
-        {"detail": "這份內容在別的地方改過了", "current": {"markdown": markdown, "meta": meta, "version": _version(markdown)}
-         if exc.current else None},
+        # The front matter may hold what JSON cannot, such as an unquoted date.
+        jsonable_encoder({"detail": "這份內容在別的地方改過了", "current": {
+            "markdown": markdown, "meta": meta, "version": _version(markdown)} if exc.current else None}),
         status_code=409,
     )  # fmt: skip
 
@@ -246,7 +251,42 @@ class ChatResponse(StreamingResponse):
                 await self.body_iterator.aclose()
 
 
-def create_app(job_runner: JobRunner = runner) -> FastAPI:
+class RequireToken:
+    """Refuse every HTTP request that lacks `Authorization: Bearer <token>` before anything reads its body."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self.expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "lifespan":
+            given = dict(scope["headers"]).get(b"authorization", b"")
+            if scope["type"] != "http" or not secrets.compare_digest(given, self.expected):
+                response = JSONResponse({"detail": "未授權"}, status_code=401)
+                return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
+def _add_pause(app: FastAPI, jobs: JobRunner) -> None:
+    """The desktop app asks for this before an update ends the backend: either nothing is going on and nothing new
+    starts from here on, or it is told what is and the update waits."""
+
+    @app.post("/api/desktop/pause", status_code=204)
+    async def pause():
+        activity.pause()  # first, so that nothing slips in between the checks
+        try:
+            if work := jobs.busy() or recording_store.unfinished():
+                raise activity.Busy(f"{work}，完成後才能更新")
+        except BaseException:
+            activity.resume()
+            raise
+
+    @app.delete("/api/desktop/pause", status_code=204)
+    async def resume():
+        activity.resume()
+
+
+def create_app(job_runner: JobRunner = runner, token: str | None = None) -> FastAPI:
     app = FastAPI(title="Marginalia local API", lifespan=_lifespan)
     allowed_origins = {
         value.strip()
@@ -337,6 +377,9 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
         log.error("request failed", exc_info=exc)
         return JSONResponse({"detail": DISK_FULL if full else "讀寫檔案時發生錯誤，請再試一次"}, status_code=507 if full else 500)
 
+    if token is not None:  # added last, so it runs before every other middleware
+        app.add_middleware(RequireToken, token=token)
+        _add_pause(app, job_runner)
     app.state.jobs = job_runner
     app.include_router(exam_routes.router(_course))
     app.include_router(library.router(_course))
@@ -460,15 +503,9 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
         uploads = [*(files or []), *(bracket_files or [])]
         if not uploads:
             raise _error(422, "沒有選擇檔案")
-        parts = Path(folder or "").parts
-        if (
-            any(part in {"", ".", ".."} for part in parts)
-            or Path(folder or "").is_absolute()
-        ):
-            raise _error(422, "資料夾路徑不正確")
         materials = course.materials
-        target = materials.joinpath(*parts)
         try:
+            target = materials / names.relative(folder or "")
             confined(target, materials)
         except ValueError as exc:
             raise _error(422, "資料夾路徑不正確") from exc
@@ -491,7 +528,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
             while True:
                 try:
                     confined(destination, materials)
-                    if str(destination.relative_to(course.dir)) in reserved:
+                    if destination.relative_to(course.dir).as_posix() in reserved:
                         raise FileExistsError(destination)
                     if destination.is_file() and await asyncio.to_thread(_same_file, upload_file, destination):
                         unchanged.append(raw_name)  # sending it again (say, after a lost answer) adds nothing
@@ -511,7 +548,7 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
                     raise _error(422, "檔案路徑不正確") from exc
             if destination is None:
                 continue
-            saved.append(str(destination.relative_to(course.dir)))
+            saved.append(destination.relative_to(course.dir).as_posix())
             titles[saved[-1]] = Path(raw_name).stem  # the file on disk is a slug; show the name the user gave it
         result = {"saved": saved, "rejected": rejected, "unchanged": unchanged}
         try:
@@ -670,15 +707,11 @@ def create_app(job_runner: JobRunner = runner) -> FastAPI:
             if file.suffix.lower() in {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".m4a"}
             else FileResponse(
                 file,
-                headers={
-                    **headers,
-                    **(
-                        {"Content-Disposition": f'attachment; filename="{file.name}"'}
-                        if file.suffix.lower()
-                        in {".htm", ".html", ".mjs", ".js", ".svg", ".xhtml", ".xml"}
-                        else {}
-                    ),
-                },
+                headers=headers,
+                # Browsers download these instead of opening them. Starlette encodes names outside Latin-1.
+                filename=file.name
+                if file.suffix.lower() in {".htm", ".html", ".mjs", ".js", ".svg", ".xhtml", ".xml"}
+                else None,
             )
         )
 

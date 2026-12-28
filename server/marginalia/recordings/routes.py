@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Path, Request, Response
@@ -89,7 +89,7 @@ def router(jobs) -> APIRouter:
 
     @api.post("/recordings")
     def create(body: Create, x_recording_writer: Annotated[str, Header()]):
-        with activity.hold(body.course) if body.course else nullcontext(), store.lock:
+        with activity.hold(body.course or ".recordings", activity.RECORD), store.lock:
             return store.describe(
                 store.create(
                     body.course,
@@ -135,13 +135,15 @@ def router(jobs) -> APIRouter:
         if not data:
             raise HTTPException(422, "錄製分段不能是空的")
         try:
-            return await asyncio.to_thread(
-                store.append,
-                rid,
-                index,
-                data,
-                request.headers.get("X-Recording-Writer"),
-            )
+            # Not under its course's name: deleting that course has its own check for recordings.
+            with activity.hold(".recordings", activity.RECORD):
+                return await asyncio.to_thread(
+                    store.append,
+                    rid,
+                    index,
+                    data,
+                    request.headers.get("X-Recording-Writer"),
+                )
         except OSError as exc:
             raise HTTPException(507, "分段寫入失敗，請檢查磁碟空間") from exc
 

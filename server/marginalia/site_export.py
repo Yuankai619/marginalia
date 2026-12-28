@@ -27,9 +27,15 @@ from pydantic import (
     field_validator,
 )
 
-from . import config, export, reader
+from . import config, export, programs, reader
 from .errors import JobError
-from .store import Course, atomic_output, read_json, unlink_output, write_json
+from .store import (
+    Course,
+    atomic_output,
+    read_json,
+    unlink_output,
+    write_json,
+)
 
 Progress = Callable[[float, str], None]
 log = logging.getLogger(__name__)
@@ -107,18 +113,22 @@ def _current(course: Course, record: dict) -> bool:
 
 
 def _build_reader(out: Path, base: str, progress: Progress) -> None:
-    if reader.install(out, base):  # the container image has no Node.js
-        return
+    try:
+        if reader.install(out, base):
+            return
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        log.error("reader refused: %s", exc)
+        raise JobError("這個版本附的網站檔案不完整或被改過，請重新安裝 Marginalia 後再試") from exc
     web = config.ROOT / "apps" / "web"
     vite = web / "node_modules" / "vite" / "bin" / "vite.js"
-    node = shutil.which("node")
+    node = programs.find("node")
     if not node or not vite.is_file():
         raise JobError("這台電腦缺少產生網站要用的元件（Node.js 或前端套件），請重新安裝 Marginalia 後再試")
     env = {**os.environ, "VITE_MARGINALIA_MODE": "static", "VITE_BASE_PATH": base}
-    with tempfile.TemporaryFile() as log:
+    with tempfile.TemporaryFile() as output:
         build = subprocess.Popen(
             [node, str(vite), "build", "--outDir", str(out), "--emptyOutDir", "--logLevel", "error"],
-            cwd=web, env=env, stdout=log, stderr=log,
+            cwd=web, env=env, stdout=output, stderr=output,
         )  # fmt: skip
         try:
             while build.poll() is None:
@@ -132,8 +142,8 @@ def _build_reader(out: Path, base: str, progress: Progress) -> None:
                 build.kill()
                 build.wait()
         if build.returncode:
-            log.seek(0)
-            raise RuntimeError(f"vite build failed: {log.read()[-2000:].decode(errors='replace')}")
+            output.seek(0)
+            raise RuntimeError(f"vite build failed: {output.read()[-2000:].decode(errors='replace')}")
 
 
 def build_site(course: Course, job: str, options: dict | None = None, progress: Progress = lambda f, m: None) -> Path:
@@ -145,7 +155,9 @@ def build_site(course: Course, job: str, options: dict | None = None, progress: 
     exclude = chosen.exclude.model_dump()
     # Outside the courses folder: export refuses to write into its own source.
     with tempfile.TemporaryDirectory(prefix="marginalia-export-") as tmp:
-        frozen, site = Path(tmp) / "frozen", Path(tmp) / "site"
+        # Its real path: on macOS $TMPDIR is behind a link, and writing through one is refused.
+        private = Path(tmp).resolve()
+        frozen, site = private / "frozen", private / "site"
         frozen.mkdir()
         progress(0.02, "整理筆記和投影片")
         try:

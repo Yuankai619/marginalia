@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from . import config
+from . import config, programs
 from .errors import JobError
 from .store import Course, slide_name, write_json
 
@@ -19,15 +19,15 @@ def _to_pdf(src: Path, out_dir: Path) -> Path:
         dst = out_dir / "deck.pdf"
         shutil.copyfile(src, dst)
         return dst
-    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    soffice = programs.find("soffice", "libreoffice")
     if not soffice:
         raise JobError("這台電腦沒有安裝 LibreOffice，沒辦法轉換 PowerPoint。請安裝 LibreOffice，或先把簡報另存成 PDF 再上傳")
     with tempfile.TemporaryDirectory() as tmp:
         # private profile so this never collides with a LibreOffice the user has open
         profile = Path(tmp) / "profile"
         subprocess.run(
-            [soffice, f"-env:UserInstallation=file://{profile}", "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src)],
-            check=True, capture_output=True, timeout=600,
+            [soffice, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src)],
+            check=True, capture_output=True, timeout=600, cwd=programs.CWD,
         )
         pdfs = list(Path(tmp).glob("*.pdf"))
         if not pdfs:
@@ -37,8 +37,14 @@ def _to_pdf(src: Path, out_dir: Path) -> Path:
         return dst
 
 
+def _poppler(name: str) -> str:
+    if found := programs.find(name):
+        return found
+    raise JobError("這台電腦沒有安裝 Poppler，沒辦法讀取 PDF。請安裝 Poppler 後再試")
+
+
 def _pdf_pages(pdf: Path) -> int:
-    out = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run([_poppler("pdfinfo"), str(pdf)], capture_output=True, text=True, check=True, cwd=programs.CWD).stdout
     for line in out.splitlines():
         if line.startswith("Pages:"):
             return int(line.split()[1])
@@ -47,10 +53,11 @@ def _pdf_pages(pdf: Path) -> int:
 
 def _pdf_text(pdf: Path, page: int) -> str:
     r = subprocess.run(
-        ["pdftotext", "-f", str(page), "-l", str(page), "-layout", str(pdf), "-"],
+        [_poppler("pdftotext"), "-f", str(page), "-l", str(page), "-layout", str(pdf), "-"],
         check=False,
         capture_output=True,
         text=True,
+        cwd=programs.CWD,
     )
     return r.stdout.strip()
 
@@ -124,8 +131,8 @@ def render_deck(course: Course, deck_id: str, progress=lambda f, m: None) -> lis
     progress(0.3, f"產生 {n} 張投影片圖片")
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(
-            ["pdftoppm", "-png", "-scale-to-x", str(config.SLIDE_WIDTH), "-scale-to-y", "-1", str(pdf), f"{tmp}/p"],
-            check=True,
+            [_poppler("pdftoppm"), "-png", "-scale-to-x", str(config.SLIDE_WIDTH), "-scale-to-y", "-1", str(pdf), f"{tmp}/p"],
+            check=True, cwd=programs.CWD,
         )
         pngs = sorted(Path(tmp).glob("p-*.png"), key=lambda p: int(p.stem.split("-")[-1]))
         for i, png in enumerate(pngs, 1):

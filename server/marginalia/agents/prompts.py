@@ -2,7 +2,7 @@
 
 The prompt carries a text outline of every deck in the course so the agent can connect the current slide to the
 rest of the course, plus everything about the slide the user is on: its text, the teacher's transcript, the current
-note and the image path (the agent reads it with the Read tool, its cwd being the course dir).
+note and the image path (the agent reads it with the Read tool, from the course dir that chat.py names).
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ ROLE = """你是這門課的助教，在學生讀投影片和筆記時陪他學�
 - 版面跟筆記一樣：列點、編號步驟、表格；講流程或架構時可以畫 mermaid 圖（節點文字加雙引號，5–12 個節點）；
   真正要記的一句用 ==highlight==；新名詞第一次出現用 **粗體** 加一句白話解釋。
 - 逐字稿是語音辨識結果，有錯字；依投影片判斷老師實際說的詞。
-- 課程資料都在目前的工作目錄：`generated/decks/<deck>/slides/NNN.webp` 是投影片圖片，`notes/<deck>/NNN.md` 是筆記，
+- 課程資料夾裡：`generated/decks/<deck>/slides/NNN.webp` 是投影片圖片，`notes/<deck>/NNN.md` 是筆記，
   `generated/videos/<video>/transcript.json` 是逐字稿。需要時用 Read／Grep 去看，不要憑印象回答課程內容。
 - 不知道或資料裡沒有的就說沒有，不要編。"""
 

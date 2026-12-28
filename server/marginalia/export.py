@@ -22,9 +22,9 @@ from .notes import notefile
 from .notes.video_links import has_video_links
 from .store import (
     Course,
-    _directory_fd,
     atomic_output,
     list_courses,
+    read_pinned,
     slide_name,
     validate_id,
 )
@@ -112,7 +112,8 @@ class Output:
         if self.out is not None:
             with atomic_output(self.out / relative, root=self.out) as output:
                 output.write(payload)
-                os.fchmod(output.fileno(), 0o644)
+                if os.name == "posix":
+                    os.fchmod(output.fileno(), 0o644)
 
     def clear(self) -> None:
         for folder in {Path(*Path(name).parts[:2]) for name in self.files} if self.out else ():
@@ -139,13 +140,7 @@ class Published:
 def _read(course: Course, *parts: str) -> bytes | None:
     # Pin the input parents too: a symlink must never turn a published image into a private file.
     path = config.COURSES_DIR.absolute().joinpath(course.id, *parts)
-    try:
-        with _directory_fd(path.parent, create=False) as directory:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-            with os.fdopen(fd, "rb") as source:
-                return source.read()
-    except FileNotFoundError:
-        return None
+    return read_pinned(path)
 
 
 def _json(course: Course, *parts: str, default=None):

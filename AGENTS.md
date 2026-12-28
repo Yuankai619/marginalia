@@ -37,6 +37,7 @@ worktree). Point a worktree at it with `MARGINALIA_COURSES=<main checkout>/cours
 ```
 pnpm check                         # web checks, product site lint and build
 cd server && uv run ruff check . && uv run pytest -q
+cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked   # after Rust changes; the backend tests need `uv sync`
 ```
 
 For changes to the product site or its README links, also run the browser checks:

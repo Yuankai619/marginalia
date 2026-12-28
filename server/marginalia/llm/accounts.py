@@ -10,6 +10,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from .. import programs
+
 
 def _masked_email(token: str) -> str | None:
     try:
@@ -33,10 +35,11 @@ def _claude() -> dict[str, Any]:
         from .claude import _env
 
         result = subprocess.run(
-            ["claude", "auth", "status", "--json"],
+            [programs.find("claude") or "", "auth", "status", "--json"],
             capture_output=True,
             text=True,
             timeout=5,
+            cwd=programs.CWD,
             check=False,
             env={**os.environ, **_env()},
         )
@@ -52,7 +55,7 @@ def _claude() -> dict[str, Any]:
             and data.get("apiProvider", "firstParty") == "firstParty"
         )
         plan = data.get("plan") or data.get("subscriptionType")
-    except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         pass
     return {
         "id": "claude",

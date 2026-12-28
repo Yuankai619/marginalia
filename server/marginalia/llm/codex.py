@@ -15,9 +15,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import tempfile
 from pathlib import Path
+
+from .. import programs
 
 NO_TOOLS = (
     "shell_tool", "unified_exec", "code_mode_host", "code_mode", "view_image", "browser_use", "browser_use_external",
@@ -46,7 +47,7 @@ def account_home(account: str) -> Path:
 
 def login_problem(codex_home: Path | None = None) -> str | None:
     """Why this CODEX_HOME can't be used, or None when it holds a ChatGPT subscription login."""
-    if shutil.which("codex") is None:
+    if programs.find("codex") is None:
         return "找不到 codex 指令"
     try:
         auth = json.loads((_home(codex_home) / "auth.json").read_text("utf-8"))
@@ -87,7 +88,7 @@ def tool_names(prompt_input: list) -> list[str]:
 
 def executable() -> tuple[str, tuple]:
     """The codex binary PATH resolves to, followed through links, and its file identity."""
-    found = shutil.which("codex")
+    found = programs.find("codex")
     if found is None:
         raise RuntimeError("找不到 codex 指令")
     real = os.path.realpath(found)
@@ -158,6 +159,7 @@ async def complete(
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            cwd=tmp,
             env=_env(codex_home),
         )
         try:

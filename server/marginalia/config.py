@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-ROOT = Path(os.environ.get("MARGINALIA_ROOT", Path(__file__).resolve().parents[2]))
-COURSES_DIR = Path(os.environ.get("MARGINALIA_COURSES", ROOT / "courses"))
+# Absolute from the start: programs are run with another working directory.
+ROOT = Path(os.path.abspath(os.environ.get("MARGINALIA_ROOT", Path(__file__).resolve().parents[2])))
+COURSES_DIR = Path(os.path.abspath(os.environ.get("MARGINALIA_COURSES", ROOT / "courses")))
 
 # Folder names inside a course
 MATERIALS = "materials"  # raw drops: pptx / pdf / mp4 / zip

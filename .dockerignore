@@ -3,6 +3,7 @@
 !pnpm-lock.yaml
 !pnpm-workspace.yaml
 !apps/web
+!scripts/list-files.mjs
 !server/marginalia
 !server/pyproject.toml
 !server/uv.lock
