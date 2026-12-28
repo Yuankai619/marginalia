@@ -1,16 +1,24 @@
 import "./differences";
-import { lazy, StrictMode, Suspense, useSyncExternalStore } from "react";
+import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { LoadingState } from "@/components/ui/states";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { applyTheme } from "@/lib/theme";
 import { asks } from "./course";
-import { resetData } from "./data";
-import { resetRecordings } from "./recordings";
-import { jump, Params, useAddress } from "./router";
-import { clearStorage, setAway, storage } from "./setup";
-import { Toaster, toast } from "./toast";
-import { actor, fill, helpers, Stopped, scenes } from "./tour";
+import { limit } from "./limits";
+import { address, jump, Params, useAddress } from "./router";
+import { hold, storage } from "./setup";
+import { Toaster } from "./toast";
+import {
+  actor,
+  fill,
+  helpers,
+  panes,
+  reader,
+  Stopped,
+  scenes,
+  visible,
+} from "./tour";
 import "./demo.css";
 
 const Reader = lazy(() =>
@@ -38,30 +46,13 @@ const routes = [
   [/^\/c\/(?<courseId>[^/]+)\/exam\/(?<examId>[^/]+)(\/(?<tab>\w+))?$/, Exam],
 ] as const;
 
-// A new number throws the app away and starts it again.
-let run = 0;
-const listeners = new Set<() => void>();
-const restart = () => {
-  run++;
-  for (const notify of listeners) notify();
-};
-const useRun = () =>
-  useSyncExternalStore(
-    (notify) => {
-      listeners.add(notify);
-      return () => listeners.delete(notify);
-    },
-    () => run,
-  );
-
 function App() {
-  const key = useRun();
   const [path] = useAddress().split(/[?#]/);
   for (const [pattern, Page] of routes) {
     const match = pattern.exec(path);
     if (match)
       return (
-        <Params key={key} value={{ ...match.groups }}>
+        <Params value={{ ...match.groups }}>
           <Suspense fallback={<LoadingState className="h-dvh" />}>
             <Page />
           </Suspense>
@@ -69,13 +60,14 @@ function App() {
       );
   }
   return (
-    <Suspense key={key} fallback={<LoadingState className="h-dvh" />}>
+    <Suspense fallback={<LoadingState className="h-dvh" />}>
       <Courses />
     </Suspense>
   );
 }
 
 const root = document.getElementById("root") as HTMLElement;
+limit(document.body);
 const hand = document.createElement("div");
 hand.id = "hand";
 hand.hidden = true;
@@ -87,10 +79,19 @@ document.body.append(hand);
 const tell = (type: string, detail: object = {}) =>
   parent.postMessage({ demo: type, ...detail }, location.origin);
 
-let signal = { stopped: true, paused: false };
+// A part of the app that does not arrive leaves a hole nobody can use; the landing page then offers to try again.
+addEventListener("vite:preloadError", () => tell("failed"));
+
+let signal = { stopped: true };
 function halt() {
   signal.stopped = true;
   hand.hidden = true;
+}
+/** Stops what the demo was doing by itself and starts the next thing. */
+function begin() {
+  halt();
+  signal = { stopped: false };
+  return actor(signal, hand);
 }
 
 /** Someone took over: the tour ends where it is. */
@@ -115,32 +116,42 @@ addEventListener(
   { capture: true, passive: true },
 );
 
-async function open(id: string, tour: boolean) {
-  const scene = scenes[id];
-  if (!scene) return;
+const query = new URLSearchParams(location.search);
+const id = query.get("scene") ?? "";
+const scene = scenes[id] ?? scenes.read;
+
+/** Everything starts from a fresh page: the landing page loads this one again for another scene or to start over. */
+async function open() {
+  const { find } = begin();
+  await scene.prepare?.(find);
+  await find(...scene.ready);
   halt();
-  signal = { stopped: false, paused: false };
+  tell("open");
+  offer();
+}
+
+async function tour(wait: boolean) {
+  const act = begin();
   const mine = signal;
-  toast.dismiss();
-  resetData();
-  resetRecordings();
-  clearStorage();
-  jump(scene.open());
-  restart();
-  const stage = actor(mine, hand, false);
   try {
-    // The page before it is still there until the next frame or so.
-    await stage.wait(100);
-    await scene.prepare?.(stage.find);
-    tell("open", { scene: id });
-    if (!tour || !scene.tour) return;
-    await scene.tour(actor(mine, hand), (step) => tell("step", { step }));
-    if (!mine.stopped) tell("end", { scene: id });
+    // The page has just opened, and the first thing to point at may be below the edge of the screen.
+    if (wait) await act.seen(...scene.ready);
+    await scene.tour?.(act, (step) => tell("step", { step }));
+    tell("end");
   } catch (error) {
-    if (!(error instanceof Stopped)) throw error;
+    if (!(error instanceof Stopped)) tell("taken");
   } finally {
     if (mine === signal) halt();
   }
+}
+
+/** Which shortcuts on the landing page have something to do right now. */
+let offered = "";
+function offer() {
+  const now = Object.keys(helpers).filter((name) => helpers[name].when());
+  if (String(now) === offered) return;
+  offered = String(now);
+  tell("offer", { now });
 }
 
 /** The first press lands on the landing page's cover over the demo, which passes it on. */
@@ -158,15 +169,23 @@ function tap(x: number, y: number) {
   if (!(node instanceof HTMLVideoElement)) node?.click();
 }
 
-async function ask(id: string) {
-  const { question } = asks[id];
-  const { find } = actor({ stopped: false, paused: false }, hand, false);
-  const field = document.querySelector<HTMLTextAreaElement>(
-    "textarea[aria-label='輸入問題']",
-  );
-  if (!field) await open("tutor", false);
-  fill((field ?? (await find("textarea"))) as HTMLTextAreaElement, question);
-  (await find("button", "送出")).click();
+/** Goes to the slide the question is about and to the conversation, wherever the visitor has gone meanwhile. */
+async function ask(name: string) {
+  const { question, page } = asks[name];
+  const { find } = begin();
+  const field = "textarea[aria-label='輸入問題']";
+  try {
+    if (!address().includes("/d/moon/")) panes(true, false, true);
+    if (address() !== reader(page)) jump(reader(page));
+    const toggle = await find("[role=tab], header button", "AI 助教");
+    if (!visible(field)) toggle.click();
+    // An answer still being written comes first.
+    await find("button", "送出");
+    fill((await find(field)) as HTMLTextAreaElement, question);
+    (await find("button:enabled", "送出")).click();
+  } catch (error) {
+    if (!(error instanceof Stopped)) throw error;
+  }
 }
 
 function setTheme(dark: boolean) {
@@ -180,25 +199,18 @@ function setTheme(dark: boolean) {
 
 addEventListener("message", ({ origin, source, data }) => {
   if (origin !== location.origin || source !== parent) return;
-  if (data.open) void open(data.open, data.tour);
-  if (data.ask) {
-    halt();
-    void ask(data.ask);
-  }
+  if (data.tour) void tour(data.wait);
+  if (data.ask) void ask(data.ask);
   if (data.help) {
     halt();
-    const to = helpers[data.help]?.();
-    if (typeof to === "string") {
-      jump(to);
-      restart();
-    }
+    const to = helpers[data.help].run();
+    if (to) jump(to);
   }
   if (data.tap) {
     halt();
     tap(data.tap.x, data.tap.y);
   }
-  if (typeof data.paused === "boolean") signal.paused = data.paused;
-  if (typeof data.away === "boolean") setAway(data.away);
+  if (typeof data.held === "boolean") hold(data.held);
   if (typeof data.dark === "boolean") setTheme(data.dark);
 });
 
@@ -229,13 +241,10 @@ document.addEventListener(
   true,
 );
 
-const query = new URLSearchParams(location.search);
-storage.setItem(
-  "marginalia:theme",
-  query.get("theme") === "dark" ? "dark" : "light",
-);
-applyTheme(query.get("theme") === "dark" ? "dark" : "light");
-jump("/record");
+const dark = query.get("theme") === "dark";
+storage.setItem("marginalia:theme", dark ? "dark" : "light");
+applyTheme(dark ? "dark" : "light");
+jump(scene.open());
 createRoot(root).render(
   <StrictMode>
     <TooltipProvider delay={300}>
@@ -244,4 +253,10 @@ createRoot(root).render(
     <Toaster />
   </StrictMode>,
 );
-tell("ready");
+new MutationObserver(() => offered && offer()).observe(root, {
+  childList: true,
+  subtree: true,
+  attributeFilter: ["disabled"],
+});
+tell("started");
+open().catch(() => tell("failed"));

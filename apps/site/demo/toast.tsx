@@ -21,7 +21,8 @@ const dismiss = (id?: number | string) =>
 const show = (text: ReactNode, options: Options = {}) => {
   const id = ++count;
   set([...items.slice(-1), { ...options, id, text }]);
-  setTimeout(() => dismiss(id), options.duration ?? 5000);
+  if (options.duration !== Number.POSITIVE_INFINITY)
+    setTimeout(() => dismiss(id), options.duration ?? 5000);
   return id;
 };
 export const toast = Object.assign(show, {
@@ -30,6 +31,23 @@ export const toast = Object.assign(show, {
   info: show,
   dismiss,
 });
+
+/** Where an export ends here: what the website would show, instead of a file. */
+export const showExport = (open: string[], left: string[]) =>
+  show("網站上會公開這些內容", {
+    duration: Number.POSITIVE_INFINITY,
+    description: (
+      <>
+        <ul className="list-disc pl-5">
+          {open.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+        {left.length > 0 && <p className="mt-1">不會公開：{left.join("、")}</p>}
+        <p className="mt-1">示範到這裡為止，沒有產生 ZIP。</p>
+      </>
+    ),
+  });
 
 export function Toaster() {
   const shown = useSyncExternalStore(
@@ -52,7 +70,9 @@ export function Toaster() {
         >
           <div className="min-w-0 flex-1">
             <p className="font-medium">{item.text}</p>
-            {item.description && <p className="mt-0.5">{item.description}</p>}
+            {item.description && (
+              <div className="mt-0.5">{item.description}</div>
+            )}
           </div>
           {item.action && (
             <Button size="xs" onClick={item.action.onClick}>

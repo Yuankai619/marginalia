@@ -10,6 +10,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { COURSE } from "./course";
 
 let current = "/";
 const listeners = new Set<() => void>();
@@ -24,7 +25,8 @@ export const address = () => current;
 
 /** Goes to a page without asking: the demo itself moving on. */
 export function jump(to: string) {
-  current = to;
+  // A recording always belongs to the demo's course.
+  current = to === "/record" ? `/record?course=${COURSE}` : to;
   for (const notify of [...listeners]) notify();
 }
 function go(to: string) {
@@ -91,6 +93,8 @@ export function Link({
   to: string;
   ref?: Ref<HTMLAnchorElement>;
 }) {
+  // The setup of an exam uploads files and starts jobs. None of it works without the server.
+  if (to.endsWith("/setup")) return null;
   return (
     // biome-ignore lint/a11y/useValidAnchor: a link in the app; here it has no address to show
     <a

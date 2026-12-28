@@ -19,19 +19,46 @@ const files = siteFiles();
 const browser = await chromium.launch();
 
 const wide = [1180, 780];
-const part = [480, 320];
-/** Scene, window size, and either a part of it or what to scroll to first. Small, to stay readable on a phone. */
+const narrow = [480, 1000];
+/**
+ * Scene, window size and, for a part of it, the elements it has to hold and the room around them. Whole elements only:
+ * a clip at a fixed place cuts through whatever happens to be there.
+ */
 const shots = {
   poster: ["read", [1296, 780]],
   "poster-mobile": ["read", [358, 640]],
-  "case-handout": ["handout", part, { to: "重點" }],
-  "case-replay": ["replay", wide, { clip: [700, 455] }],
-  "case-record": ["record", part, { to: "新增錄製" }],
-  "case-meeting": ["meeting", part, { to: "麥克風" }],
-  "case-speakers": ["speakers", part, { to: "逐字稿" }],
-  "case-slides": ["slides", wide, { clip: [700, 48] }],
-  "case-export": ["export", [480, 620], { clip: [0, 45] }],
-  "case-voiceprint": ["voiceprint", [480, 360], { clip: [0, 20] }],
+  "case-handout": ["handout", narrow, [["p", "月球不發光"], [".figure"]], 12],
+  "case-replay": ["replay", wide, [["aside:has(video)"]], -4],
+  "case-record": ["record", narrow, [["section > .bg-card"]], 14],
+  "case-meeting": [
+    "meeting",
+    narrow,
+    [["video"], ["meter[aria-label=共享聲音]"]],
+    12,
+  ],
+  "case-speakers": ["speakers", narrow, [["h2", "逐字稿"], ["ol"]], 14],
+  "case-slides": [
+    "slides",
+    wide,
+    [
+      ["p.nums", "第 1 頁"],
+      [".alert", "本頁課堂未講解"],
+      [".alert", "望遠鏡最重要"],
+    ],
+    16,
+  ],
+  "case-export": [
+    "export",
+    narrow,
+    [["[role=dialog] h2"], ["[role=dialog] fieldset"]],
+    12,
+  ],
+  "case-voiceprint": [
+    "voiceprint",
+    narrow,
+    [["[role=dialog] h2"], ["[role=dialog] form"]],
+    14,
+  ],
 };
 
 async function open(dark, [width, height], scene, scale = 2) {
@@ -40,20 +67,39 @@ async function open(dark, [width, height], scene, scale = 2) {
     deviceScaleFactor: scale,
     colorScheme: dark ? "dark" : "light",
   });
+  page.setDefaultTimeout(10_000);
   await serve(page, files, (url) => {
     throw new Error(`Unexpected request: ${url}`);
   });
   await page.addInitScript(() =>
     addEventListener("message", ({ data }) => {
-      window.last = data.demo ?? window.last;
+      window.up ||= data.demo === "open";
     }),
   );
-  await page.goto(`${base}demo/?theme=${dark ? "dark" : "light"}`);
-  await page.waitForFunction(() => window.last === "ready");
-  await page.evaluate((id) => postMessage({ open: id }), scene);
-  await page.waitForFunction(() => window.last === "open");
+  await page.goto(
+    `${base}demo/?scene=${scene}&theme=${dark ? "dark" : "light"}`,
+  );
+  await page.waitForFunction(() => window.up);
   await page.waitForTimeout(scene === "replay" ? 4500 : 1500);
+  // Both meters in full swing.
+  if (scene === "meeting")
+    await page.waitForFunction(() =>
+      [...document.querySelectorAll("meter")].every((node) => node.value > 40),
+    );
   return page;
+}
+
+async function around(page, parts, room) {
+  const boxes = await Promise.all(
+    parts.map(([selector, hasText]) =>
+      page.locator(selector, { hasText }).first().boundingBox(),
+    ),
+  );
+  const x = Math.min(...boxes.map((box) => box.x)) - room;
+  const y = Math.min(...boxes.map((box) => box.y)) - room;
+  const right = Math.max(...boxes.map((box) => box.x + box.width)) + room;
+  const bottom = Math.max(...boxes.map((box) => box.y + box.height)) + room;
+  return { x, y, width: right - x, height: bottom - y };
 }
 
 const webp = (png, name) =>
@@ -70,35 +116,17 @@ const webp = (png, name) =>
 
 await Promise.all(
   [false, true].flatMap((dark) =>
-    Object.entries(shots).map(
-      async ([name, [scene, size, { clip, to } = {}]]) => {
-        const page = await open(
-          dark,
-          size,
-          scene,
-          name.startsWith("case") ? 2.5 : 2,
-        );
-        if (to) {
-          // Below the app's bar, which stays on top.
-          await page
-            .getByText(to, { exact: true })
-            .first()
-            .evaluate((node) => {
-              node.scrollIntoView({ block: "start" });
-              document.scrollingElement.scrollTop -= 62;
-            });
-          await page.waitForTimeout(300);
-        }
-        const file = `${name}${dark ? "-dark" : ""}`;
-        const png = join(temp, `${file}.png`);
-        await page.screenshot({
-          path: png,
-          clip: clip && { x: clip[0], y: clip[1], width: 480, height: 320 },
-        });
-        webp(png, file);
-        await page.close();
-      },
-    ),
+    Object.entries(shots).map(async ([name, [scene, size, parts, room]]) => {
+      const page = await open(dark, size, scene, parts ? 2.5 : 2);
+      const file = `${name}${dark ? "-dark" : ""}`;
+      const png = join(temp, `${file}.png`);
+      await page.screenshot({
+        path: png,
+        clip: parts && (await around(page, parts, room)),
+      });
+      webp(png, file);
+      await page.close();
+    }),
   ),
 );
 

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { build } from "vite";
@@ -58,14 +59,21 @@ function head(page, other) {
 </head>`;
 }
 
+/** Width and height, from the start of a lossy WebP file. */
+function size(id) {
+  const start = readFileSync(join(import.meta.dirname, `assets/${id}.webp`));
+  return [26, 28].map((at) => start.readUInt16LE(at) & 0x3fff);
+}
 /** A picture in both themes. Hidden ones are lazy, so only the one on show is downloaded. */
-const themed = (id, alt, [width, height], attributes = "") =>
-  ["", "-dark"]
+const themed = (id, alt, attributes = "") => {
+  const [width, height] = size(id);
+  return ["", "-dark"]
     .map(
       (theme) =>
         `<img class="${theme ? "dark" : "light"}" src="${base}assets/${id}${theme}.webp" width="${width}" height="${height}" alt="${alt}" loading="lazy" ${attributes}>`,
     )
     .join("");
+};
 
 const icon = (path) =>
   `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="${path}"/></svg>`;
@@ -102,6 +110,7 @@ function demo(page) {
       <div id="stage" role="tabpanel" aria-labelledby="tab-${ids[0]}" tabindex="-1">
         <div class="guide">
           <p class="caption">${tabs[ids[0]].try}</p>
+          <p class="tag">${text.tag}</p>
           <div class="controls">
             <button type="button" class="play" aria-label="${text.play}" title="${text.play}">${play}${pause}</button>
             <button type="button" class="reset" title="${text.reset}" aria-label="${text.reset}">${again}</button>
@@ -114,7 +123,8 @@ function demo(page) {
             .join("\n          ")}
         </div>
         <div class="screen">
-          <div class="poster">${themed("poster", text.poster, [1296, 780], 'fetchpriority="high"')}${themed("poster-mobile", text.poster, [358, 640], 'fetchpriority="high"')}</div>
+          <div class="poster">${themed("poster", text.poster, 'fetchpriority="high"')}${themed("poster-mobile", text.poster, 'fetchpriority="high"')}</div>
+          <div class="failed" role="alert" hidden><p>${text.failed}</p><button type="button" class="chip">${text.retry}</button></div>
         </div>
       </div>
       <p class="note">${text.note}</p>
@@ -164,7 +174,7 @@ ${head(page, other)}
           <p>${text}</p>
           <button type="button" class="open" data-scene="${scene}" aria-label="${page.try}: ${title}">${page.try}</button>
         </div>
-        ${themed(`case-${scene}`, alt, [480, 320])}
+        ${themed(`case-${scene}`, alt)}
       </article>`,
         )
         .join("\n      ")}
@@ -179,7 +189,7 @@ ${head(page, other)}
           <button type="button" class="open" data-scene="library">${page.voice.library}</button>
         </p>
       </div>
-      <figure>${themed("case-voiceprint", page.voice.alt, [480, 320])}</figure>
+      <figure>${themed("case-voiceprint", page.voice.alt)}</figure>
     </section>
     <section id="start">
       <h2>${page.before}</h2>

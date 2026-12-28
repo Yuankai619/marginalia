@@ -11,8 +11,10 @@ const web = here("../web/src/");
  * microphone, the address bar. Heavy parts of the note renderer that the demo's notes do not use stay out too.
  */
 const files = {
+  "lib/assets.ts": "demo/assets.ts",
   "lib/data.ts": "demo/data.ts",
   "lib/session.ts": "demo/session.ts",
+  "lib/video.ts": "demo/video.ts",
   "recordings/api.ts": "demo/recordings.ts",
   "recordings/capture.ts": "demo/recordings.ts",
   "recordings/spool.ts": "demo/recordings.ts",
@@ -34,12 +36,6 @@ const packages = {
 };
 
 const changes = [
-  // The app serves course files from the root; the demo sits in a folder.
-  [
-    "web/src/lib/video.ts",
-    "return `/files/",
-    "return `/marginalia/demo/files/",
-  ],
   // The note editor adds its styles in a <style>, which the site's CSP refuses. It has another way for shadow roots.
   [
     "style-mod.js",
@@ -59,7 +55,8 @@ const standIns = {
       skipSelf: true,
     });
     const own = found?.id.startsWith(web) && files[found.id.slice(web.length)];
-    return own ? here(own) : found;
+    // A stand-in may still use the file it replaces.
+    return own && importer !== here(own) ? here(own) : found;
   },
   transform(code, id) {
     const change = changes.find(([file]) => id.endsWith(file));
@@ -95,9 +92,10 @@ export default defineConfig({
     ],
     dedupe: ["lucide-react"],
   },
-  // What the app remembers in the browser lasts until the demo is reset.
+  // What the app remembers in the browser lasts as long as the frame it runs in.
   define: {
     localStorage: "window.demoStorage",
+    sessionStorage: "window.demoSession",
     // Answers to a mock exam then stay in the browser, and demo/data.ts covers the rest.
     "import.meta.env.VITE_MARGINALIA_MODE": '"static"',
   },

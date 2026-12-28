@@ -1,7 +1,7 @@
 // Runs before the app. The demo lives in a frame on the landing page, so it must not write to the visitor's
 // browser, take the keyboard focus, or scroll the page around it.
 
-/** localStorage in the app's code (vite.config.mjs); gone when the page is. */
+/** localStorage and sessionStorage in the app's code (vite.config.mjs); gone when the page is. */
 class Memory {
   [key: string]: unknown;
   getItem(key: string) {
@@ -15,13 +15,12 @@ class Memory {
   }
 }
 const store = new Memory();
-Object.assign(window, { demoStorage: store, EventSource: undefined });
+Object.assign(window, {
+  demoStorage: store,
+  demoSession: new Memory(),
+  EventSource: undefined,
+});
 export const storage = store as unknown as Storage;
-export function clearStorage() {
-  const theme = store.getItem("marginalia:theme");
-  for (const key of Object.keys(store)) delete store[key];
-  if (theme) store.setItem("marginalia:theme", theme);
-}
 
 const { focus } = HTMLElement.prototype;
 HTMLElement.prototype.focus = function (options) {
@@ -77,24 +76,56 @@ Element.prototype.scrollIntoView = function (options) {
   reveal(this, typeof options === "object" ? options : { block: "start" });
 };
 
-/** Out of sight, everything on a timer waits. */
-let away = false;
-const { setInterval: every } = window;
+// Paused or out of sight, the demo stands still: its clock, its timers and its players. `hold` goes for all of them.
+let since: number | null = null;
+let lost = 0;
+const clock = performance.now.bind(performance);
+performance.now = () => (since ?? clock()) - lost;
+const late = new Map<number, () => void>();
+const { setInterval: every, setTimeout: after, clearTimeout: drop } = window;
 window.setInterval = ((run: () => void, ms?: number) =>
-  every(() => !away && run(), ms)) as typeof window.setInterval;
-let playing: HTMLVideoElement[] = [];
-export function setAway(next: boolean) {
-  if (next === away) return;
-  away = next;
-  document.documentElement.toggleAttribute("data-away", away);
-  if (away) {
-    playing = [...document.querySelectorAll("video")].filter((v) => !v.paused);
-    for (const video of playing) video.pause();
-  } else
-    for (const video of playing)
-      if (video.isConnected) void video.play().catch(() => {});
+  every(() => since === null && run(), ms)) as typeof window.setInterval;
+window.setTimeout = ((run: (...args: unknown[]) => void, ms, ...args) => {
+  const id = after(() => {
+    if (since === null) run(...args);
+    else late.set(id, () => run(...args));
+  }, ms);
+  return id;
+}) as typeof window.setTimeout;
+window.clearTimeout = (id) => {
+  late.delete(Number(id));
+  drop(id);
+};
+const playing = new Set<HTMLMediaElement>();
+const stop = (media: HTMLMediaElement) => {
+  playing.add(media);
+  media.pause();
+};
+document.addEventListener(
+  "play",
+  ({ target }) => since !== null && stop(target as HTMLMediaElement),
+  true,
+);
+export function hold(on: boolean) {
+  if (on === (since !== null)) return;
+  document.documentElement.toggleAttribute("data-held", on);
+  if (on) {
+    since = clock();
+    for (const media of document.querySelectorAll<HTMLMediaElement>(
+      "video, audio",
+    ))
+      if (!media.paused) stop(media);
+    return;
+  }
+  lost += clock() - (since ?? 0);
+  since = null;
+  for (const media of playing)
+    if (media.isConnected) void media.play().catch(() => {});
+  playing.clear();
+  const waiting = [...late.values()];
+  late.clear();
+  for (const run of waiting) run();
 }
-export const isAway = () => away;
 
 // Captions reach the players as blob: files, which the site's CSP refuses. Same cues, added by hand.
 const captions = new Map<string, Promise<string>>();

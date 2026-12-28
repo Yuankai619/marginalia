@@ -157,11 +157,11 @@ export const pages: Taught[] = [
     title: "月相為什麼會變？",
     range: [120, 180],
     note: `> [!IMPORTANT]
-> 月相是我們看得見多少亮面。月球位置一直在變，看到的形狀就跟著變 ${at(120)}。
+> 月相是我們看得見多少亮面 ${at(120)}。
 
 ## 用一顆球想像月相
 
-拿一支手電筒照著球，沿著球的四周慢慢走。光一直照亮半顆球，改變的是我們看得見多少亮面 ${at(136)}。
+拿手電筒照著球，繞著球走 ${at(136)}。光一直照亮半顆球，改變的是我們看得見多少亮面。
 
 | 月相 | 從地球看過去 |
 | --- | --- |
@@ -333,15 +333,30 @@ export const DECKS: { id: string; title: string; pages: Page[] }[] = [
   { id: "telescope", title: "望遠鏡入門", pages: slidesOnly },
 ];
 
+/** One page the owner has written on, so that an export has something of theirs to leave out. */
+export const editedNote = {
+  key: "moon/6",
+  markdown: `${pages[5].note}
+
+## 我的觀測
+
+- 地點選在宿舍頂樓，每天晚上八點。
+- 第一天月亮在西南方，大約四個拳頭高。`,
+};
+
 export const ranges = (page: { range?: [number, number] }): Range[] =>
   page.range
     ? [{ video: VIDEO, start: page.range[0], end: page.range[1] }]
     : [];
 
-/** Questions offered next to the demo, with the pages the answer points back to. */
-export const asks: Record<string, { question: string; answer: string }> = {
+/** Questions offered next to the demo, with the slide the answer is about. The times in it are from that slide. */
+export const asks: Record<
+  string,
+  { question: string; page: number; answer: string }
+> = {
   quarter: {
-    question: "傍晚看到半個月亮，是上弦還是下弦？",
+    page: 4,
+    question: "傍晚的半月是上弦嗎？",
     answer: `是**上弦月**。
 
 上弦月中午前後升起，傍晚剛好走到最高的地方 ${at(196)}。下弦月半夜才升起，傍晚看不到它 ${at(214)}。
@@ -351,7 +366,8 @@ export const asks: Record<string, { question: string; answer: string }> = {
 整理在「月球與地球」第 4 頁的表格裡。`,
   },
   eclipse: {
-    question: "為什麼不是每次滿月都有月食？",
+    page: 5,
+    question: "為什麼不常有月食？",
     answer: `因為月球的軌道是斜的。
 
 月食要月球走進地球的影子，所以一定在滿月 ${at(260)}。但==月球軌道和地球軌道差了大約 5 度==，多數滿月時，月球從影子的上面或下面經過 ${at(278)}。
@@ -359,6 +375,7 @@ export const asks: Record<string, { question: string; answer: string }> = {
 看「月球與地球」第 5 頁。`,
   },
   shadow: {
+    page: 3,
     question: "月相是地球的影子嗎？",
     answer: `不是，這是最常見的誤會。
 
@@ -418,24 +435,12 @@ export const questions: Question[] = [
 export const sampleAnswer =
   "月亮自己不會發光，亮的地方是反射太陽光。月球繞著地球轉，我們看到亮面的角度不一樣，所以形狀會變。";
 
-/** What the prepared grading looks for in an answer, in the order of the rubric. */
-export const checks: {
-  found: RegExp;
-  missing: string;
-}[] = [
-  {
-    found: /反射|不(會|自己)?發光/,
-    missing: "月球不發光，亮面來自反射的太陽光。",
-  },
-  {
-    found: /半邊|一半|半顆|半球/,
-    missing: "沒有寫到太陽一直照亮月球的一半。變的是我們看到多少。",
-  },
-  {
-    found: /角度|位置|繞|公轉/,
-    missing: "月球繞地球走，看到亮面的角度跟著改變。",
-  },
-];
+/** The verdict on that answer, written with it. No other answer gets one. */
+export const sampleVerdict = {
+  score: 4,
+  summary: "這是預先寫好的批語，沒有呼叫模型。方向對了，還有一個要點沒寫到。",
+  missing: ["太陽一直照亮月球的一半。變的是我們看到多少。"],
+};
 
 export const handout = [
   {
@@ -444,7 +449,7 @@ export const handout = [
     markdown: `> [!IMPORTANT]
 > 太陽永遠照亮月球的一半。月相是我們看見那一半的多少。
 
-月球不發光，亮面來自反射的太陽光。月球約 29.5 天繞完一輪，==從新月到上弦、滿月、下弦，每段大約一週==。
+月球不發光，亮面來自反射的太陽光。從這次新月到下一次新月約 29.5 天，==從新月到上弦、滿月、下弦，每段大約一週==。
 
 ![月相為什麼會變？](slide:moon/3)
 

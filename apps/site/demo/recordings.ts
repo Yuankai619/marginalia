@@ -20,11 +20,6 @@ type Print = Voiceprint & { voice: string; list: VoiceprintSample[] };
 export const recordings: Kept[] = [];
 const prints: Print[] = [];
 let count = 0;
-export function resetRecordings() {
-  recordings.length = 0;
-  prints.length = 0;
-  count = 0;
-}
 
 export const sessionPath = (id: string) => `/recordings/${id}`;
 export class RecordingError extends Error {
@@ -35,6 +30,9 @@ export class RecordingError extends Error {
   }
 }
 const now = () => new Date().toISOString();
+
+export const mediaFile = (kind: "audio" | "video") =>
+  kind === "video" ? "materials/meeting.webm" : "materials/meeting.mp3";
 
 /** A finished recording of the next prepared meeting. A voice with a stored voiceprint gets its name. */
 export function addRecording(title = "", kind: "audio" | "video" = "audio") {
@@ -55,7 +53,7 @@ export function addRecording(title = "", kind: "audio" | "video" = "audio") {
     bytes: 1,
     job: id,
     video: `rec-${id}`,
-    mediaUrl: `${import.meta.env.BASE_URL}files/${COURSE}/materials/${kind === "video" ? "meeting.webm" : "meeting.mp3"}`,
+    mediaUrl: `${import.meta.env.BASE_URL}files/${COURSE}/${mediaFile(kind)}`,
     duration: meeting.duration,
     voices,
     polls: 0,
@@ -172,8 +170,7 @@ function respond(path: string[], method: string, body: unknown) {
       steps: [],
     };
   }
-  if (path[0] !== "recordings")
-    throw new Error("示範裡不能用這個功能。安裝後就可以操作。");
+  if (path[0] !== "recordings") throw new Error("示範裡停用，安裝後就可以用。");
   if (!path[1]) return [...recordings];
   const item = recordings.find((r) => r.id === path[1]);
   if (!item) throw new RecordingError(404, "找不到錄製紀錄");
@@ -212,7 +209,7 @@ const voice = (offset: number) =>
     fftSize: 32,
     getFloatTimeDomainData(values: Float32Array) {
       const t = performance.now() / 1000 + offset;
-      const talking = Math.sin(t * 0.9) > -0.55;
+      const talking = Math.sin(t * 0.9) > -0.8;
       const level = talking
         ? 0.05 + 0.07 * Math.abs(Math.sin(t * 5.3) * Math.sin(t * 2.1))
         : 0.0008;

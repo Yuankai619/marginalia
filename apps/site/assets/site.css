@@ -121,7 +121,7 @@ footer {
 }
 header {
   justify-content: space-between;
-  min-height: 5rem;
+  min-height: 4rem;
   border-bottom: 1px solid var(--line);
 }
 .brand {
@@ -180,7 +180,7 @@ footer a {
   justify-content: space-between;
   align-items: end;
   gap: 1rem 4rem;
-  padding-block: clamp(1.5rem, 3vw, 2.5rem) clamp(1.25rem, 2.2vw, 1.9rem);
+  padding-block: clamp(1rem, 1.6vw, 1.6rem) clamp(0.7rem, 0.9vw, 1rem);
 }
 .intro .start {
   margin: 0.9rem 1.5rem 0 0;
@@ -288,12 +288,19 @@ mark::before {
   outline-offset: 8px;
   scroll-margin-top: 0.75rem;
 }
+/* One line: what to press, what it is, and the shortcuts. */
 .guide {
-  display: grid;
-  grid-template-columns: 1fr auto;
+  display: flex;
   align-items: center;
-  gap: 0.3rem 1.5rem;
-  padding-block: 0.75rem 0.9rem;
+  gap: 0.4rem 1rem;
+  padding-block: 0.4rem;
+}
+.tag {
+  flex: none;
+  padding-inline: 0.55rem;
+  border-radius: 0.3rem;
+  background: var(--tint);
+  font-size: 0.875rem;
 }
 .caption {
   color: var(--ink);
@@ -301,6 +308,9 @@ mark::before {
   line-height: 1.6;
 }
 .controls {
+  position: absolute;
+  top: 0.2rem;
+  right: 0;
   display: flex;
   gap: 0.4rem;
 }
@@ -324,12 +334,17 @@ mark::before {
   display: none;
 }
 .chips {
-  grid-column: 1 / -1;
+  margin-left: auto;
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
   gap: 0.5rem;
 }
-.chips[hidden] {
+.guide [aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+.chips[hidden],
+.failed[hidden] {
   display: none;
 }
 .chip,
@@ -359,6 +374,18 @@ mark::before {
   height: 100%;
   border: 0;
 }
+.failed {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem 1rem;
+  padding: 1rem;
+  background: var(--paper);
+  border-top: 1px solid var(--line);
+}
 .poster img {
   width: 100%;
   height: 100%;
@@ -368,7 +395,7 @@ mark::before {
 .screen iframe {
   transition: opacity 250ms;
 }
-.screen iframe:not([data-ready]) {
+.screen iframe:not([data-ready], [data-old]) {
   opacity: 0;
   pointer-events: none;
 }
@@ -441,6 +468,7 @@ section {
   padding-block: clamp(2.25rem, 5vw, 4.5rem);
 }
 main > .demo {
+  position: relative;
   display: block;
   border: 0;
   padding-block: 0 clamp(3rem, 6vw, 5.5rem);
@@ -548,7 +576,16 @@ footer a:last-child svg {
   h1 span {
     display: inline-block;
   }
-  /* Room for the longest, so the demo stays put while they change. */
+  /* Room for the longest caption, so the demo stays put while they change. */
+  .guide {
+    display: grid;
+    grid-template-columns: 1fr auto;
+  }
+  .chips {
+    grid-column: 1 / -1;
+    margin: 0;
+    flex-wrap: wrap;
+  }
   .caption {
     min-height: 3.4rem;
   }
@@ -608,27 +645,23 @@ footer a:last-child svg {
     font-size: 0.9rem;
   }
   .guide {
-    display: flow-root;
-    padding-bottom: 0.4rem;
+    padding-bottom: 0.7rem;
   }
   .caption {
+    grid-column: 1 / -1;
     font-size: 1rem;
-    margin-bottom: 0.4rem;
     min-height: 3.2rem;
   }
   :lang(en) .caption {
     min-height: 4.8rem;
   }
-  /* The shortcuts run around the two round buttons. */
-  .controls {
-    float: right;
-    margin-left: 0.5rem;
+  .tag {
+    justify-self: start;
   }
-  .chips {
-    display: block;
+  .controls {
+    position: static;
   }
   .chip {
-    margin: 0 0.5rem 0.5rem 0;
     text-align: left;
   }
   .chip {

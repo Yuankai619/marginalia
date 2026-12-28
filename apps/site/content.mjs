@@ -59,7 +59,10 @@ export const zh = {
     frame: "Marginalia 示範，可以操作",
     poster:
       "Marginalia 的閱讀畫面。左邊是月相投影片和老師的逐字稿，右邊是附有錄影時間的筆記。",
-    note: "示範內容，回答是預先寫好的，錄影和錄音沒有聲音。畫面來自網頁版，你輸入的東西不會離開這一頁。黃色底的逐字稿是示範標出來的，產品用錄影字幕顯示同一句。",
+    tag: "預寫內容，無聲",
+    failed: "示範沒有載入，先看這張圖。",
+    retry: "重試",
+    note: "示範內容，回答和批語是預先寫好的，沒有呼叫模型。錄影和錄音沒有聲音。畫面來自網頁版，你輸入的東西不會離開這一頁。黃色底的逐字稿是示範標出來的，產品用錄影字幕顯示同一句。",
     next: "用在自己的課",
     pause: "暫停示範",
     resume: "繼續示範",
@@ -68,29 +71,32 @@ export const zh = {
     tabs: {
       read: {
         name: "逐頁閱讀",
-        try: "點筆記裡的時間，錄影會跳到那一句。按「編輯」可以標重點或改寫。",
+        try: "點筆記裡的 02:16，錄影會跳到那一句。",
         more: { replay: "重聽 02:16", slides: "沒有錄影的課" },
       },
       record: {
         name: "錄課與會議",
-        try: "測試麥克風後開始錄製。停止後會放一段預先寫好的對話，不會用到你的麥克風。",
+        try: "按「測試麥克風」開始。你的麥克風不會打開。",
         more: { meeting: "改錄線上會議", speakers: "看分好人的逐字稿" },
       },
       tutor: {
         name: "問助教",
-        try: "選一題問問看。回答裡的時間可以點，錄影會跳過去。",
+        try: "選一題，再點回答裡的時間。",
         ask: {
-          quarter: "傍晚看到半個月亮，是上弦還是下弦？",
-          eclipse: "為什麼不是每次滿月都有月食？",
           shadow: "月相是地球的影子嗎？",
+          quarter: "傍晚的半月是上弦嗎？",
+          eclipse: "為什麼不常有月食？",
         },
-        help: { "page-4": "翻到第 4 頁" },
       },
       exam: {
         name: "考前複習",
-        try: "作答後按「交卷並對答案」。簡答題可以請 AI 批改，再改寫一次。",
-        help: { sample: "填入示範答案", "page-4": "看第 4 頁投影片" },
-        more: { handout: "看講義" },
+        try: "選一個答案，再交卷。",
+        help: {
+          sample: "填入示範答案",
+          quiz: "回模擬考",
+          "page-4": "看第 4 頁投影片",
+          handout: "看講義",
+        },
       },
     },
     steps: {
@@ -115,7 +121,8 @@ export const zh = {
       voiceprint: "填上名字。勾選同意才會存聲紋，不勾也能改名。",
       library: "聲紋庫列出存過的人。每個樣本都能單獨移除。",
       slides: "這份投影片沒有錄影。筆記開頭會註明是根據投影片整理的。",
-      export: "匯出前先看清楚會公開哪些內容，逐字稿和改過的筆記都能拿掉。",
+      export:
+        "取消勾選不想公開的內容，再按「開始匯出」看結果。示範不會產生 ZIP。",
     },
   },
   casesTitle: "什麼時候用得上",
@@ -125,7 +132,7 @@ export const zh = {
       scene: "handout",
       title: "期中考前，複習半學期的課",
       text: "修課的學生要在幾天內看完好幾份投影片。勾選考試範圍，就會產生一份講義和一份模擬考，有考古題也能放進去。答錯了，詳解會指回那一頁。",
-      alt: "考前複習的講義，標題是「月相：看見多少亮面」，附投影片截圖。",
+      alt: "考前複習的講義，一段月相週期的重點，下面附投影片。",
     },
     {
       scene: "replay",
@@ -174,7 +181,7 @@ export const zh = {
       ],
       [
         "存聲紋要本人同意",
-        "每次存都要重新勾選，預設不勾。存過的人，下次錄製符合時會自動填上名字；不夠確定就只提出建議，等你確認。",
+        "每次新增聲紋樣本前，都要取得本人同意。手動改名預設不存聲紋，確認建議姓名會一併儲存這次的樣本。存過的人，下次錄製符合時會自動填上名字。",
       ],
       [
         "聲紋留在這台電腦",
@@ -236,13 +243,16 @@ export const en = {
   source: "Install from source",
   headline: "Lecture notes, <mark>slide by slide</mark>",
   intro:
-    "Marginalia matches slides to a lecture recording and writes down what the teacher said about each one. Click a time to hear it again. The app and its notes are in Traditional Chinese only.",
+    "Marginalia matches slides to a lecture recording and writes down what the teacher said about each one. Click a time to hear it again. The interface is mainly in Traditional Chinese; exam prep also has English controls. Notes are written in Traditional Chinese.",
   demo: {
     label: "Demo",
     frame: "Interactive Marginalia demo, in Traditional Chinese",
     poster:
       "The Marginalia reader in Traditional Chinese: a slide on moon phases with the teacher’s transcript, beside notes with timestamps.",
-    note: "This is sample content with answers written in advance. The recordings are silent. It shows the web app, and nothing you type leaves this page. The yellow line in the transcript is added by the demo; the app shows the same sentence as a video caption.",
+    tag: "Prewritten, no sound",
+    failed: "The demo didn’t load. Here is a picture of it.",
+    retry: "Try again",
+    note: "This is sample content. Answers and grading were written in advance, and no model is called. The recordings are silent. It shows the web app, and nothing you type leaves this page. The yellow line in the transcript is added by the demo; the app shows the same sentence as a video caption.",
     next: "Use it with your own course",
     pause: "Pause demo",
     resume: "Resume demo",
@@ -251,29 +261,32 @@ export const en = {
     tabs: {
       read: {
         name: "Read",
-        try: "Click a time in the notes and the video jumps to that sentence. 編輯 (Edit) lets you highlight or rewrite.",
+        try: "Click 02:16 in the notes. The video jumps to that sentence.",
         more: { replay: "Replay 02:16", slides: "A course without video" },
       },
       record: {
         name: "Record",
-        try: "Click 測試麥克風 (Test microphone), then 開始錄製 (Start). Stop to get a conversation written in advance. Your microphone stays off.",
+        try: "Click 測試麥克風 (Test microphone). Yours stays off.",
         more: { meeting: "Record a call", speakers: "See who said what" },
       },
       tutor: {
         name: "Ask a tutor",
-        try: "Pick a question. The times in the answer are links into the video.",
+        try: "Pick a question, then click a time in the answer.",
         ask: {
-          quarter: "Half moon at dusk: first or last quarter?",
-          eclipse: "Why no eclipse every full moon?",
           shadow: "Are phases Earth’s shadow?",
+          quarter: "Which half moon at dusk?",
+          eclipse: "Why are eclipses rare?",
         },
-        help: { "page-4": "Turn to slide 4" },
       },
       exam: {
         name: "Exam prep",
-        try: "Answer, then click 交卷並對答案 (Submit and check). 請 AI 批改 (Grade with AI) marks the written answer.",
-        help: { sample: "Fill in an answer", "page-4": "See slide 4" },
-        more: { handout: "See the handout" },
+        try: "Pick an answer, then click 交卷並對答案 (Submit).",
+        help: {
+          sample: "Fill in an answer",
+          quiz: "Back to the exam",
+          "page-4": "See slide 4",
+          handout: "See the handout",
+        },
       },
     },
     steps: {
@@ -316,7 +329,7 @@ export const en = {
       slides:
         "This deck has no recording. The notes say at the top that they are based on the slides alone.",
       export:
-        "Before exporting, check what will be public. You can leave out transcripts and notes you edited.",
+        "Untick what should stay private, then click 開始匯出 (Export) to see the result. The demo makes no ZIP.",
     },
   },
   casesTitle: "When it helps",
@@ -375,7 +388,7 @@ export const en = {
       ],
       [
         "Voiceprints need consent",
-        "The box is empty every time, and you tick it only after the person agrees. In later recordings a clear match gets the name automatically. A weaker match is only a suggestion for you to confirm.",
+        "Get the person’s consent before adding each voiceprint sample. Renaming by hand doesn’t store a voiceprint by default, but confirming a suggested name also saves a sample from that recording. In later recordings a clear match gets the name automatically.",
       ],
       [
         "Voiceprints stay on your computer",

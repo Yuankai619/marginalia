@@ -6,28 +6,36 @@ import {
   emptyNote,
   type Saved,
 } from "@/lib/adapter";
-import { siteUrl } from "@/lib/assets";
 import type { Attempt, Grading } from "@/lib/exam-types";
-import type { ChatEvent, CourseDetail, Note } from "@/lib/types";
+import type {
+  ChatEvent,
+  CourseDetail,
+  Job,
+  JobRequest,
+  Note,
+} from "@/lib/types";
+import { slideImage } from "./assets";
 import {
   asks,
   COURSE,
-  checks,
   DECKS,
   EXAM,
+  editedNote,
   handout,
   interviewReply,
   pages,
   questions,
   ranges,
+  sampleAnswer,
+  sampleVerdict,
   transcript,
   VIDEO,
 } from "./course";
-import { recordings } from "./recordings";
+import { mediaFile, recordings } from "./recordings";
+import { showExport } from "./toast";
 
 const DAY = "2026-10-14T10:00:00+08:00";
-const limited = () =>
-  Promise.reject(new Error("示範裡不能用這個功能。安裝後就可以操作。"));
+const limited = () => Promise.reject(new Error("示範裡停用，安裝後就可以用。"));
 const wait = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     const timer = setTimeout(resolve, ms);
@@ -37,18 +45,18 @@ const wait = (ms: number, signal?: AbortSignal) =>
     });
   });
 
-const notes = new Map<string, Saved>();
+const notes = new Map<string, Saved>([
+  [
+    editedNote.key,
+    {
+      markdown: editedNote.markdown,
+      meta: { status: "edited", updatedAt: DAY },
+      version: "own",
+    },
+  ],
+]);
 let saves = 0;
-/** Forgets what was typed into the demo. */
-export function resetData() {
-  notes.clear();
-  saves = 0;
-}
 
-const file = (path: string) => siteUrl(`files/${COURSE}/${path}`);
-const three = (index: number) => String(index).padStart(3, "0");
-const picture = (deck: string, index: number) =>
-  file(`generated/decks/${deck}/slides/${three(index)}.webp`);
 const page = (deck: string, index: number) =>
   DECKS.find((item) => item.id === deck)?.pages[index - 1];
 
@@ -92,8 +100,8 @@ const course = (): CourseDetail => ({
         title: item.title,
         duration: item.duration,
         transcriptStatus: "done",
-        kind: "audio",
-        source: "materials/meeting.mp3",
+        kind: item.kind,
+        source: mediaFile(item.kind),
       })),
   ],
 });
@@ -116,38 +124,74 @@ function answer({
   return "示範只準備了幾題的回答。請開一個新對話，選畫面上列出的問題。安裝後，助教會讀你自己的課程來回答。";
 }
 
-/** Points for each rubric line the answer covers; every sentence below was written beforehand. */
+/** Only the sample answer was graded, beforehand. For any other there is the rubric to compare it with. */
 function grade(text: string, id: string, n: number): Grading {
-  const missing = checks
-    .filter((check) => !check.found.test(text))
-    .map((check) => check.missing);
-  const score = (checks.length - missing.length) * 2;
-  const shadow = text.match(/[^，。\n]*(影子|地球擋|被地球)[^，。\n]*/)?.[0];
-  return {
+  const { points = 0, rubric = [] } = questions.find((q) => q.id === id) ?? {};
+  const about = {
     id: `${id}-${n}`,
     answer: text,
-    score,
-    maxScore: 6,
-    verdict: score === 6 ? "correct" : score ? "partial" : "incorrect",
-    summary:
-      score === 6
-        ? "三個要點都寫到了，因果也講得清楚。"
-        : score
-          ? "方向對了，還有要點沒寫到。考試時會少拿幾分。"
-          : "還沒回答到題目問的原因。先回去看第 3 頁，再改寫一次。",
-    issues: shadow
-      ? [
-          {
-            quote: shadow,
-            problem: "這是月食的原因。月相和地球的影子無關。",
-            fix: "改成「我們看到亮面的角度在變」。",
-          },
-        ]
-      : [],
-    missing,
+    maxScore: points,
+    issues: [],
     createdAt: new Date().toISOString(),
   };
+  if (text.trim() === sampleAnswer)
+    return { ...about, verdict: "partial", ...sampleVerdict };
+  const list = rubric.map((item, i) => `（${i + 1}）${item.point}`).join("；");
+  return {
+    ...about,
+    // The app has no name for a grading without a result, but it does show one.
+    verdict: "pending" as Grading["verdict"],
+    score: "－" as unknown as number,
+    summary: `示範沒有呼叫模型，所以沒有替你的答案評分。請自己對照這 ${rubric.length} 個要點：${list}。`,
+    missing: [],
+  };
 }
+
+/** What the export window was set to publish, line by line. */
+function preview({ options }: JobRequest): Job {
+  const without = (options?.exclude ?? {}) as Record<string, unknown>;
+  const { contents } = exported();
+  const own = `你編輯過的筆記（${contents.editedNotes} 頁）`;
+  const exam = `期中考（${handout.length} 節講義、${questions.length} 題）`;
+  const optional = [
+    ["逐字稿（1 部錄影）", without.transcripts],
+    [own, without.edited],
+    [exam, (without.exams as string[] | undefined)?.length],
+  ] as const;
+  showExport(
+    [
+      `${contents.decks} 份投影片（${contents.slides} 頁）和 ${contents.notes - contents.editedNotes} 頁筆記`,
+      "錄影的名稱、日期和對應的頁面，不含錄影檔",
+      ...optional.filter(([, out]) => !out).map(([line]) => line),
+    ],
+    optional.filter(([, out]) => out).map(([line]) => line),
+  );
+  return { id: "preview" } as Job;
+}
+const exported = () => ({
+  contents: {
+    decks: DECKS.length,
+    slides: 9,
+    notes: 9,
+    editedNotes: notes.size,
+    speakerNotes: 0,
+    transcripts: 1,
+    unconverted: [],
+    exams: [
+      {
+        id: EXAM,
+        title: "期中考",
+        sections: handout.length,
+        editedSections: 0,
+        questions: questions.length,
+        withheld: 0,
+      },
+    ],
+    videos: [{ id: VIDEO, title: "第三堂課" }],
+  },
+  version: "demo",
+  latest: null,
+});
 
 const base = adapter();
 const answers: DataAdapter["attempt"] = base.attempt;
@@ -177,8 +221,8 @@ export const data: DataAdapter = {
           return {
             index: i + 1,
             title: item.title,
-            image: picture(id, i + 1),
-            thumb: picture(id, i + 1),
+            image: slideImage(id, i + 1),
+            thumb: slideImage(id, i + 1),
             ranges: ranges(item),
             note: { status: meta.status, updatedAt: DAY },
           };
@@ -213,14 +257,17 @@ export const data: DataAdapter = {
   }),
   updateSegment: limited,
   createCourse: limited,
-  updateCourse: limited,
+  // The export window saves the addresses of the videos before it starts.
+  updateCourse: async () => course(),
   deleteCourse: limited,
   renameMaterial: limited,
   deleteMaterial: limited,
   upload: limited,
   uploadAsset: limited,
   scan: limited,
-  createJob: limited,
+  createJob: async (_course, request) =>
+    request.kind === "export" ? preview(request) : limited(),
+  jobs: async () => [],
   cancelJob: limited,
   createExam: limited,
   updateExam: limited,
@@ -231,41 +278,15 @@ export const data: DataAdapter = {
   uploadExamAsset: limited,
   saveSection: limited,
   restore: limited,
-  exportInfo: async () => ({
-    contents: {
-      decks: DECKS.length,
-      slides: 9,
-      notes: 9,
-      editedNotes: notes.size,
-      speakerNotes: 0,
-      transcripts: 1,
-      unconverted: [],
-      exams: [
-        {
-          id: EXAM,
-          title: "期中考",
-          sections: handout.length,
-          editedSections: 0,
-          questions: questions.length,
-          withheld: 0,
-        },
-      ],
-      videos: [{ id: VIDEO, title: "第三堂課" }],
-    },
-    version: "demo",
-    latest: null,
-  }),
+  exportInfo: async () => exported(),
   accounts: async () => [
     {
       id: "claude",
       provider: "claude",
       label: "Claude Code",
       loggedIn: true,
-      models: [
-        { id: "sonnet", label: "Sonnet" },
-        { id: "opus", label: "Opus" },
-      ],
-      efforts: ["low", "medium", "high"],
+      models: [{ id: "demo", label: "（示範，不呼叫模型）" }],
+      efforts: [],
     },
   ],
   chats: async () => [],
@@ -275,7 +296,7 @@ export const data: DataAdapter = {
     onEvent({
       type: "tool",
       title: "Read",
-      detail: `${three(request.context.slide)}.md`,
+      detail: `${String(request.context.slide).padStart(3, "0")}.md`,
     });
     await wait(700, signal);
     onEvent({ type: "tool", title: "Read", detail: "transcript.json" });
@@ -338,7 +359,7 @@ export const data: DataAdapter = {
       ...old.results,
       [question]: {
         status: grading.verdict,
-        score: grading.score,
+        score: Number(grading.score) || null,
         maxScore: grading.maxScore,
       },
     };

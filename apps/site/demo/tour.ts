@@ -2,41 +2,30 @@
 // buttons; it stops for good the moment someone touches the demo.
 import { asks, COURSE, EXAM, people, sampleAnswer } from "./course";
 import { addRecording, editSpeaker } from "./recordings";
-import { isAway, reveal, storage } from "./setup";
+import { address } from "./router";
+import { reveal, storage } from "./setup";
 
 export class Stopped extends Error {}
 
 export type Actor = ReturnType<typeof actor>;
 
 /** Finds, points at and presses things in the app, a step at a time. */
-export function actor(
-  signal: { stopped: boolean; paused: boolean },
-  hand: HTMLElement,
-  /** Out of sight, a tour waits. Setting the stage does not. */
-  waits = true,
-) {
+export function actor(signal: { stopped: boolean }, hand: HTMLElement) {
+  /** While the demo is held (setup.ts), so is this. */
   const wait = async (ms: number) => {
-    for (let left = ms; left > 0; ) {
-      const step = Math.min(left, 50);
-      await new Promise((resolve) => setTimeout(resolve, step));
+    for (let left = ms; left > 0; left -= 50) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(left, 50)));
       if (signal.stopped) throw new Stopped();
-      if (!waits || (!signal.paused && !isAway())) left -= step;
     }
   };
   /** The visible element matching `selector` whose text or label contains `name`. */
   const find = async (selector: string, name = "") => {
-    for (let i = 0; i < 160; i++) {
-      const found = [...document.querySelectorAll<HTMLElement>(selector)].find(
-        (node) =>
-          node.checkVisibility() &&
-          `${node.getAttribute("aria-label") ?? ""} ${node.textContent}`.includes(
-            name,
-          ),
-      );
+    for (let i = 0; i < 400; i++) {
+      const found = visible(selector, name);
       if (found) return found;
       await wait(50);
     }
-    throw new Stopped();
+    throw new Error(`Nothing to show: ${selector} ${name}`);
   };
   const point = async (node: HTMLElement) => {
     reveal(node, { block: "nearest" });
@@ -44,6 +33,24 @@ export function actor(
     hand.hidden = false;
     hand.style.transform = `translate(${left + Math.min(width / 2, 90)}px, ${top + height / 2}px)`;
     await wait(850);
+  };
+  /** Waits until it can be seen in the browser's window, not only in here. */
+  const seen = async (selector: string, name?: string) => {
+    const node = await find(selector, name);
+    reveal(node, { block: "nearest" });
+    let inView = false;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        inView = entry.intersectionRatio >= 0.9;
+      },
+      { threshold: 0.9 },
+    );
+    observer.observe(node);
+    try {
+      while (!inView) await wait(100);
+    } finally {
+      observer.disconnect();
+    }
   };
   const press = async (selector: string, name?: string) => {
     const node = await find(selector, name);
@@ -67,8 +74,17 @@ export function actor(
     hand.hidden = true;
     await wait(ms);
   };
-  return { wait, find, press, type, show };
+  return { wait, find, seen, press, type, show };
 }
+
+export const visible = (selector: string, name = "") =>
+  [...document.querySelectorAll<HTMLElement>(selector)].find(
+    (node) =>
+      node.checkVisibility() &&
+      `${node.getAttribute("aria-label") ?? ""} ${node.textContent}`.includes(
+        name,
+      ),
+  );
 
 /** Types into a React field. */
 export function fill(
@@ -84,7 +100,7 @@ export function fill(
 }
 
 const narrow = () => innerWidth < 768;
-const panes = (slides: boolean, notes: boolean, agent: boolean) => {
+export const panes = (slides: boolean, notes: boolean, agent: boolean) => {
   storage.setItem("marginalia:panes", JSON.stringify({ slides, notes, agent }));
   if (innerWidth >= 1200)
     storage.setItem(
@@ -104,7 +120,7 @@ const recorded = (named: boolean) => {
     });
   return `/record/${item.id}`;
 };
-const reader = (page: number, deck = "moon") =>
+export const reader = (page: number, deck = "moon") =>
   `/c/${COURSE}/d/${deck}/${page}`;
 
 export type Scene = {
@@ -112,8 +128,13 @@ export type Scene = {
   open: () => string;
   /** Goes on from there, quickly and without a pointer. */
   prepare?: (find: Actor["find"]) => Promise<void>;
+  /** What has to be on screen before anyone can use it: a selector and a text. */
+  ready: [selector: string, name?: string];
+  /** Starts at the `ready` element. */
   tour?: (act: Actor, say: (step: string) => void) => Promise<void>;
 };
+
+const exam = (tab: string) => `/c/${COURSE}/exam/${EXAM}/${tab}`;
 
 export const scenes: Record<string, Scene> = {
   read: {
@@ -121,6 +142,7 @@ export const scenes: Record<string, Scene> = {
       panes(true, true, false);
       return reader(3);
     },
+    ready: ["button.timestamp", "02:16"],
     tour: async ({ wait, press }, say) => {
       say("read-time");
       await wait(2600);
@@ -141,6 +163,7 @@ export const scenes: Record<string, Scene> = {
   },
   record: {
     open: () => "/record",
+    ready: ["button:enabled", "測試麥克風"],
     tour: async ({ wait, press, type, show, find }, say) => {
       say("record-start");
       await wait(1200);
@@ -176,20 +199,22 @@ export const scenes: Record<string, Scene> = {
     prepare: async (find) => {
       if (narrow()) (await find("[role=tab]", "AI 助教")).click();
     },
+    ready: ["textarea:enabled"],
     tour: async ({ wait, press, type, find }, say) => {
       say("tutor-ask");
       await wait(900);
-      await type("textarea", asks.quarter.question);
+      await type("textarea", asks.shadow.question);
       await press("button", "送出");
       await find("p", "完成，");
       say("tutor-cite");
       await wait(1800);
-      await press("[role=log] button.timestamp", "03:16");
+      await press("[role=log] button.timestamp", "02:16");
       await wait(4500);
     },
   },
   exam: {
-    open: () => `/c/${COURSE}/exam/${EXAM}/quiz`,
+    open: () => exam("quiz"),
+    ready: ["fieldset label", "下弦月"],
     tour: async ({ wait, press, type, show }, say) => {
       say("exam-answer");
       await wait(1000);
@@ -211,14 +236,16 @@ export const scenes: Record<string, Scene> = {
     prepare: async (find) => {
       (await find("button.timestamp", "02:16")).click();
     },
+    ready: ["video"],
   },
-  handout: { open: () => `/c/${COURSE}/exam/${EXAM}/handout` },
+  handout: { open: () => exam("handout"), ready: ["h2", "看見多少亮面"] },
   meeting: {
     open: () => "/record",
     prepare: async (find) => {
       (await find("button", "畫面與聲音")).click();
       (await find("button", "分享畫面並測試音訊")).click();
     },
+    ready: ["button:enabled", "開始錄製"],
   },
   speakers: {
     open: () => recorded(true),
@@ -227,24 +254,28 @@ export const scenes: Record<string, Scene> = {
       filter.value = "s3";
       filter.dispatchEvent(new Event("change", { bubbles: true }));
     },
+    ready: ["ol p", "操場補拍"],
   },
   voiceprint: {
     open: () => recorded(false),
     prepare: async (find) => {
       (await find("button", "編輯說話者 1")).click();
     },
+    ready: ["[role=dialog] input"],
   },
   library: {
     open: () => {
       recorded(true);
       return "/voiceprints";
     },
+    ready: ["button", "刪除聲紋"],
   },
   slides: {
     open: () => {
       panes(true, true, false);
       return reader(1, "telescope");
     },
+    ready: ["p", "本頁課堂未講解"],
   },
   export: {
     open: () => `/c/${COURSE}`,
@@ -252,26 +283,51 @@ export const scenes: Record<string, Scene> = {
       (await find("button", "課程的更多動作")).click();
       (await find("[role=menuitem]", "匯出網站")).click();
     },
+    ready: ["[role=dialog] button:enabled", "開始匯出"],
   },
 };
 
-/** Something to press next to the demo that the app itself has no button for. */
+/** The short answer of the mock exam, while it can still be filled in. The paper also comes in English. */
+const paper = () =>
+  document.querySelector<HTMLTextAreaElement>(
+    "textarea[aria-label^='第 2 題']:enabled, textarea[aria-label='Answer to question 2']:enabled",
+  );
+
+let left = exam("quiz");
+/** The shortcuts next to the mock exam. Each is offered only while it does something. */
 export const helpers: Record<
   string,
-  () => Promise<string | undefined> | string | undefined
+  { when: () => boolean; run: () => string | undefined }
 > = {
-  ...Object.fromEntries(
-    [3, 4, 5].map((page) => [
-      `page-${page}`,
-      () => {
-        panes(true, true, false);
-        return reader(page);
-      },
-    ]),
-  ),
-  sample: () => {
-    const field = document.querySelector("textarea");
-    if (field && !field.disabled) fill(field, sampleAnswer);
-    return undefined;
+  sample: {
+    when: () => !!paper(),
+    run: () => {
+      const field = paper();
+      if (field) {
+        fill(field, sampleAnswer);
+        reveal(field, { block: "center" });
+      }
+      return undefined;
+    },
+  },
+  quiz: {
+    when: () => {
+      const there = address().startsWith(exam("quiz"));
+      // With the attempt in it, once it is handed in.
+      if (there) left = address();
+      return !there;
+    },
+    run: () => left,
+  },
+  "page-4": {
+    when: () => address().startsWith(exam("quiz")),
+    run: () => {
+      panes(true, true, false);
+      return reader(4);
+    },
+  },
+  handout: {
+    when: () => address().startsWith(exam("quiz")),
+    run: () => exam("handout"),
   },
 };
