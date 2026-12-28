@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DataAdapter } from "@/lib/adapter";
-import type { Account, ChatContext, ChatSummary } from "@/lib/types";
+import { type DataAdapter, HttpError } from "@/lib/adapter";
+import type { Account, Chat, ChatContext, ChatSummary } from "@/lib/types";
 import { useStored } from "@/lib/use-stored";
 import { errorMessage } from "@/lib/utils";
 
@@ -41,6 +41,20 @@ export type AgentItem =
   | { kind: "result"; id: string; aborted: boolean; seconds: number };
 
 export type Choice = { account: string; model: string; effort: string };
+
+/** A question whose answer the server has not saved yet: a lost connection and a reload must not take it away. */
+type Pending = {
+  text: string;
+  context: ChatContext;
+  label?: string;
+  mode: ChatMode;
+  chatId: string | null;
+};
+const isPending = (value: unknown) =>
+  !!value &&
+  typeof (value as Pending).text === "string" &&
+  !!(value as Pending).context &&
+  (value as Pending).mode in MODES;
 
 let counter = 0;
 const nextId = () => `item-${++counter}`;
@@ -85,7 +99,7 @@ export function useAgentChoice(data: DataAdapter) {
       setAccounts(await data.accounts());
     } catch (error) {
       setAccountError(errorMessage(error));
-      setAccounts([]);
+      setAccounts((old) => old ?? []);
     }
   }, [data]);
 
@@ -143,27 +157,107 @@ export function useChat(data: DataAdapter, courseId: string) {
     effort,
     choose,
   } = useAgentChoice(data);
-  const [sessions, setSessions] = useState<ChatSummary[]>([]);
-  const [chatId, setChatId] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<ChatSummary[] | null>(null);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  // Remembered per course, so a reload comes back to the same conversation.
+  const [chatId, setChatId] = useStored<string | null>(
+    `marginalia:chat:${courseId}`,
+    null,
+    (value) => typeof value === "string",
+  );
+  const [restoring, setRestoring] = useState(chatId !== null);
   const [mode, setMode] = useState<ChatMode>("qa");
   const [items, setItems] = useState<AgentItem[]>([]);
   const [running, setRunning] = useState(false);
   const controller = useRef<AbortController | null>(null);
 
+  const lastAsk = useRef<Parameters<typeof send> | null>(null);
+  const [pending, setPending] = useStored<Pending | null>(
+    `marginalia:chat-pending:${courseId}`,
+    null,
+    isPending,
+  );
+  /** Puts the unanswered question back at the end of the conversation, ready to be asked again. */
+  const showPending = () => {
+    if (!pending) return;
+    setMode(pending.mode);
+    lastAsk.current = [
+      pending.text,
+      pending.context,
+      pending.label,
+      pending.mode,
+    ];
+    setItems((all) => {
+      // React runs effects twice in development.
+      if (all.findLast((item) => item.kind === "user")?.text === pending.text)
+        return all;
+      return [
+        ...all,
+        {
+          kind: "user",
+          id: nextId(),
+          text: pending.text,
+          context: pending.label,
+        },
+        { kind: "error", id: nextId(), text: "可能是連線中斷了，問題還留著。" },
+      ];
+    });
+  };
+
+  const loadSessions = useCallback(() => {
+    setSessionsError(null);
+    data
+      .chats(courseId)
+      .then(setSessions, (error) => setSessionsError(errorMessage(error)));
+  }, [data, courseId]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once per course; the panel is remounted for another one
   useEffect(() => {
-    data.chats(courseId).then(setSessions, () => setSessions([]));
-    return () => controller.current?.abort();
+    loadSessions();
+    let current = true;
+    if (chatId)
+      data
+        .conversation(courseId, chatId)
+        .then(
+          (chat) => {
+            if (!current) return;
+            showChat(chat);
+            if (pending?.chatId !== chatId) return;
+            const asked = chat.messages.findLast((m) => m.role === "user");
+            // The answer was saved, only the last word of it got lost on the way.
+            if (asked?.content === pending.text) setPending(null);
+            else showPending();
+          },
+          (error) => {
+            if (!current) return;
+            // Only a conversation that is really gone is forgotten; one that cannot be read now may be later.
+            if (error instanceof HttpError && error.status === 404)
+              setChatId(null);
+            showPending();
+          },
+        )
+        .finally(() => current && setRestoring(false));
+    else showPending();
+    return () => {
+      current = false;
+      controller.current?.abort();
+    };
   }, [data, courseId]);
 
   const newChat = () => {
     if (running) return;
     setChatId(null);
+    setPending(null);
     setItems([]);
   };
 
   const openChat = async (id: string) => {
     if (running) return;
     const chat = await data.conversation(courseId, id);
+    setPending(null);
+    showChat(chat);
+  };
+  const showChat = (chat: Chat) => {
+    lastAsk.current = null;
     setChatId(chat.id);
     setMode((chat.mode as ChatMode) in MODES ? (chat.mode as ChatMode) : "qa");
     setItems(
@@ -197,6 +291,14 @@ export function useChat(data: DataAdapter, courseId: string) {
       setMode(asMode);
       setChatId(null);
     }
+    lastAsk.current = [text, context, contextLabel, useMode];
+    setPending({
+      text: message,
+      context,
+      label: contextLabel,
+      mode: useMode,
+      chatId: id,
+    });
     const abort = new AbortController();
     controller.current = abort;
     const started = Date.now();
@@ -226,7 +328,12 @@ export function useChat(data: DataAdapter, courseId: string) {
           message,
         },
         (event) => {
-          if (event.chatId) setChatId(event.chatId);
+          if (event.chatId) {
+            const { chatId } = event;
+            setChatId(chatId);
+            setPending((old) => old && { ...old, chatId });
+          }
+          if (event.type === "done") setPending(null);
           if (event.type === "text" && event.delta) {
             const delta = event.delta;
             update((all) => {
@@ -300,9 +407,22 @@ export function useChat(data: DataAdapter, courseId: string) {
       ]);
       controller.current = null;
       setRunning(false);
-      data.chats(courseId).then(setSessions, () => undefined);
+      loadSessions();
     }
     return true;
+  };
+
+  /** Asks the question that failed again, in place of the failed attempt. */
+  const retry = () => {
+    const ask = lastAsk.current;
+    if (!ask || running) return;
+    setItems((all) =>
+      all.slice(
+        0,
+        all.findLastIndex((item) => item.kind === "user"),
+      ),
+    );
+    void send(...ask);
   };
 
   return {
@@ -314,6 +434,10 @@ export function useChat(data: DataAdapter, courseId: string) {
     effort,
     choose,
     sessions,
+    sessionsError,
+    loadSessions,
+    restoring,
+    retry,
     chatId,
     mode,
     setMode: (next: ChatMode) => {

@@ -1,21 +1,29 @@
 import {
+  CircleAlert,
   CircleCheck,
   CircleX,
   ClipboardList,
   History,
   LoaderCircle,
   RotateCcw,
-  Sparkles,
   Timer,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
+import { ConnectDialog } from "@/components/agent/ConnectDialog";
 import { ModelMenu } from "@/components/agent/ModelMenu";
 import { useAgentChoice } from "@/components/agent/use-chat";
 import { Markdown } from "@/components/Markdown";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { EmptyState, LoadingState } from "@/components/ui/states";
+import { Button, ButtonLink } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { EmptyState, LoadingState, RetryButton } from "@/components/ui/states";
 import { HttpError } from "@/lib/adapter";
 import type { ImageSource } from "@/lib/assets";
 import { data } from "@/lib/data";
@@ -33,19 +41,25 @@ import type {
 import { type Strings, useT } from "@/lib/i18n";
 import { cn, errorMessage } from "@/lib/utils";
 
+type AgentChoice = ReturnType<typeof useAgentChoice>;
 type Draft = {
   hash: string;
   answers: Record<string, Answer>;
   startedAt: string;
   timer: boolean;
+  /** When the countdown was switched on. */
+  timerAt?: string;
 };
 
-const draftKey = (c: string, e: string) => `marginalia:exam-draft:${c}:${e}`;
-function loadDraft(c: string, e: string, hash: string): Draft {
-  try {
-    const value = JSON.parse(localStorage.getItem(draftKey(c, e)) ?? "null");
-    if (value?.hash === hash && value.answers) return value;
-  } catch {}
+/** By the exam's own id: another exam made later under the same name must not find these answers. */
+const draftKey = (exam: string) => `marginalia:exam-draft:${exam}`;
+function loadDraft(exam: string, oldName: string, hash: string): Draft {
+  // Answers from before exams had ids of their own are under the name; they are moved with the first change.
+  for (const key of [draftKey(exam), draftKey(oldName)])
+    try {
+      const value = JSON.parse(localStorage.getItem(key) ?? "null");
+      if (value?.hash === hash && value.answers) return value;
+    } catch {}
   return {
     hash,
     answers: {},
@@ -70,6 +84,12 @@ const TONES: Record<
   pending: "brand",
 };
 
+const when = (value: string, lang: string) =>
+  new Date(value).toLocaleString(lang, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+
 /** `{{n}}` blanks shown as numbered gaps; the inputs sit under the prompt. */
 const showBlanks = (prompt: string) =>
   prompt.replace(/\{\{(\d+)\}\}/g, (_, n) => ` **(${n})** ＿＿＿ `);
@@ -87,13 +107,17 @@ export function QuizView({
   courseId,
   detail,
   source,
+  setupPath,
 }: {
   courseId: string;
   detail: ExamDetail;
   source: ImageSource;
+  setupPath: string;
 }) {
   const { t } = useT();
   const examId = detail.exam.id;
+  const oldName = `${courseId}:${examId}`;
+  const examKey = detail.exam.uid ?? oldName;
   const [quiz, setQuiz] = useState<Quiz | null | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -102,38 +126,91 @@ export function QuizView({
   const [submitting, setSubmitting] = useState(false);
   const [onlyWrong, setOnlyWrong] = useState(false);
   // The quiz was regenerated after this page loaded it: answers no longer match the questions on the server.
-  const [outdated, setOutdated] = useState(false);
+  const [refused, setRefused] = useState(false);
+  // The hash the exam page knew when these questions were loaded; a different one later means a new quiz.
+  const known = detail.quiz?.hash;
+  const [loadedWith, setLoadedWith] = useState(known);
+  const [confirming, setConfirming] = useState(false);
+  // In the address, so a reload or a shared link opens the same past attempt.
+  const [params, setParams] = useSearchParams();
+  const attemptId = params.get("attempt");
+  const openAttempt = (id: string | null) => {
+    setParams(id ? { attempt: id } : {}, { preventScrollReset: true });
+    window.scrollTo({ top: 0 });
+  };
+  const agent = useAgentChoice(data);
 
   const load = useCallback(() => {
     setQuiz(undefined);
-    setAttempt(null);
-    setOutdated(false);
+    setRefused(false);
+    setError(null);
     data.quiz(courseId, examId).then(
       (value) => {
         setQuiz(value);
-        if (value) setDraft(loadDraft(courseId, examId, value.hash));
+        if (value) setDraft(loadDraft(examKey, oldName, value.hash));
       },
       (reason) => setError(errorMessage(reason)),
     );
     data.attempts(courseId, examId).then(setHistory, () => setHistory([]));
-  }, [courseId, examId]);
+  }, [courseId, examId, examKey, oldName]);
   useEffect(load, [load]);
+  useEffect(() => {
+    if (!attemptId) {
+      setAttempt(null);
+      setOnlyWrong(false);
+      return;
+    }
+    if (attempt?.id === attemptId) return;
+    let current = true;
+    data.attempt(courseId, examId, attemptId).then(
+      (value) => current && setAttempt(value),
+      (reason) => {
+        if (!current) return;
+        toast.error(t.attemptFailed, { description: errorMessage(reason) });
+        setParams({}, { replace: true });
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [attemptId, attempt, courseId, examId, setParams, t]);
+  // The page learns of a regenerated quiz when its job ends. Nothing answered yet: just show the new questions.
+  const outdated =
+    refused || (!!quiz && known !== loadedWith && known !== quiz.hash);
+  const untouched = !Object.values(draft?.answers ?? {}).some(answered);
+  useEffect(() => {
+    if (!outdated || !untouched || refused) return;
+    setLoadedWith(known);
+    load();
+  }, [outdated, untouched, refused, known, load]);
   useEffect(() => {
     if (!draft) return;
     try {
-      localStorage.setItem(draftKey(courseId, examId), JSON.stringify(draft));
+      localStorage.setItem(draftKey(examKey), JSON.stringify(draft));
+      if (examKey !== oldName) localStorage.removeItem(draftKey(oldName));
     } catch {}
-  }, [draft, courseId, examId]);
+  }, [draft, examKey, oldName]);
 
   if (error)
-    return <EmptyState tone="error" title={t.saveFailed} description={error} />;
-  if (quiz === undefined) return <LoadingState label={t.loading} />;
+    return (
+      <EmptyState
+        tone="error"
+        icon={CircleAlert}
+        title={t.quizFailed}
+        description={error}
+        action={<RetryButton label={t.tryAgain} onClick={load} />}
+      />
+    );
+  if (quiz === undefined || (attemptId && !attempt))
+    return <LoadingState label={t.loading} />;
   if (!quiz || !draft)
     return (
       <EmptyState
         icon={ClipboardList}
         title={t.noQuiz}
-        description={data.editable ? t.noQuizHint : undefined}
+        action={
+          data.editable && <ButtonLink to={setupPath}>{t.goSetup}</ButtonLink>
+        }
         className="py-16"
       />
     );
@@ -143,14 +220,13 @@ export function QuizView({
     ? (attempt.questions ??
       (attempt.quizHash === quiz.hash ? quiz.questions : []))
     : quiz.questions;
-  const count = questions.filter((q) => answered(draft.answers[q.id])).length;
+  const missing = questions.filter((q) => !answered(draft.answers[q.id]));
+  const count = questions.length - missing.length;
   const limit = (detail.exam.options?.minutes ?? 60) * 60;
   const setAnswer = (id: string, value: Answer) =>
     setDraft({ ...draft, answers: { ...draft.answers, [id]: value } });
 
   const submit = async () => {
-    const missing = questions.length - count;
-    if (missing && !window.confirm(t.submitConfirm(missing))) return;
     setSubmitting(true);
     try {
       const result = await data.submitAttempt(courseId, examId, quiz, {
@@ -165,28 +241,23 @@ export function QuizView({
         summary(result),
         ...old.filter((a) => a.id !== result.id),
       ]);
-      window.scrollTo({ top: 0 });
+      // Handed in: the next try starts from an empty paper.
+      setDraft({
+        hash: quiz.hash,
+        answers: {},
+        startedAt: new Date().toISOString(),
+        timer: false,
+      });
+      openAttempt(result.id);
     } catch (reason) {
       if (reason instanceof HttpError && reason.status === 409) {
-        setOutdated(true);
+        setRefused(true);
         window.scrollTo({ top: 0 });
-      } else toast.error(t.saveFailed, { description: errorMessage(reason) });
+      } else toast.error(t.submitFailed, { description: errorMessage(reason) });
     } finally {
       setSubmitting(false);
     }
   };
-  const restart = () => {
-    setAttempt(null);
-    setOnlyWrong(false);
-    setDraft({
-      hash: quiz.hash,
-      answers: {},
-      startedAt: new Date().toISOString(),
-      timer: draft.timer,
-    });
-    window.scrollTo({ top: 0 });
-  };
-
   const review = attempt !== null;
   const stale = review && attempt.quizHash !== quiz.hash && !attempt.questions;
   const shown =
@@ -198,14 +269,20 @@ export function QuizView({
     questions.some((q) => attempt.results[q.id]?.status === "pending");
 
   return (
-    <main className="mx-auto grid w-full max-w-3xl gap-4 px-4 pb-28 pt-6 sm:px-6 sm:pt-8">
-      {outdated && (
+    <div className="mx-auto grid w-full max-w-3xl gap-4 px-4 pb-28 pt-6 sm:px-6 sm:pt-8">
+      {outdated && !review && (
         <section
           role="alert"
-          className="flex flex-wrap items-center gap-3 rounded-[10px] border border-warning/50 bg-warning/10 p-4 text-[13.5px]"
+          className="flex flex-wrap items-center gap-3 rounded-[10px] border border-warning/50 bg-warning/10 p-4 text-[0.84375rem]"
         >
           <span className="min-w-0 flex-1 basis-64">{t.quizOutdated}</span>
-          <Button size="sm" onClick={load}>
+          <Button
+            size="sm"
+            onClick={() => {
+              setLoadedWith(known);
+              load();
+            }}
+          >
             <RotateCcw /> {t.reloadQuiz}
           </Button>
         </section>
@@ -214,10 +291,12 @@ export function QuizView({
         <section className="rounded-[10px] border border-border bg-card p-4 shadow-edge sm:p-5">
           <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
             <div>
-              <p className="text-[12.5px] text-muted-foreground">{t.score}</p>
-              <p className="nums text-[30px] font-semibold tracking-tight">
+              <p className="text-[0.78125rem] text-muted-foreground">
+                {t.score}
+              </p>
+              <p className="nums text-[1.875rem] font-semibold tracking-tight">
                 {attempt.score}
-                <span className="text-[16px] font-normal text-muted-foreground">
+                <span className="text-[1rem] font-normal text-muted-foreground">
                   {" "}
                   / {attempt.maxScore}
                 </span>
@@ -246,42 +325,34 @@ export function QuizView({
               >
                 {t.onlyWrong}
               </Button>
-              <Button variant="outline" size="sm" onClick={restart}>
-                <RotateCcw /> {t.retry}
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => openAttempt(null)}
+              >
+                <RotateCcw /> {untouched ? t.retry : t.backToAnswering}
               </Button>
             </div>
           </div>
           {pending && (
-            <p className="mt-3 text-[12.5px] text-muted-foreground">
+            <p className="mt-3 text-[0.78125rem] text-muted-foreground">
               {data.editable ? t.pendingNote : t.pendingStatic}
             </p>
           )}
           {stale && (
-            <p className="mt-3 text-[12.5px] text-warning">{t.quizChanged}</p>
+            <p className="mt-3 text-[0.78125rem] text-warning">
+              {t.quizChanged}
+            </p>
           )}
         </section>
       ) : (
-        <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[0.78125rem] text-muted-foreground">
           <span>{t.questions(questions.length)}</span>
-          <span>·</span>
           <span>
             {t.points(questions.reduce((sum, q) => sum + q.points, 0))}
           </span>
           {history.length > 0 && (
-            <HistoryMenu
-              t={t}
-              history={history}
-              onOpen={async (id) => {
-                try {
-                  setAttempt(await data.attempt(courseId, examId, id));
-                  window.scrollTo({ top: 0 });
-                } catch (reason) {
-                  toast.error(t.saveFailed, {
-                    description: errorMessage(reason),
-                  });
-                }
-              }}
-            />
+            <HistoryMenu t={t} history={history} onOpen={openAttempt} />
           )}
         </div>
       )}
@@ -310,17 +381,60 @@ export function QuizView({
               courseId={courseId}
               examId={examId}
               source={source}
+              agent={agent}
             />
           </li>
         ))}
       </ol>
       {!review && (
-        <div className="fixed inset-x-0 bottom-0 z-20 border-t border-hairline bg-background/95 backdrop-blur-md">
+        <div className="fixed inset-x-0 bottom-0 z-20 border-t border-hairline bg-background/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md">
           <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 sm:px-6">
-            <span className="nums text-[12.5px] text-muted-foreground">
-              {t.answered(count, questions.length)}
-            </span>
-            <label className="flex items-center gap-1.5 text-[12.5px]">
+            <Popover>
+              <PopoverTrigger
+                render={
+                  <Button variant="outline" size="sm" className="nums">
+                    {t.answered(count, questions.length)}
+                  </Button>
+                }
+              />
+              <PopoverContent side="top" align="start" className="w-64">
+                <p className="mb-2 text-[0.78125rem] font-medium">
+                  {t.goToQuestion}
+                </p>
+                <ol className="grid grid-cols-6 gap-1.5">
+                  {questions.map((question, index) => {
+                    const done = !missing.includes(question);
+                    return (
+                      <li key={question.id}>
+                        <a
+                          href={`#q-${question.id}`}
+                          aria-label={t.questionState(index + 1, done)}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            const card = document.getElementById(
+                              `q-${question.id}`,
+                            );
+                            card?.scrollIntoView({ block: "start" });
+                            card
+                              ?.querySelector<HTMLElement>("input, textarea")
+                              ?.focus({ preventScroll: true });
+                          }}
+                          className={cn(
+                            "nums grid h-8 place-items-center rounded-[5px] border text-[0.78125rem] outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:h-9",
+                            done
+                              ? "border-brand bg-brand-soft font-medium text-brand"
+                              : "border-border hover:bg-muted",
+                          )}
+                        >
+                          {index + 1}
+                        </a>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </PopoverContent>
+            </Popover>
+            <label className="flex items-center gap-1.5 text-[0.78125rem]">
               <input
                 type="checkbox"
                 className="size-3.5 accent-[var(--brand)]"
@@ -329,21 +443,25 @@ export function QuizView({
                   setDraft({
                     ...draft,
                     timer: event.target.checked,
-                    startedAt: event.target.checked
-                      ? new Date().toISOString()
-                      : draft.startedAt,
+                    timerAt: new Date().toISOString(),
                   });
                 }}
               />
               <Timer className="size-3.5" aria-hidden /> {t.timer}
             </label>
             {draft.timer && (
-              <Countdown startedAt={draft.startedAt} limit={limit} t={t} />
+              <Countdown
+                startedAt={draft.timerAt ?? draft.startedAt}
+                limit={limit}
+                t={t}
+              />
             )}
             <Button
               className="ml-auto"
-              disabled={submitting}
-              onClick={() => void submit()}
+              disabled={submitting || outdated}
+              onClick={() =>
+                missing.length ? setConfirming(true) : void submit()
+              }
             >
               {submitting && <LoaderCircle className="animate-spin" />}
               {t.submit}
@@ -351,7 +469,15 @@ export function QuizView({
           </div>
         </div>
       )}
-    </main>
+      <ConfirmDialog
+        open={confirming}
+        onClose={() => setConfirming(false)}
+        title={t.submitConfirm(missing.length)}
+        confirm={t.submitAnyway}
+        cancel={t.backToAnswering}
+        onConfirm={() => void submit()}
+      />
+    </div>
   );
 }
 
@@ -383,16 +509,14 @@ function Countdown({
       <span
         role="timer"
         className={cn(
-          "nums text-[13px] font-medium",
+          "nums text-[0.8125rem] font-medium",
           left < 0 && "text-destructive",
         )}
       >
         {t.timeLeft} {clock(left)}
       </span>
       {left < 0 && (
-        <span className="text-[12px] text-destructive max-sm:hidden">
-          {t.timeUp}
-        </span>
+        <span className="text-[0.75rem] text-destructive">{t.timeUp}</span>
       )}
     </>
   );
@@ -407,29 +531,39 @@ function HistoryMenu({
   history: AttemptSummary[];
   onOpen: (id: string) => void;
 }) {
+  const { lang } = useT();
+  const [open, setOpen] = useState(false);
   return (
-    <details className="relative ml-auto">
-      <summary className="flex cursor-pointer list-none items-center gap-1 rounded-[5px] px-2 py-1 hover:bg-muted">
-        <History className="size-3.5" aria-hidden /> {t.history} (
-        {history.length})
-      </summary>
-      <ul className="absolute right-0 z-10 mt-1 grid w-64 gap-0.5 rounded-[8px] border border-border bg-popover p-1 shadow-floating">
-        {history.map((item) => (
-          <li key={item.id}>
-            <button
-              type="button"
-              onClick={() => onOpen(item.id)}
-              className="flex w-full items-center justify-between rounded-[5px] px-2 py-1.5 text-left text-[12.5px] hover:bg-muted"
-            >
-              <span>{new Date(item.submittedAt).toLocaleString()}</span>
-              <span className="nums font-medium">
-                {item.score} / {item.maxScore}
-              </span>
-            </button>
-          </li>
-        ))}
-      </ul>
-    </details>
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        render={
+          <Button variant="ghost" size="sm" className="ml-auto">
+            <History /> {t.history} ({history.length})
+          </Button>
+        }
+      />
+      <PopoverContent align="end" className="w-72 p-1">
+        <ul className="grid gap-0.5">
+          {history.map((item) => (
+            <li key={item.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onOpen(item.id);
+                }}
+                className="flex w-full items-center justify-between gap-3 rounded-[5px] px-2 py-1.5 text-left text-[0.78125rem] outline-none hover:bg-muted focus-visible:bg-muted pointer-coarse:py-2.5"
+              >
+                <span>{when(item.submittedAt, lang)}</span>
+                <span className="nums font-medium">
+                  {item.score} / {item.maxScore}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -439,35 +573,43 @@ function AnswerInput({
   onChange,
   disabled,
   source,
+  label,
 }: {
   question: Question;
   value: Answer | undefined;
   onChange: (value: Answer) => void;
   disabled: boolean;
   source: ImageSource;
+  /** Names the question for screen readers, which jump from field to field. */
+  label: string;
 }) {
   const { t } = useT();
   if (question.type === "choice") {
     const picked = Array.isArray(value) ? value : [];
     return (
       <fieldset className="grid gap-1.5" disabled={disabled}>
-        <legend className="sr-only">{t.yourAnswer}</legend>
+        <legend className="sr-only">{label}</legend>
         {question.multiple && (
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-[0.75rem] text-muted-foreground">
             {t.choiceMultiple}
           </p>
         )}
         {question.options?.map((option) => {
           const checked = picked.includes(option.id);
+          const right = disabled && question.answer?.includes(option.id);
           return (
             <label
               key={option.id}
               className={cn(
-                "flex cursor-pointer items-start gap-2.5 rounded-[8px] border px-3 py-2.5 text-[14px] transition-colors",
-                checked
-                  ? "border-brand bg-brand-soft"
-                  : "border-border hover:bg-muted",
-                disabled && "cursor-default",
+                "flex cursor-pointer items-start gap-2.5 rounded-[8px] border px-3 py-2.5 text-[0.875rem] transition-colors",
+                right
+                  ? "border-success bg-success/10"
+                  : checked && disabled
+                    ? "border-destructive bg-destructive/8"
+                    : checked
+                      ? "border-brand bg-brand-soft"
+                      : "border-border",
+                disabled ? "cursor-default" : !checked && "hover:bg-muted",
               )}
             >
               <input
@@ -492,6 +634,16 @@ function AnswerInput({
                 variant="inline"
                 className="min-w-0 flex-1"
               />
+              {disabled && (right || checked) && (
+                <span
+                  className={cn(
+                    "shrink-0 text-[0.75rem] font-medium",
+                    right ? "text-success" : "text-destructive",
+                  )}
+                >
+                  {right ? t.correctAnswer : t.yourPick}
+                </span>
+              )}
             </label>
           );
         })}
@@ -503,13 +655,10 @@ function AnswerInput({
     return (
       <div className="grid gap-2 sm:grid-cols-2">
         {question.blanks?.map((_, i) => (
-          <label
-            // biome-ignore lint/suspicious/noArrayIndexKey: blanks are numbered positions
-            key={i}
-            className="flex items-center gap-2 text-[13px]"
-          >
+          <label key={i} className="flex items-center gap-2 text-[0.8125rem]">
             <span className="nums w-7 shrink-0 font-medium">({i + 1})</span>
             <input
+              aria-label={`${label} (${i + 1})`}
               value={values[i] ?? ""}
               disabled={disabled}
               onChange={(event) => {
@@ -518,7 +667,7 @@ function AnswerInput({
                 next[i] = event.target.value;
                 onChange(next);
               }}
-              className="h-9 min-w-0 flex-1 rounded-[6px] border border-border bg-background px-3 text-[14px] outline-none focus-visible:border-foreground/40 disabled:opacity-80"
+              className="h-9 min-w-0 flex-1 rounded-[6px] border border-border bg-background px-3 text-[0.875rem] outline-none focus-visible:border-foreground/40 disabled:opacity-80"
             />
           </label>
         ))}
@@ -532,19 +681,16 @@ function AnswerInput({
       onChange={(event) => onChange(event.target.value)}
       placeholder={t.answerPlaceholder}
       rows={question.type === "essay" ? 9 : question.type === "calc" ? 7 : 5}
-      aria-label={t.yourAnswer}
-      className="w-full rounded-[8px] border border-border bg-background px-3 py-2.5 text-[14px] leading-relaxed outline-none focus-visible:border-foreground/40 disabled:opacity-80"
+      aria-label={label}
+      className="w-full rounded-[8px] border border-border bg-background px-3 py-2.5 text-[0.875rem] leading-relaxed outline-none focus-visible:border-foreground/40 disabled:opacity-80"
     />
   );
 }
 
-function correctAnswer(question: Question) {
-  if (question.type === "choice") return (question.answer ?? []).join("、");
-  if (question.type === "fill")
-    return (question.blanks ?? [])
-      .map((accepted, i) => `(${i + 1}) ${accepted.join(" / ")}`)
-      .join("　");
-  return "";
+function correctBlanks(question: Question) {
+  return (question.blanks ?? [])
+    .map((accepted, i) => `(${i + 1}) ${accepted.join(" / ")}`)
+    .join("　");
 }
 
 function QuestionCard({
@@ -558,6 +704,7 @@ function QuestionCard({
   courseId,
   examId,
   source,
+  agent,
 }: {
   number: number;
   question: Question;
@@ -569,15 +716,17 @@ function QuestionCard({
   courseId: string;
   examId: string;
   source: ImageSource;
+  agent: AgentChoice;
 }) {
   const { t } = useT();
   const result = attempt?.results[question.id];
   const subjective = SUBJECTIVE.has(question.type);
   return (
     <article
+      id={`q-${question.id}`}
       aria-labelledby={`q-${question.id}-title`}
       className={cn(
-        "rounded-[10px] border bg-card p-4 shadow-edge sm:p-5",
+        "scroll-mt-28 rounded-[10px] border bg-card p-4 shadow-edge sm:p-5",
         result?.status === "incorrect" || result?.status === "blank"
           ? "border-destructive/40"
           : result?.status === "partial"
@@ -586,22 +735,22 @@ function QuestionCard({
       )}
     >
       <header className="mb-2.5 flex flex-wrap items-center gap-1.5">
-        <h3
+        <h2
           id={`q-${question.id}-title`}
-          className="nums mr-1 text-[14px] font-semibold"
+          className="nums mr-1 text-[0.875rem] font-semibold"
         >
           {number}.
-        </h3>
+        </h2>
         <Badge>{t.typeNames[question.type]}</Badge>
-        <Badge tone={question.origin === "past" ? "warning" : "neutral"}>
-          {question.origin === "past" ? t.pastTag : t.newTag}
-        </Badge>
+        {question.origin === "past" && (
+          <Badge tone="warning">{t.pastTag}</Badge>
+        )}
         {question.topic && (
-          <span className="text-[12px] text-muted-foreground">
+          <span className="text-[0.75rem] text-muted-foreground">
             {question.topic}
           </span>
         )}
-        <span className="ml-auto flex items-center gap-1.5 text-[12px] text-muted-foreground">
+        <span className="ml-auto flex items-center gap-1.5 text-[0.75rem] text-muted-foreground">
           {result && (
             <Badge tone={TONES[result.status]}>
               {result.status === "correct" ? (
@@ -633,19 +782,20 @@ function QuestionCard({
           onChange={onAnswer}
           disabled={attempt !== null}
           source={source}
+          label={t.questionLabel(number)}
         />
       </div>
       {attempt && (
         <div className="mt-4 grid gap-3 border-t border-hairline pt-3">
-          {!subjective && (
-            <p className="text-[13.5px]">
+          {question.type === "fill" && (
+            <p className="text-[0.84375rem]">
               <span className="font-medium">{t.correctAnswer}：</span>
-              {correctAnswer(question)}
+              {correctBlanks(question)}
             </p>
           )}
           {question.solution && (
             <div>
-              <p className="mb-1 text-[12.5px] font-medium text-muted-foreground">
+              <p className="mb-1 text-[0.78125rem] font-medium text-muted-foreground">
                 {t.solution}
               </p>
               <Markdown markdown={question.solution} source={source} />
@@ -653,10 +803,10 @@ function QuestionCard({
           )}
           {question.rubric && question.rubric.length > 0 && (
             <div>
-              <p className="mb-1 text-[12.5px] font-medium text-muted-foreground">
+              <p className="mb-1 text-[0.78125rem] font-medium text-muted-foreground">
                 {t.rubric}
               </p>
-              <ul className="list-disc pl-5 text-[13.5px]">
+              <ul className="list-disc pl-5 text-[0.84375rem]">
                 {question.rubric.map((item) => (
                   <li key={item.point}>
                     {item.point}（{t.points(item.points)}）
@@ -673,6 +823,7 @@ function QuestionCard({
               onGraded={onGraded}
               courseId={courseId}
               examId={examId}
+              agent={agent}
             />
           )}
         </div>
@@ -682,32 +833,32 @@ function QuestionCard({
 }
 
 function GradingView({ grading, n }: { grading: Grading; n: number }) {
-  const { t } = useT();
+  const { t, lang } = useT();
   return (
     <div className="rounded-[8px] border border-border bg-background p-3">
-      <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+      <div className="flex flex-wrap items-center gap-2 text-[0.78125rem]">
         <span className="font-medium">{t.gradingN(n)}</span>
         <Badge tone={TONES[grading.verdict]}>{t.status[grading.verdict]}</Badge>
         <span className="nums font-medium">
           {grading.score} / {grading.maxScore}
         </span>
         <span className="ml-auto text-muted-foreground">
-          {new Date(grading.createdAt).toLocaleString()}
+          {when(grading.createdAt, lang)}
         </span>
       </div>
       {grading.summary && (
-        <p className="mt-2 text-[13.5px]">{grading.summary}</p>
+        <p className="mt-2 text-[0.84375rem]">{grading.summary}</p>
       )}
       {grading.issues.length > 0 && (
         <div className="mt-2">
-          <p className="text-[12px] font-medium text-muted-foreground">
+          <p className="text-[0.75rem] font-medium text-muted-foreground">
             {t.issues}
           </p>
           <ul className="mt-1 grid gap-1.5">
             {grading.issues.map((issue) => (
               <li
                 key={`${issue.quote}-${issue.problem}`}
-                className="rounded-[6px] bg-muted/60 px-2.5 py-2 text-[13px]"
+                className="rounded-[6px] bg-muted/60 px-2.5 py-2 text-[0.8125rem]"
               >
                 {issue.quote && (
                   <q className="block text-muted-foreground">{issue.quote}</q>
@@ -725,17 +876,17 @@ function GradingView({ grading, n }: { grading: Grading; n: number }) {
       )}
       {grading.missing.length > 0 && (
         <div className="mt-2">
-          <p className="text-[12px] font-medium text-muted-foreground">
+          <p className="text-[0.75rem] font-medium text-muted-foreground">
             {t.missing}
           </p>
-          <ul className="list-disc pl-5 text-[13px]">
+          <ul className="list-disc pl-5 text-[0.8125rem]">
             {grading.missing.map((item) => (
               <li key={item}>{item}</li>
             ))}
           </ul>
         </div>
       )}
-      <details className="mt-2 text-[12.5px]">
+      <details className="mt-2 text-[0.78125rem]">
         <summary className="cursor-pointer text-muted-foreground">
           {t.yourAnswer}
         </summary>
@@ -752,6 +903,7 @@ function AgentGrading({
   onGraded,
   courseId,
   examId,
+  agent,
 }: {
   question: Question;
   attempt: Attempt;
@@ -759,15 +911,16 @@ function AgentGrading({
   onGraded: (attempt: Attempt) => void;
   courseId: string;
   examId: string;
+  agent: AgentChoice;
 }) {
   const { t } = useT();
+  const [connecting, setConnecting] = useState(false);
   const gradings = attempt.gradings[question.id] ?? [];
   const original = attempt.answers[question.id];
   const latest =
     gradings.at(-1)?.answer ?? (typeof original === "string" ? original : "");
   const [text, setText] = useState(latest);
   const [busy, setBusy] = useState(false);
-  const agent = useAgentChoice(data);
   useEffect(() => setText(latest), [latest]);
   if (!canGrade && !gradings.length) return null;
   const grade = async () => {
@@ -796,7 +949,7 @@ function AgentGrading({
   return (
     <div className="grid gap-2">
       {gradings.length > 0 && (
-        <p className="text-[12.5px] font-medium text-muted-foreground">
+        <p className="text-[0.78125rem] font-medium text-muted-foreground">
           {t.gradings}
         </p>
       )}
@@ -806,13 +959,13 @@ function AgentGrading({
       {canGrade && (
         <>
           {gradings.length > 0 && (
-            <label className="grid gap-1.5 text-[12.5px] font-medium">
+            <label className="grid gap-1.5 text-[0.78125rem] font-medium">
               {t.rewrite}
               <textarea
                 value={text}
                 onChange={(event) => setText(event.target.value)}
                 rows={6}
-                className="w-full rounded-[8px] border border-border bg-background px-3 py-2.5 text-[14px] font-normal leading-relaxed outline-none focus-visible:border-foreground/40"
+                className="w-full rounded-[8px] border border-border bg-background px-3 py-2.5 text-[0.875rem] font-normal leading-relaxed outline-none focus-visible:border-foreground/40"
               />
             </label>
           )}
@@ -823,19 +976,28 @@ function AgentGrading({
               model={agent.model}
               effort={agent.effort}
               onChoose={agent.choose}
-              onManage={() => void agent.loadAccounts()}
+              onManage={() => setConnecting(true)}
               disabled={busy}
             />
             <Button
               size="sm"
               className="ml-auto"
-              disabled={busy || !text.trim() || !agent.account}
-              onClick={() => void grade()}
+              disabled={busy || !text.trim() || !agent.accounts}
+              onClick={() =>
+                agent.account ? void grade() : setConnecting(true)
+              }
             >
-              {busy ? <LoaderCircle className="animate-spin" /> : <Sparkles />}
+              {busy && <LoaderCircle className="animate-spin" />}
               {busy ? t.grading : gradings.length ? t.regrade : t.agentGrade}
             </Button>
           </div>
+          <ConnectDialog
+            open={connecting}
+            onOpenChange={setConnecting}
+            accounts={agent.accounts ?? []}
+            error={agent.accountError}
+            onRefresh={agent.loadAccounts}
+          />
         </>
       )}
     </div>

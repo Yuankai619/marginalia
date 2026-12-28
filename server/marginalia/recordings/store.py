@@ -16,7 +16,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from .. import config
+from .. import config, trash
 from ..course_access import check_course
 from ..store import Course, atomic_output, read_json
 
@@ -86,6 +86,13 @@ def save(record: dict) -> None:
     persist(folder(record["id"]) / "session.json", record)
 
 
+def update(record: dict, **changes) -> None:
+    """Save only these changes, for a caller whose copy may be old: the title can be edited while a job runs."""
+    with lock:
+        record.update({**load(record["id"]), **changes})
+        save(record)
+
+
 def load(rid: str) -> dict:
     folder(rid)
     try:
@@ -106,7 +113,8 @@ def active(rid: str) -> bool:
 def original(record: dict) -> dict | None:
     rid = record["id"]
     cid = f"class-{rid}"
-    if record["course"] != cid and not Course(cid).exists():
+    # A deleted course that can still be restored keeps its id.
+    if record["course"] != cid and not Course(cid).exists() and cid not in trash.reserved_courses():
         marker = read_json(private(rid, "auto.json"))
         if marker and marker.get("course") == cid:
             return marker
@@ -181,7 +189,7 @@ def create(
     if cid is None:
         target = Course(f"class-{rid}")
         target.materials.mkdir(parents=True)
-        target.save_info({"title": title})
+        target.save_info({"title": title, "uid": uuid4().hex})
         persist(private(rid, "auto.json"), {"course": target.id, "title": title})
         cid = target.id
     record = {

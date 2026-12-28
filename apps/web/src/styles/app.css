@@ -46,7 +46,7 @@
   --card: oklch(1 0 0);
   --popover: oklch(1 0 0);
   --muted: oklch(0.952 0.004 95);
-  --muted-foreground: oklch(0.5 0.01 95);
+  --muted-foreground: oklch(0.46 0.01 95);
   --border: oklch(0.905 0.005 95);
   --hairline: oklch(0.925 0.004 95);
   --ring: oklch(0.5 0.08 185);
@@ -54,17 +54,17 @@
   --brand: oklch(0.46 0.075 185);
   --brand-foreground: oklch(0.985 0 0);
   --brand-soft: oklch(0.46 0.075 185 / 0.1);
-  --destructive: oklch(0.56 0.19 27);
-  --warning: oklch(0.62 0.13 70);
-  --success: oklch(0.55 0.11 155);
+  --destructive: oklch(0.52 0.19 27);
+  --warning: oklch(0.51 0.11 65);
+  --success: oklch(0.48 0.1 155);
   --sidebar: oklch(0.975 0.003 95);
   --mark: oklch(0.93 0.11 100 / 0.75);
 
-  --alert-note: oklch(0.55 0.12 250);
-  --alert-tip: oklch(0.55 0.12 155);
+  --alert-note: oklch(0.5 0.12 250);
+  --alert-tip: oklch(0.48 0.1 155);
   --alert-important: oklch(0.52 0.15 300);
-  --alert-warning: oklch(0.62 0.13 70);
-  --alert-caution: oklch(0.56 0.19 27);
+  --alert-warning: oklch(0.51 0.11 65);
+  --alert-caution: oklch(0.52 0.19 27);
 }
 
 .dark {
@@ -74,7 +74,7 @@
   --card: oklch(0.205 0.004 95);
   --popover: oklch(0.22 0.004 95);
   --muted: oklch(0.245 0.004 95);
-  --muted-foreground: oklch(0.69 0.008 95);
+  --muted-foreground: oklch(0.74 0.008 95);
   --border: oklch(1 0 0 / 0.1);
   --hairline: oklch(1 0 0 / 0.07);
   --ring: oklch(0.7 0.08 185);
@@ -139,7 +139,7 @@
 /* --- Notes ------------------------------------------------------------ */
 
 .prose-note {
-  font-size: 15px;
+  font-size: 0.9375rem;
   line-height: 1.85;
   letter-spacing: 0.01em;
   color: var(--foreground);
@@ -222,7 +222,7 @@
 }
 .prose-note pre {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.78125rem;
   line-height: 1.6;
   padding: 12px 14px;
   border-radius: 8px;
@@ -354,7 +354,7 @@
 
 /* Chat replies use the same note typography, a size down. */
 .prose-chat {
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   line-height: 1.75;
 }
 .prose-chat :where(p, ul, ol, table, pre, details, .alert, .mermaid-block) {
@@ -370,6 +370,7 @@
 }
 
 .timestamp {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 0.25em;
@@ -379,7 +380,7 @@
   margin: 0 0.15em;
   border-radius: 999px;
   font-family: var(--font-mono);
-  font-size: 0.74em;
+  font-size: 0.8em;
   line-height: 1;
   letter-spacing: 0;
   white-space: nowrap;
@@ -471,11 +472,61 @@ span.timestamp {
     transform: translateX(300%);
   }
 }
+/* Quick loads finish before this shows, so paging through slides does not flash a loader. */
+@keyframes appear-late {
+  from {
+    opacity: 0;
+  }
+}
+.appear-late {
+  animation: appear-late 200ms 250ms both;
+}
 .line-loader-bar {
   animation: line-loader 1.4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
 
+/* Phones and tablets: comfortable tap targets, and no zoom-in when a field smaller than 16px gets focus. */
+@media (pointer: coarse) {
+  input:not([type="checkbox"], [type="radio"]),
+  textarea,
+  select,
+  .cm-content {
+    font-size: max(1rem, 16px) !important;
+  }
+  input:is([type="checkbox"], [type="radio"]) {
+    width: 1.25rem;
+    height: 1.25rem;
+    flex-shrink: 0;
+  }
+  button.timestamp::after {
+    content: "";
+    position: absolute;
+    inset: -0.6rem -0.2rem;
+  }
+}
+
+/* Printing a note or a handout: the text only, without bars, tables of contents and buttons. */
+@media print {
+  header,
+  nav,
+  button:not(.timestamp, .figure button, .mermaid-block button),
+  [role="toolbar"],
+  .no-print {
+    display: none !important;
+  }
+  .prose-note section,
+  .prose-note :where(figure, table, .alert) {
+    break-inside: avoid;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
   .agent-shimmer {
     animation: none;
     color: var(--foreground);
@@ -487,6 +538,7 @@ span.timestamp {
     opacity: 0.6;
   }
   .rise-in,
+  .appear-late,
   .line-loader-bar {
     animation: none;
   }

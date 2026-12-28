@@ -1,5 +1,6 @@
 import { MessageCircleQuestion } from "lucide-react";
 import { type RefObject, useEffect, useState } from "react";
+import { clamp } from "@/lib/utils";
 
 /** A small「問助教」button that follows a text selection inside `scope`. */
 export function AskSelection({
@@ -35,9 +36,15 @@ export function AskSelection({
         ? "transcript"
         : "note";
       const rect = range.getBoundingClientRect();
+      // Touch selections have the system menu above them, so the button goes below; it stays on screen either way.
+      const touch = window.matchMedia("(pointer: coarse)").matches;
       const next = {
-        x: rect.left + rect.width / 2,
-        y: rect.top,
+        x: clamp(rect.left + rect.width / 2, 60, window.innerWidth - 60),
+        y: clamp(
+          touch ? rect.bottom + 28 : rect.top - 38,
+          8,
+          window.innerHeight - 52,
+        ),
         text: text.slice(0, 2000),
         source,
       } as const;
@@ -68,8 +75,8 @@ export function AskSelection({
         window.getSelection()?.removeAllRanges();
         setAt(null);
       }}
-      style={{ left: at.x, top: Math.max(8, at.y - 38) }}
-      className="rise-in fixed z-40 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-[7px] bg-foreground px-2.5 text-[12.5px] font-medium text-background shadow-overlay outline-none hover:bg-foreground/90"
+      style={{ left: at.x, top: at.y }}
+      className="rise-in fixed z-40 flex h-8 pointer-coarse:h-11 -translate-x-1/2 items-center gap-1.5 rounded-[7px] bg-foreground px-2.5 text-[0.78125rem] font-medium text-background shadow-overlay outline-none hover:bg-foreground/90"
     >
       <MessageCircleQuestion className="size-3.5" aria-hidden /> 問助教
     </button>

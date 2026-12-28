@@ -115,4 +115,6 @@ jobs:
       - name: Backend on this system
         if: runner.os != 'Linux'
         working-directory: server
-        run: uv run pytest -q tests/test_desktop.py tests/test_api.py tests/test_recordings.py
+        env:
+          PYTHONUTF8: "1" # as the app starts it
+        run: uv run pytest -q tests/test_desktop.py tests/test_api.py tests/test_recordings.py tests/test_library.py

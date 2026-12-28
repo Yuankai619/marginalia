@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from . import align, ingest, slides, transcribe
+from .errors import JobError
 from .store import Course
 
 Progress = Callable[[float, str], None]
@@ -14,14 +15,18 @@ def _step(progress: Progress, start: float, size: float, label: str) -> Progress
     return lambda fraction, message: progress(start + size * fraction, f"{label}：{message}")
 
 
-def process(course: Course, decks: list[str] | None = None, progress: Progress = lambda f, m: None) -> dict:
+def process(course: Course, decks: list[str] | None = None, progress: Progress = lambda f, m: None,
+            review: bool = False) -> dict:
     """Scan, render, align, transcribe and generate notes for a course.
 
     Rendering and transcription are deliberately resumable: their existing
     outputs are left alone.  Alignment is cheap enough to refresh for every
     run, so all course videos are considered even when notes are requested for
-    a single deck.
+    a single deck.  With `review`, the note checks run on the selected decks at the end.
     """
+    overall = progress
+    if review:
+        progress = lambda f, m: overall(0.8 * f, m)
     progress(0.0, "掃描教材")
     manifest = ingest.scan(course)
     selected = decks or [deck["id"] for deck in manifest["decks"]]
@@ -29,6 +34,7 @@ def process(course: Course, decks: list[str] | None = None, progress: Progress =
     missing = set(selected) - known
     if missing:
         raise KeyError(f"找不到簡報：{', '.join(sorted(missing))}")
+    titles = {entry["id"]: entry.get("title") or entry["id"] for entry in manifest["decks"] + manifest["videos"]}
 
     render_progress = _step(progress, 0.05, 0.3, "轉出投影片")
     to_render = [
@@ -37,11 +43,11 @@ def process(course: Course, decks: list[str] | None = None, progress: Progress =
         if not (course.deck(deck) or {}).get("rendered") or not course.deck_path(deck, "slides.json").exists()
     ]
     for index, deck in enumerate(to_render):
-        render_progress(index / max(len(to_render), 1), f"準備 {deck}")
+        render_progress(index / max(len(to_render), 1), f"準備 {titles[deck]}")
         slides.render_deck(
             course,
             deck,
-            _step(render_progress, index / max(len(to_render), 1), 1 / max(len(to_render), 1), deck),
+            _step(render_progress, index / max(len(to_render), 1), 1 / max(len(to_render), 1), titles[deck]),
         )
     render_progress(1.0, "完成")
 
@@ -64,16 +70,13 @@ def process(course: Course, decks: list[str] | None = None, progress: Progress =
     ]
     transcription_progress = _step(progress, 0.6, 0.25, "轉錄影片")
     for index, video in enumerate(to_transcribe):
-        transcribe.transcribe_video(
-            course,
-            video,
-            _step(
-                transcription_progress,
-                index / max(len(to_transcribe), 1),
-                1 / max(len(to_transcribe), 1),
-                video,
-            ),
-        )
+        step = _step(transcription_progress, index / len(to_transcribe), 1 / len(to_transcribe), titles[video])
+        try:
+            transcribe.transcribe_video(course, video, step)
+        except Exception as exc:
+            raise JobError(
+                f"「{titles[video]}」沒辦法轉成文字，檔案可能壞了，或第一次使用時沒有網路可以下載語音模型"
+            ) from exc
     transcription_progress(1.0, "完成")
 
     generated: list[str] = []
@@ -87,10 +90,16 @@ def process(course: Course, decks: list[str] | None = None, progress: Progress =
             generate_deck(
                 course,
                 deck,
-                _step(notes_progress, index / max(len(selected), 1), 1 / max(len(selected), 1), deck),
+                _step(notes_progress, index / max(len(selected), 1), 1 / max(len(selected), 1), titles[deck]),
             )
             generated.append(deck)
-    progress(1.0, "處理完成")
+    if review:
+        from .notes.review import review_deck
+
+        review_progress = _step(overall, 0.8, 0.2, "檢查筆記")
+        for index, deck in enumerate(selected):
+            review_deck(course, deck, _step(review_progress, index / len(selected), 1 / len(selected), titles[deck]))
+    overall(1.0, "處理完成")
     return {
         "decks": selected,
         "rendered": to_render,

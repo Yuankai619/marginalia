@@ -173,7 +173,7 @@ def test_fallback_failure_leaves_existing_note_for_retry(course, skimmed, monkey
         return "SKIP: 只翻過這頁。"
 
     monkeypatch.setattr(claude, "complete", writer)
-    with pytest.raises(RuntimeError, match="offline"):
+    with pytest.raises(RuntimeError, match="第 2 頁產生筆記失敗"):
         generate.generate_deck(course, "d1")
     assert path.read_text() == saved
 

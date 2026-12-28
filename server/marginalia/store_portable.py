@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
@@ -39,14 +39,14 @@ def _destination(path: Path, root: Path | None) -> Path:
     return destination
 
 
-def _replace(source: Path, destination: Path) -> None:
-    """Windows refuses to replace a file while anything has it open: a reader, a virus scanner, a sync program."""
+def _patiently(move: Callable[[Path, Path], None], source: Path, destination: Path) -> None:
+    """Windows refuses to replace or move a file while anything has it open: a reader, a virus scanner, a sync program."""
     for wait in (0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.8):
         try:
-            return os.replace(source, destination)
+            return move(source, destination)
         except PermissionError:
             time.sleep(wait)
-    os.replace(source, destination)
+    move(source, destination)
 
 
 @contextmanager
@@ -60,7 +60,7 @@ def atomic_output(path: Path, *, root: Path | None = None) -> Iterator[BinaryIO]
         # Opened by path so that `output.name` can be handed to another program, which has no /dev/fd here.
         with open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
             yield output
-        _replace(temporary, destination)
+        _patiently(os.replace, temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -89,6 +89,15 @@ def read_pinned(path: Path) -> bytes | None:
         return path.read_bytes()
     except FileNotFoundError:
         return None
+
+
+def move_output(source: Path, target: Path) -> None:
+    source, target = source.absolute(), target.absolute()
+    _check_parents(source.parent, create=False)
+    _check_parents(target.parent)
+    if os.path.lexists(target):
+        raise FileExistsError(target.name)
+    _patiently(os.rename, source, target)
 
 
 def unlink_output(path: Path) -> None:

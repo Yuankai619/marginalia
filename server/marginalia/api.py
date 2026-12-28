@@ -3,30 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
 import secrets
+import threading
+import uuid
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import yaml
 from anyio import CancelScope
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import ingest, note_assets
+from . import activity, config, export, ingest, library, note_assets, site_export, trash
 from .agents import chat
 from .course_access import check_course, confined
 from .exam import routes as exam_routes
 from .jobs import JobRunner, runner
 from .llm.accounts import accounts
+from .notes import notefile
 from .recordings import library as recording_library
 from .recordings import routes as recording_routes
 from .store import (
@@ -41,6 +46,10 @@ from .store import (
 )
 
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+log = logging.getLogger(__name__)
+_creating = threading.Lock()
+_COURSE = re.compile(r"/api/courses/([^/]+)/(.+)")
+DISK_FULL = "磁碟空間不足，這次沒有儲存。請清出空間後再試"
 # Multipart routes capped by Content-Length before parsing: (path, max bytes, message when over).
 _BODY_LIMITS = (
     (re.compile(r"/api/courses/[^/]+/(?:decks|exams)/[^/]+/assets"), note_assets.MAX_BYTES + 64 * 1024, "圖片不能超過 10 MB"),
@@ -86,6 +95,31 @@ def _parse_note(path: Path) -> tuple[dict[str, Any], str]:
     except yaml.YAMLError as exc:
         raise _error(500, "筆記 frontmatter 格式錯誤") from exc
     return meta, match.group(2)
+
+
+def _version(markdown: str) -> str:
+    """What the editor sends back so a save made on top of an older text is noticed."""
+    return notefile.digest(markdown)
+
+
+def _conflict(exc: notefile.Conflict) -> JSONResponse:
+    meta, markdown = exc.current or ({}, "")
+    return JSONResponse(
+        {"detail": "這份內容在別的地方改過了", "current": {"markdown": markdown, "meta": meta, "version": _version(markdown)}
+         if exc.current else None},
+        status_code=409,
+    )  # fmt: skip
+
+
+def _same_file(upload_file, path: Path) -> bool:
+    """Whether an upload is byte for byte a file the course already has."""
+    source = upload_file.file
+    if upload_file.size != path.stat().st_size:
+        return False
+    source.seek(0)
+    ours = hashlib.file_digest(source, "sha256").digest()
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").digest() == ours
 
 
 def _note_response(course: Course, deck: str, index: int) -> dict[str, Any] | None:
@@ -163,6 +197,7 @@ class CourseCreate(BaseModel):
 
 class NoteUpdate(BaseModel):
     markdown: str
+    version: str | None = None  # from the GET this was written on top of; null: there was no note
 
 
 class SegmentUpdate(BaseModel):
@@ -185,6 +220,8 @@ class JobRequest(BaseModel):
 async def _lifespan(app: FastAPI):
     recording_library.cleanup()
     await app.state.jobs.recover()
+    await asyncio.to_thread(trash.recover)
+    await asyncio.to_thread(trash.purge)
     yield
 
 
@@ -274,10 +311,38 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
                 return JSONResponse({"detail": limit[2]}, status_code=413)
         return await call_next(request)
 
+    @app.middleware("http")
+    async def hold_course(request: Request, call_next):
+        # Deleting a course waits for these; see activity.py. DELETE routes ask for the course themselves.
+        found = _COURSE.fullmatch(request.url.path)
+        if request.method not in {"POST", "PUT"} or not found:
+            return await call_next(request)
+        what = {"upload": activity.UPLOAD, "uploads": activity.UPLOAD, "grade": activity.GRADE}
+        try:
+            with activity.hold(unquote(found[1]), what.get(found[2].rsplit("/", 1)[-1], activity.SAVE)):
+                return await call_next(request)
+        except activity.Busy as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(activity.Busy)
+    async def busy(_: Request, exc: activity.Busy):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(notefile.Conflict)
+    async def conflict(_: Request, exc: notefile.Conflict):
+        return _conflict(exc)
+
+    @app.exception_handler(OSError)
+    async def disk(_: Request, exc: OSError):
+        full = exc.errno in ingest.DISK_FULL
+        log.error("request failed", exc_info=exc)
+        return JSONResponse({"detail": DISK_FULL if full else "讀寫檔案時發生錯誤，請再試一次"}, status_code=507 if full else 500)
+
     if token is not None:  # added last, so it runs before every other middleware
         app.add_middleware(RequireToken, token=token)
     app.state.jobs = job_runner
     app.include_router(exam_routes.router(_course))
+    app.include_router(library.router(_course))
     app.include_router(recording_routes.router(job_runner))
 
     @app.get("/api/health")
@@ -306,19 +371,38 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
         return result
 
     @app.post("/api/courses")
-    async def create_course(body: CourseCreate):
-        course_id = body.id or slugify(body.title)
+    def create_course(body: CourseCreate):
+        with _creating:
+            return new_course(body)
+
+    def titled(title: str, other_than: str | None = None) -> bool:
+        return any(c.info()["title"].strip() == title for c in list_courses() if c.id != other_than)
+
+    def new_course(body: CourseCreate):
+        title = body.title.strip()
+        if not title:
+            raise _error(422, "課程名稱不能是空的")
+        course_id = body.id or slugify(title)
+        if titled(title):
+            raise _error(409, "已經有同名的課程")
+        taken = {course.id for course in list_courses()} | trash.reserved_courses()  # a deleted one may come back
+        if not body.id:
+            # Different names can share a slug ("C++" and "C#"), and that is not the user's problem.
+            base, n = course_id, 2
+            while course_id in taken:
+                course_id, n = f"{base}-{n}", n + 1
         try:
             course = Course(course_id)
             check_course(course)
         except ValueError as exc:
             raise _error(422, "課程 ID 格式不正確") from exc
-        if course.exists():
+        if course_id in taken or course.exists():
             raise _error(409, "課程已存在")
         course.materials.mkdir(parents=True)
         course.save_info(
             {
-                "title": body.title,
+                "title": title,
+                "uid": uuid.uuid4().hex,
                 "language": "en+zh-TW",
                 "videoUrls": {},
                 "hiddenDecks": [],
@@ -331,21 +415,40 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
     async def course_detail(course_id: str):
         course = _course(course_id)
         manifest = course.manifest()
+        course.uid()  # browsers file their drafts under it, so an older course gets one now
         return {
             "info": course.info(),
-            "decks": manifest["decks"],
-            "videos": manifest["videos"],
+            "decks": [
+                {
+                    **deck,
+                    # Pages made from an earlier version of the file.
+                    "stale": not course.slides_current(deck) and bool(course.slides(deck["id"])),
+                    "noteCount": sum(1 for _ in course.path(config.NOTES, deck["id"]).glob("[0-9][0-9][0-9].md")),
+                }
+                for deck in manifest["decks"]
+            ],
+            "videos": [
+                {**video, "transcriptStatus": "done" if course.transcript(video["id"]) else "pending"}
+                for video in manifest["videos"]
+            ],
             "status": course.status(),
         }
 
     @app.put("/api/courses/{course_id}")
-    async def update_course(course_id: str, body: dict[str, Any]):
+    def update_course(course_id: str, body: dict[str, Any]):
         course = _course(course_id)
         allowed = {"title", "subtitle", "language", "videoUrls", "hiddenDecks"}
-        info = course.info()
-        info.update({key: value for key, value in body.items() if key in allowed})
-        info["updatedAt"] = datetime.now(UTC).astimezone().isoformat(timespec="seconds")
-        course.save_info(info)
+        if "title" in body and not (isinstance(body["title"], str) and body["title"].strip()):
+            raise _error(422, "課程名稱不能是空的")
+        if "title" in body:
+            body["title"] = body["title"].strip()
+        with _creating, course.locked():
+            info = course.info()
+            if "title" in body and body["title"] != info["title"] and titled(body["title"], course.id):
+                raise _error(409, "已經有同名的課程")
+            info.update({key: value for key, value in body.items() if key in allowed})
+            info["updatedAt"] = datetime.now(UTC).astimezone().isoformat(timespec="seconds")
+            course.save_info(info)
         return course.info()
 
     @app.post("/api/courses/{course_id}/upload")
@@ -367,9 +470,17 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
             confined(target, materials)
         except ValueError as exc:
             raise _error(422, "資料夾路徑不正確") from exc
-        saved = []
+        saved, rejected, unchanged, titles = [], [], [], {}
+        reserved = trash.reserved_sources(course)  # a deleted file can still come back under its name
         for upload_file in files:
             raw_name = Path(upload_file.filename or "upload").name
+            suffix = Path(raw_name).suffix.lower()
+            if suffix not in ingest.MATERIAL_EXTS | {".zip"}:
+                rejected.append({"name": raw_name, "reason": "不支援這種檔案"})
+                continue
+            if suffix == ".zip" and (problem := await asyncio.to_thread(ingest.zip_problem, upload_file.file)):
+                rejected.append({"name": raw_name, "reason": problem})
+                continue
             name = slugify(Path(raw_name).stem) + Path(raw_name).suffix.lower()
             if name in {"", ".", ".."}:
                 raise _error(422, "檔名不正確")
@@ -378,6 +489,13 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
             while True:
                 try:
                     confined(destination, materials)
+                    if destination.relative_to(course.dir).as_posix() in reserved:
+                        raise FileExistsError(destination)
+                    if destination.is_file() and await asyncio.to_thread(_same_file, upload_file, destination):
+                        unchanged.append(raw_name)  # sending it again (say, after a lost answer) adds nothing
+                        destination = None
+                        break
+                    await upload_file.seek(0)
                     with exclusive_output(destination, root=materials) as output:
                         while chunk := await upload_file.read(1024 * 1024):
                             output.write(chunk)
@@ -386,12 +504,20 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
                     destination = target / f"{stem}-{count}{suffix}"
                     count += 1
                 except (ValueError, OSError) as exc:
+                    if getattr(exc, "errno", None) in ingest.DISK_FULL:
+                        raise
                     raise _error(422, "檔案路徑不正確") from exc
+            if destination is None:
+                continue
             saved.append(destination.relative_to(course.dir).as_posix())
-        return {
-            "saved": saved,
-            "manifest": await asyncio.to_thread(ingest.scan, course),
-        }
+            titles[saved[-1]] = Path(raw_name).stem  # the file on disk is a slug; show the name the user gave it
+        result = {"saved": saved, "rejected": rejected, "unchanged": unchanged}
+        try:
+            return {**result, "manifest": await asyncio.to_thread(ingest.scan, course, titles)}
+        except Exception:
+            # The files are in: say so, or the user sends them again. Reading them can be retried on its own.
+            log.exception("scan after upload failed")
+            return {**result, "manifest": course.manifest(), "scanFailed": True}
 
     @app.post("/api/courses/{course_id}/decks/{deck}/assets")
     async def upload_note_asset(
@@ -420,7 +546,9 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
         course = _course(course_id)
         deck_info = _deck(course, deck)
         values = []
-        from .align import slide_ranges
+        from .align import deck_ranges
+
+        ranges = deck_ranges(course, deck)
 
         for slide in course.slides(deck):
             index = slide.get("index")
@@ -429,7 +557,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
                     **slide,
                     "image": f"/files/{course.id}/generated/decks/{deck}/slides/{slide_name(index)}.webp",
                     "thumb": f"/files/{course.id}/generated/decks/{deck}/thumbs/{slide_name(index)}.webp",
-                    "ranges": slide_ranges(course, deck, index),
+                    "ranges": ranges.get(index, []),
                     "note": _note_response(course, deck, index),
                 }
             )
@@ -444,30 +572,34 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
         meta, markdown = _parse_note(course.note_path(deck, index))
         return {
             "markdown": markdown,
+            "version": _version(markdown),
             "meta": meta,
             "review": read_json(course.review_path(deck, index)),
         }
 
     @app.put("/api/courses/{course_id}/decks/{deck}/notes/{index}")
-    async def put_note(course_id: str, deck: str, index: int, body: NoteUpdate):
+    def put_note(course_id: str, deck: str, index: int, body: NoteUpdate):
         if index < 1:
             raise _error(422, "投影片頁碼不正確")
         course = _course(course_id)
         _deck(course, deck)
         path = course.note_path(deck, index)
-        meta, _ = _parse_note(path) if path.exists() else ({"slide": index}, "")
-        meta.update(
-            status="edited",
-            updatedAt=datetime.now(UTC).astimezone().isoformat(timespec="seconds"),
-        )
-        write_text(
-            path,
-            "---\n"
-            + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
-            + "\n---\n\n"
-            + body.markdown,
-        )
-        return {"meta": meta}
+        with notefile.locked(path):
+            current = _parse_note(path) if path.exists() else None
+            notefile.expect(current, body.version if "version" in body.model_fields_set else ..., body.markdown)
+            meta = current[0] if current else {"slide": index}
+            meta.update(
+                status="edited",
+                updatedAt=datetime.now(UTC).astimezone().isoformat(timespec="seconds"),
+            )
+            write_text(
+                path,
+                "---\n"
+                + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
+                + "\n---\n\n"
+                + body.markdown,
+            )
+        return {"meta": meta, "version": _version(body.markdown)}
 
     @app.get("/api/courses/{course_id}/videos/{video}/transcript")
     async def transcript(
@@ -485,9 +617,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
             raise _error(404, "找不到影片")
         complete = course.transcript(video)
         partial = complete is None
-        data = complete or read_json(
-            course.video_dir(video) / "transcript.partial.json", {"segments": []}
-        )
+        data = complete or course.partial_transcript(video) or {"segments": []}
         segments = data.get("segments", [])
         if from_ is not None:
             segments = [segment for segment in segments if segment["end"] >= from_]
@@ -500,7 +630,7 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
         return _course(course_id).alignment()
 
     @app.put("/api/courses/{course_id}/alignment/segments")
-    async def update_segment(course_id: str, body: SegmentUpdate):
+    def update_segment(course_id: str, body: SegmentUpdate):
         course = _course(course_id)
         try:
             valid_video = course.video(body.video)
@@ -511,16 +641,24 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
             raise _error(422, "對齊片段不正確")
         if body.deck and not valid_deck:
             raise _error(422, "找不到簡報")
-        data = course.alignment()
-        data.setdefault("segments", []).append({**body.model_dump(), "manual": True})
-        data["segments"].sort(key=lambda value: (value["video"], value["start"]))
-        write_json(course.gen / "alignment.json", data)
+        with course.locked():
+            data = course.alignment()
+            # The correction replaces the automatic match for that stretch (align.align_course applies the same rule).
+            data["segments"] = [
+                s for s in data.get("segments", [])
+                if not (s["video"] == body.video and s["start"] >= body.start and s["end"] <= body.end)
+            ]  # fmt: skip
+            data["segments"].append({**body.model_dump(), "manual": True})
+            data["segments"].sort(key=lambda value: (value["video"], value["start"]))
+            write_json(course.gen / "alignment.json", data)
         return data
 
     @app.get("/files/{course_id}/{path:path}")
     async def files(course_id: str, path: str, request: Request):
         course = _course(course_id)
         file = _safe_file(course, path)
+        if file.is_relative_to(course.path(config.GENERATED, "export")):
+            raise _error(404, "找不到檔案")  # only GET …/export/{job} checks that a finished site is still current
         headers = {"X-Content-Type-Options": "nosniff"}
         if file.suffix.lower() == ".svg":
             # Opened on its own, an SVG is a document: let it load nothing from anywhere.
@@ -538,11 +676,36 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
             )
         )
 
+    @app.get("/api/courses/{course_id}/export")
+    def export_info(course_id: str):
+        course = _course(course_id)
+        now = export.look(course)
+        return {"contents": now.contents, "version": now.version, "latest": site_export.latest(course)}
+
+    @app.get("/api/courses/{course_id}/export/{job}")
+    def download_site(course_id: str, job: str):
+        course = _course(course_id)
+        latest = site_export.latest(course)
+        if not latest or latest["job"] != job:
+            raise _error(410, "這份網站已經過期，請重新匯出")
+        path = site_export.zip_path(course, job)
+        return FileResponse(path, filename=f"{course.info()['title']}.zip", headers={"X-Content-Type-Options": "nosniff"})
+
     @app.post("/api/courses/{course_id}/jobs")
     async def create_job(course_id: str, body: JobRequest):
         course = _course(course_id)
         if body.kind == "exam":
             await exam_routes.check_job(course, body.options)
+        if body.kind == "export":
+            try:
+                await asyncio.to_thread(site_export.confirm, course, body.options)
+            except ValidationError as exc:
+                raise _error(422, "匯出的設定不正確") from exc
+            except export.Changed as exc:
+                raise _error(409, str(exc)) from exc
+        if body.kind in {"generate", "review"}:
+            # Asked for from a page that may be out of date: what the user wrote since is never overwritten.
+            body.options.pop("force", None)
         job = await app.state.jobs.create(
             course,
             body.kind,
@@ -660,6 +823,8 @@ def create_app(job_runner: JobRunner = runner, token: str | None = None) -> Fast
                 async with aclosing(chat.stream(body)) as events:
                     async for event in events:
                         yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            except activity.Busy as exc:
+                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
             except Exception:  # noqa: BLE001 - never expose raw CLI errors or credentials
                 yield f"data: {json.dumps({'type': 'error', 'message': '助教執行失敗，請確認本機登入後重試'}, ensure_ascii=False)}\n\n"
 

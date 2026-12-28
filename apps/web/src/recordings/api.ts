@@ -85,3 +85,11 @@ export async function request<T>(
   options?.onHeaders?.(response.headers);
   return response.status === 204 ? (undefined as T) : response.json();
 }
+
+/** Processes a recording again from where it stopped; the captured file is kept through any failure. */
+export async function processAgain(id: string) {
+  const { nextChunk } = await request<Recording>(sessionPath(id));
+  return request<Recording>(`${sessionPath(id)}/finish`, "POST", {
+    chunks: nextChunk,
+  });
+}

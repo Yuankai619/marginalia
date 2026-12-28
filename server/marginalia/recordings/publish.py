@@ -11,7 +11,7 @@ from pathlib import Path
 import av
 from fastapi import HTTPException
 
-from .. import config, media
+from .. import activity, config, media
 from ..store import Course, atomic_output, read_json, unlink_output, write_json
 from . import store
 
@@ -66,7 +66,7 @@ def remux(record: dict, output: Path) -> None:
 
 
 def register(course: Course, video: dict) -> None:
-    with course.manifest_lock:
+    with course.locked():
         manifest = course.manifest()
         existing = course.video(video["id"])
         if existing and existing["source"] != video["source"]:
@@ -78,7 +78,7 @@ def register(course: Course, video: dict) -> None:
 
 
 def unregister(course: Course, vid: str) -> None:
-    with course.manifest_lock:
+    with course.locked():
         manifest = course.manifest()
         manifest["videos"] = [v for v in manifest["videos"] if v["id"] != vid]
         course.save_manifest(manifest)
@@ -113,7 +113,7 @@ def publish(course: Course, record: dict) -> str:
     if not dest.exists():
         remux(record, staged)
     duration = round(media.duration(staged), 2)
-    with course.manifest_lock:
+    with course.locked():
         if not dest.exists():
             course.materials.mkdir(exist_ok=True)
             os.link(staged, dest)
@@ -134,8 +134,7 @@ def publish(course: Course, record: dict) -> str:
                 **fingerprint,
             },
         )
-        record.update(video=vid, mediaUrl=f"/files/{course.id}/{source}")
-        store.save(record)
+        store.update(record, video=vid, mediaUrl=f"/files/{course.id}/{source}")
     reclaim(rid, staged)
     return vid
 
@@ -149,7 +148,8 @@ def editing(record, jobs, cid=None, *, deleting=False):
                 course = Course(course_id)
             else:
                 course = store.course(course_id)
-            lock = course.manifest_lock
+            stack.enter_context(activity.hold(course_id))
+            lock = course.locked()
             if not lock.acquire(blocking=False):
                 raise HTTPException(409, "課程清單更新中，請稍後再試")
             stack.callback(lock.release)
@@ -186,7 +186,7 @@ def clean_course(course, rid):
     if not marker or marker["course"] != course.id:
         return
     info = course.dir / "course.json"
-    if info.is_symlink() or read_json(info) != {"title": marker["title"]}:
+    if info.is_symlink() or {**(read_json(info) or {}), "uid": None} != {"title": marker["title"], "uid": None}:
         return
     if course.manifest() != {"decks": [], "videos": []}:
         return
@@ -329,15 +329,16 @@ def delete(record):
             )
         ):
             raise HTTPException(409, "原始錄製檔已變更，無法刪除")
-        alignment = course.alignment()
+        path = course.path(config.GENERATED, "alignment.json")
+        alignment = {"segments": [], **(read_json(path) or {})}  # as stored: course.alignment() leaves ranges out
         if vid in alignment.get("videos", {}) or any(
-            s["video"] == vid for s in alignment["segments"]
+            s.get("video") == vid for s in alignment["segments"]
         ):
             alignment.get("videos", {}).pop(vid, None)
             alignment["segments"] = [
-                s for s in alignment["segments"] if s["video"] != vid
+                s for s in alignment["segments"] if s.get("video") != vid
             ]
-            write_json(course.path(config.GENERATED, "alignment.json"), alignment)
+            write_json(path, alignment)
         if entry:
             unregister(course, vid)
         unlink_output(media_path)

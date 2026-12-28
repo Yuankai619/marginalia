@@ -10,6 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 from . import config
+from .errors import JobError
 from .store import Course, slide_name, write_json
 
 
@@ -20,7 +21,7 @@ def _to_pdf(src: Path, out_dir: Path) -> Path:
         return dst
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice:
-        raise RuntimeError("需要 LibreOffice（soffice）才能把簡報轉成 PDF")
+        raise JobError("這台電腦沒有安裝 LibreOffice，沒辦法轉換 PowerPoint。請安裝 LibreOffice，或先把簡報另存成 PDF 再上傳")
     with tempfile.TemporaryDirectory() as tmp:
         # private profile so this never collides with a LibreOffice the user has open
         profile = Path(tmp) / "profile"
@@ -99,8 +100,13 @@ def render_deck(course: Course, deck_id: str, progress=lambda f, m: None) -> lis
     course.deck_path(deck_id, "thumbs").mkdir(parents=True, exist_ok=True)
 
     progress(0.05, "轉成 PDF")
-    pdf = _to_pdf(src, ddir)
-    n = _pdf_pages(pdf)
+    try:
+        pdf = _to_pdf(src, ddir)
+        n = _pdf_pages(pdf)
+    except (subprocess.SubprocessError, RuntimeError) as exc:
+        if isinstance(exc, JobError):
+            raise
+        raise JobError(f"「{deck.get('title') or deck_id}」打不開，檔案可能壞了或設了密碼。請移除後換一份再上傳") from exc
 
     progress(0.3, f"產生 {n} 張投影片圖片")
     with tempfile.TemporaryDirectory() as tmp:
@@ -126,11 +132,11 @@ def render_deck(course: Course, deck_id: str, progress=lambda f, m: None) -> lis
     for i in range(1, n + 1):
         m = meta[i - 1] if meta else {}
         text = m.get("text") or _pdf_text(pdf, i)
-        title = m.get("title") or next((ln.strip() for ln in text.splitlines() if ln.strip()), f"Slide {i}")
+        title = m.get("title") or next((ln.strip() for ln in text.splitlines() if ln.strip()), f"第 {i} 頁")
         slides.append({"index": i, "title": title, "text": text, "speakerNotes": m.get("speakerNotes", "")})
     write_json(course.deck_path(deck_id, "slides.json"), slides)
 
-    with course.manifest_lock:
+    with course.locked():
         man = course.manifest()
         for d in man["decks"]:
             if d["id"] == deck_id:

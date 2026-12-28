@@ -7,13 +7,15 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
 
-from marginalia import desktop, store_portable
+from marginalia import config, desktop, export, site_export, store_portable
 from marginalia.api import create_app
 from marginalia.jobs import JobRunner
+from marginalia.store import Course
 
 TOKEN = "t" * 43
 
@@ -76,6 +78,34 @@ def test_portable_output_matches_the_posix_rules(tmp_path):
     store_portable.unlink_output(root / "a" / "b.txt")
     store_portable.unlink_output(root / "a" / "b.txt")
     assert store_portable.read_pinned(root / "a" / "b.txt") is None
+
+
+def test_portable_move_never_replaces(tmp_path):
+    (tmp_path / "from").mkdir()
+    (tmp_path / "from" / "f").write_bytes(b"x")
+    store_portable.move_output(tmp_path / "from", tmp_path / "new" / "to")
+    assert (tmp_path / "new" / "to" / "f").read_bytes() == b"x" and not (tmp_path / "from").exists()
+    (tmp_path / "from").mkdir()
+    with pytest.raises(FileExistsError):
+        store_portable.move_output(tmp_path / "from", tmp_path / "new" / "to")
+
+
+def test_a_brought_reader_is_exported_without_node(tmp_path, monkeypatch):
+    reader = tmp_path / "reader"
+    (reader / "assets").mkdir(parents=True)
+    (reader / "index.html").write_text('<script src="/__marginalia_base__/assets/a.js">', "utf-8")
+    (reader / "assets" / "a.js").write_text('const base = "/__marginalia_base__/"', "utf-8")
+    monkeypatch.setenv("MARGINALIA_READER", str(reader))
+    monkeypatch.setattr(config, "COURSES_DIR", tmp_path / "courses")
+    course = Course("demo")
+    course.materials.mkdir(parents=True)
+    course.save_info({"title": "合成課程"})
+    options = {"version": export.look(course).version, "base": "/os/"}
+    with zipfile.ZipFile(site_export.build_site(course, "a" * 32, options)) as site:
+        names = set(site.namelist())
+        assert {"index.html", "404.html", "data/courses.json", "data/demo/course.json"} <= names
+        assert site.read("404.html").decode() == '<script src="/os/assets/a.js">'
+        assert site.read("assets/a.js").decode() == 'const base = "/os/"'
 
 
 def test_portable_output_waits_for_a_reader(tmp_path):

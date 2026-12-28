@@ -87,7 +87,7 @@ def meta(m: Material, status: str, partial: str | None = None) -> dict:
     """Frontmatter, with inputs for partial and untaught notes so resume can refresh changed material."""
     out = {
         "slide": m.index,
-        "title": m.slide.get("title") or f"Slide {m.index}",
+        "title": m.slide.get("title") or f"第 {m.index} 頁",
         "status": status,
         "sources": notefile.sources(m.ranges),
         "updatedAt": notefile.now(),
