@@ -101,7 +101,7 @@ async fn nothing_is_lost_or_published_unasked() {
     let offer = client.export_offer(&course).await.unwrap();
     assert_eq!(offer.contents.unconverted, ["排程"]);
     let options = ExportOptions { version: offer.version, base: "/os/".into(), ..Default::default() };
-    client.rename_course(&course, "作業系統二").await.unwrap();
+    client.rename_course(&course, "作業系統二", "").await.unwrap();
     assert_eq!(client.start_export(&course, &options).await.unwrap_err().status(), Some(409));
     let version = client.export_offer(&course).await.unwrap().version;
     let id = client.start_export(&course, &ExportOptions { version, ..options }).await.unwrap();

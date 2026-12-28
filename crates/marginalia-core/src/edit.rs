@@ -78,6 +78,29 @@ fn current_line(doc: &str, from: usize) -> &str {
     doc[from..].split('\n').next().unwrap_or_default()
 }
 
+/// What was replaced between two texts, and the length of what is there now.
+pub fn change(old: &str, new: &str) -> (Range<usize>, usize) {
+    let same = |pairs: &mut dyn Iterator<Item = (char, char)>| -> usize {
+        pairs.take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum()
+    };
+    let start = same(&mut old.chars().zip(new.chars()));
+    let end = same(&mut old[start..].chars().rev().zip(new[start..].chars().rev()));
+    (start..old.len() - end, new.len() - end - start)
+}
+
+/// Where `range` is after `change`. Text typed at a point goes behind it, and a range somebody wrote into becomes a
+/// point: what they wrote is not part of it.
+pub fn moved(range: &Range<usize>, (replaced, length): &(Range<usize>, usize)) -> Range<usize> {
+    if replaced.start >= range.end {
+        range.clone()
+    } else if replaced.end <= range.start {
+        let by = |offset: usize| offset - replaced.len() + length;
+        by(range.start)..by(range.end)
+    } else {
+        replaced.start..replaced.start
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +134,18 @@ mod tests {
         let doc = "零\n一二\n三\n四";
         let edit = prefix_lines(doc, 7..14, |n| format!("{}. ", n + 1));
         assert_eq!(apply(doc, &edit), ("零\n1. 一二\n2. 三\n四".into(), "二\n2. 三".into()));
+    }
+
+    #[test]
+    fn a_place_follows_the_text_around_it() {
+        let after = |old: &str, new: &str, range: Range<usize>| moved(&range, &change(old, new));
+        assert_eq!(change("講義一", "講義第一"), (6..6, 3));
+        assert_eq!(change("abc", "abc"), (3..3, 0));
+        assert_eq!(after("ab", "xab", 1..1), 2..2, "typed before");
+        assert_eq!(after("ab", "axb", 1..1), 1..1, "typed there: it goes behind");
+        assert_eq!(after("abcd", "ad", 2..2), 1..1, "deleted around it");
+        assert_eq!(after("abcd", "abcdx", 1..3), 1..3);
+        assert_eq!(after("abcd", "abxcd", 1..3), 2..2, "written into: nothing of it is replaced");
+        assert_eq!(after("好的", "", 3..3), 0..0);
     }
 }

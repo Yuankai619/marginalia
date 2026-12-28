@@ -1,0 +1,11 @@
+mod alignment;
+pub mod course;
+pub mod courses;
+pub mod exam;
+mod exams;
+mod import;
+mod prompt;
+pub mod reader;
+pub mod recordings;
+pub mod settings;
+mod trash;

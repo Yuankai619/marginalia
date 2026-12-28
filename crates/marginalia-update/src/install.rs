@@ -25,6 +25,9 @@ pub const FAILED_VARIABLE: &str = "MARGINALIA_UPDATE_FAILED";
 /// Set to the number of the version that no longer starts, for the one started in its place.
 pub const GAVE_UP_VARIABLE: &str = "MARGINALIA_GAVE_UP_VERSION";
 
+/// Set for a downloaded version to the app folder the user installed.
+pub const INSTALLED_VARIABLE: &str = "MARGINALIA_INSTALLED_APP";
+
 /// Set for a version whose start has been noted.
 const NOTED_VARIABLE: &str = "MARGINALIA_START_NOTED";
 
@@ -62,11 +65,21 @@ pub fn hand_over(staged: &Staged, versions: &Versions, running: &Path) -> Result
     let mut command = Command::new(Layout::of(running).updater);
     command.args(["--pid", &std::process::id().to_string(), "--name", &staged.name]);
     command.arg("--root").arg(versions.root()).arg("--old").arg(running);
+    // Handed on to the version that is started next.
+    command.env(INSTALLED_VARIABLE, installed(versions, running).unwrap_or_default());
     for path in versions.protected() {
         command.arg("--keep-out").arg(path);
     }
     command.current_dir(versions.root()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).spawn()?;
     Ok(())
+}
+
+/// The app folder the user installed: `running` itself, or what a downloaded version has been told.
+pub fn installed(versions: &Versions, running: &Path) -> Option<PathBuf> {
+    if versions.name_of(running).is_none() {
+        return Some(running.to_owned());
+    }
+    std::env::var_os(INSTALLED_VARIABLE).filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
 /// Reports to the updater that this version works. Called once the main window is up.
@@ -217,7 +230,8 @@ pub fn start_newest(versions: &Versions, own: &Version, running: &Path) -> Optio
     let mut given_up: Option<Version> = None;
     while let Some((name, version, app)) = versions.to_start_named(own) {
         let mut command = Command::new(Layout::of(&app).app);
-        command.args(std::env::args_os().skip(1)).env_remove(GAVE_UP_VARIABLE).env_remove(NOTED_VARIABLE);
+        command.args(std::env::args_os().skip(1)).env(INSTALLED_VARIABLE, running);
+        command.env_remove(GAVE_UP_VARIABLE).env_remove(NOTED_VARIABLE);
         if let Some(version) = &given_up {
             command.env(GAVE_UP_VARIABLE, version.to_string());
         }

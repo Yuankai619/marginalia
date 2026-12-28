@@ -60,6 +60,12 @@ impl Files {
         self.others(root, |known, path| *known == Kind::Folder && is(known, path))
     }
 
+    /// Everything below `root` that is not listed or has changed.
+    #[cfg(target_os = "linux")]
+    pub fn strangers(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+        self.others(root, is)
+    }
+
     /// Everything below `root` that is not `ours`; of a folder that is not, only itself.
     fn others(&self, root: &Path, ours: impl Fn(&Kind, &Path) -> bool) -> io::Result<Vec<PathBuf>> {
         let mut others: Vec<PathBuf> = Vec::new();
@@ -75,7 +81,7 @@ impl Files {
 }
 
 /// Whether what is at `path` is still `known`.
-fn is(known: &Kind, path: &Path) -> bool {
+pub(crate) fn is(known: &Kind, path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| same(known, path, &meta))
 }
 
@@ -138,7 +144,7 @@ fn walk(root: &Path, below: &Path, visit: &mut Visit) -> io::Result<()> {
     Ok(())
 }
 
-fn kind(path: &Path, meta: &fs::Metadata) -> io::Result<Kind> {
+pub(crate) fn kind(path: &Path, meta: &fs::Metadata) -> io::Result<Kind> {
     if meta.is_dir() {
         Ok(Kind::Folder)
     } else if meta.is_file() {

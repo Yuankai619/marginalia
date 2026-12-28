@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Marginalia
+Comment=Slides, lecture recordings and notes side by side
+Comment[zh_TW]=投影片、上課錄影和逐頁筆記放在一起讀
+Exec=@PROGRAM@
+Icon=marginalia
+Terminal=false
+Categories=Education;
+StartupWMClass=marginalia

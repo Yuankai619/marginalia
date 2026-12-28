@@ -21,6 +21,16 @@
 
 課程資料夾可以在設定裡換。程式本身不寫入安裝資料夾，更新或移除程式都不會動到這些資料。
 
+### 還沒存檔的內容
+
+- 筆記和講義的草稿存在同一個資料夾的 `drafts/`，每份一個檔案，存檔或捨棄後就刪掉。規則和網頁版相同，見
+  [`architecture.md`](architecture.md) 的 Unsaved text：`src/drafts.rs` 是規則和儲存，`src/drafting.rs` 接上編輯器、存檔和詢問，
+  頁面只實作它的 `Page`。測試沿用網頁版 `drafts.test.mjs` 的名稱。
+- 作答草稿和計時存在 `desktop.json`。交卷成功後只清掉送出的那一份：等待期間又改過的答案留著，當作下一次作答；失敗時全部保留。
+- 草稿、作答和上次讀到的頁都以「課程資料夾＋課程或考試的 `uid`」命名，複製出來的資料夾有同一門課也不會混在一起。頁面在載入
+  課程時就決定這個名稱，之後一直用同一個，後端重新啟動也不變。沒有 `uid` 就不保留，並告訴使用者。
+- 換資料夾時，舊資料夾的請求和頁面都作廢。
+
 ## 組成
 
 ```
@@ -30,6 +40,7 @@ apps/desktop/                GPUI 介面
   src/player.rs              錄影播放器
   src/export.rs              匯出唯讀網站
   src/updates.rs             更新的時機與說明
+  src/drafts.rs              還沒存檔的文字：規則與儲存
   release/                   打包、圖示以外的安裝檔案、更新清單
 crates/marginalia-backend/   尋找工具、啟動與關閉 Python 後端
 crates/marginalia-client/    HTTP API 與 SSE 的型別與呼叫
@@ -104,6 +115,7 @@ Homebrew、`~/.local/bin`、LibreOffice 的安裝位置等常見路徑。
   完整的舊版或完整的新版。
 - 開啟安裝的那一份時，它先看有沒有比自己新的使用中版本，有就改開那一個，打不開就用自己。下載的版本全部壞掉或被刪掉，
   應用仍然能用。使用者自己裝了更新的版本時，用的是新裝的。
+  `marginalia --installed` 直接開啟安裝的那一份。
 - **更新程式不會自動刪除任何版本。** 設定頁列出下載過的版本和大小，由使用者自己移除。使用中的、可以回復的、正在執行或等著
   更新的都不能移除。下載失敗時的清理和使用者移除走同一個做法：只刪 `files.json` 列出而且雜湊相符的檔案，其餘留著並說明
   是哪一個。中途被結束的下載沒有這份清單，所以什麼都不刪，在設定頁列成未完成的下載，附上資料夾位置。
@@ -127,12 +139,25 @@ Homebrew、`~/.local/bin`、LibreOffice 的安裝位置等常見路徑。
 
 沒有設定 `MARGINALIA_UPDATE_KEY` 就編譯的版本（包括開發版）不檢查更新。
 
+### Linux 的安裝與移除
+
+`install.sh` 只負責呼叫 `marginalia-updater`，做事的是 `crates/marginalia-update/src/setup.rs`。安裝、更新和移除守同一條規則：
+**只動清單上、而且內容沒有改過的檔案**。
+
+- 打包時把每個檔案的雜湊寫進 `files.json`。安裝只複製清單上的檔案，核對完整之後才換掉舊的；選單項目和圖示另外記在
+  `outside.json`。
+- 安裝的資料夾裡有不認得或改過的檔案時，不安裝新的，並說明是哪一個。沒有清單的舊資料夾也一樣，請先自己移開。
+- `install.sh --remove` 刪掉安裝的檔案，以及 `state.json` 記錄的下載版本。兩邊不認得或改過的檔案都會留下並
+  列出來，沒有下載完的版本整個留著。課程、設定和草稿不會動。
+- 應用還開著時，安裝和移除都會停下來。
+
 ### 用本機來源測試更新
 
 `apps/desktop/scripts/release-server.py` 把一個打包好的檔案當成 release 提供，用臨時金鑰簽章，並可以模擬檔案損毀、
 簽章不符和下載中斷。用法在檔案開頭。`crates/marginalia-update` 的測試也涵蓋這些情況。
 `tests/switch.rs` 在三個系統上用真的 `marginalia-updater` 測試切換：新版正常、當掉、沒有回應、回報錯的代號、第一次正常之後
-卻打不開、啟動紀錄寫不進去（唯讀和磁碟滿）、很慢的版本連點好幾次、從舊的版本發起，以及更新程式中途被結束。其中一項連續更新五次，每次都核對各處的使用者檔案。
+卻打不開、啟動紀錄寫不進去（唯讀和磁碟滿）、很慢的版本連點好幾次、從舊的版本發起，以及更新程式中途
+被結束。其中一項連續更新五次，每次都核對各處的使用者檔案。
 
 ## 開發
 
@@ -166,7 +191,7 @@ cargo test --workspace --locked
 
 `.github/workflows/desktop-release.yml`：
 
-- 手動執行：建置三個系統的檔案並存成 artifact，不發佈。
+- 手動執行：建置三個系統的檔案並存成 artifact。不論選分支或標籤，都不簽更新清單，也不發佈。
 - 推送 `vX.Y.Z` 標籤（要跟 `Cargo.toml` 的版本相同）：另外簽署更新清單，建立**草稿** release。有人把草稿發佈成
   latest 之後，使用者的應用才會看到更新。
 
@@ -176,11 +201,14 @@ cargo test --workspace --locked
 | macOS 14 以上，Apple 晶片 | `marginalia-desktop-macos-aarch64.zip` | `.tar.gz` |
 | Windows 10 以上，64 位元 | `marginalia-desktop-windows-x86_64.zip` | `.tar.gz` |
 
+Windows 版附上 Microsoft C++ 執行檔，剛裝好的 Windows 也能開。編譯好的程式會放進快取，只改打包時不必重新編譯；標籤一律重新編譯。
+
 沒有 Intel Mac 版：語音辨識用的 onnxruntime 已不提供該平台的套件。
 
 ### 發佈前要準備的金鑰與憑證
 
-這些都要由擁有者產生，放進 GitHub 的 `release` environment 或 repository secrets，不要進版控。
+這些都要由擁有者產生，不要進版控。`MARGINALIA_UPDATE_SECRET_KEY` 放在 GitHub 的 `release` environment；其他的放在
+repository 層級的 variables 和 secrets，因為建置的工作不在那個 environment 裡，讀不到放在裡面的值。
 
 | 名稱 | 種類 | 用途 | 沒有的話 |
 | --- | --- | --- | --- |
@@ -190,7 +218,7 @@ cargo test --workspace --locked
 | `APPLE_ID`、`APPLE_APP_PASSWORD`、`APPLE_TEAM_ID` | secret | 公證 | 有憑證時這一步會失敗 |
 | `WINDOWS_CERTIFICATE`、`WINDOWS_CERTIFICATE_PASSWORD` | secret | 程式碼簽章憑證（base64 的 .pfx） | SmartScreen 會警告 |
 
-`release` environment 建議設定需要人工核准。
+`release` environment 建議設定需要人工核准。這個流程用到的 Actions 都固定在完整的 commit SHA，升級時連同後面的版本註解一起改。
 
 ## 之後要加的錄音
 
